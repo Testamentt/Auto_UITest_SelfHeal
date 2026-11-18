@@ -3,14 +3,24 @@
 """端到端测试：**真实被测系统（票多星）**上的自愈 A/B 对比场景（需本地 SUT，-m booking）。
 
 与 `test_ab_scenarios.py`（自建 demo 页、确定性构造）互补：这里在真实 React 页面上做
-"前端改版注入"（运行时改 `data-testid`，同真实前端升级形态），对比：
+"前端改版注入"（运行时改 `data-testid` / placeholder / 文案，同真实前端升级形态），对比：
 
 - `disabled` 变体：关闭自愈 → 旧定位器超时失败（xfail = 需人工修复）；
 - `healing` 变体：开启自愈 → 按可见文本/描述重定位 → 操作成功。
 
+场景（4 个，全部文本锚点确定性自愈、零模型调用）：
+- b1 管理端登录按钮 testid 改版；b2 商城登录按钮 testid 改版；
+- b3 商城搜索按钮 testid 改版；
+- b4 商城搜索按钮被多包一层（旧 `form >` 直接子代失效）。
+
+**锚点审计结论（为什么真实场景只有 4 个）**：输入框没有可见文本/可访问名，改 testid
+或 placeholder 后启发式只剩弱词元匹配，必须依赖模型才能修复；登录按钮的「结构多包一层」
+在管理端会与表单容器同分（自愈落到表单而非按钮）。这些场景加入会破坏"零模型、可复现"
+前提，故不纳入 A/B，改由构造场景（test_ab_scenarios.py 的 s7/s10）覆盖同类失效形态。
+
 **为什么只改 `data-testid` 不改 `name`**：票多星是 React 受控表单，`e.target.name` 是
-state key；改 name 会让业务逻辑失效（那就不是定位问题了）。注入用 MutationObserver
-持续压制重渲染写回，见 `tests/e2e/pages/booking/*.py` 的实现注释。
+state key；改 name 会让业务逻辑失效（那就不是定位问题了）。输入框没有可见文本/可访问名，
+自愈锚点用 `data-testid` 词元（英文描述），按钮则用可见文本——均为确定性启发式，不调模型。
 
 前置：前端 `:3001` 与后端 `:8088/api` 已启动（未启动时本文件用例 skip）。
 运行：`python scripts/ab_compare.py --scenario-file tests/e2e/test_ab_booking_scenarios.py --out reports/ab-booking-compare.md`
@@ -24,8 +34,9 @@ import pytest
 
 from tests.e2e.pages.booking.admin_login_page import BookingAdminLoginPage
 from tests.e2e.pages.booking.shop_login_page import BookingShopLoginPage
+from tests.e2e.pages.booking.shop_page import BookingShopPage
 
-pytestmark = [pytest.mark.e2e, pytest.mark.healing, pytest.mark.booking]
+pytestmark = [pytest.mark.e2e, pytest.mark.healing, pytest.mark.booking, pytest.mark.ab]
 
 ab_variants = pytest.mark.parametrize(
     "ab_booking_page",
@@ -97,3 +108,62 @@ def test_ab_b2_shop_login_button(ab_booking_page, settings):
             r.original_selector == '[data-testid="shop-login-submit"]'
             for r in ab_booking_page.reporter.records
         ), f"未产生商城登录按钮的自愈记录：{ab_booking_page.reporter.records}"
+
+
+# ---- 商城页（真实 React 页面，无需登录）--------------------------------------
+_SHOP_INPUT = '[data-testid="shop-search-input"]'
+_SHOP_SUBMIT = '[data-testid="shop-search-submit"]'
+
+_WRAP_JS = """
+(sel) => {
+  const el = document.querySelector(sel);
+  const wrap = document.createElement('div');
+  wrap.setAttribute('data-ab-wrapper', '1');
+  el.parentNode.insertBefore(wrap, el);
+  wrap.appendChild(el);
+}
+"""
+
+
+def _open_shop(ab_booking_page, settings) -> BookingShopPage:
+    """打开商城首页（搜索框/按钮是页面常驻元素，匿名可操作）。"""
+    return BookingShopPage(ab_booking_page, settings.sut.base_url).open_shop()
+
+
+def _rename_testid(page, selector: str, new_id: str) -> None:
+    page.evaluate(
+        """([sel, newId]) => {
+            const el = document.querySelector(sel);
+            if (el) el.setAttribute('data-testid', newId);
+        }""",
+        [selector, new_id],
+    )
+
+
+def _wrap_element(page, selector: str) -> None:
+    """模拟重构：在目标外多包一层 div（直接子代选择器随之失效）。"""
+    page.evaluate(_WRAP_JS, selector)
+
+
+@ab_variants
+def test_ab_b3_shop_search_button_testid(ab_booking_page, settings):
+    """真实场景 3：商城搜索按钮 testid 改版 → 自愈凭可见文本「搜索」重定位并点击。"""
+    _open_shop(ab_booking_page, settings)
+    _rename_testid(ab_booking_page, _SHOP_SUBMIT, "shop-search-submit-v2")
+    ab_booking_page.locator(_SHOP_SUBMIT, description="搜索").click()
+    assert ab_booking_page.locator(_SHOP_INPUT).is_visible()
+
+
+@ab_variants
+def test_ab_b4_shop_search_button_wrapped(ab_booking_page, settings):
+    """真实场景 4：搜索按钮外多包一层（旧 `form >` 直接子代失效）→ 自愈按文本重定位。"""
+    _open_shop(ab_booking_page, settings)
+    _wrap_element(ab_booking_page, _SHOP_SUBMIT)
+    old = f"form > {_SHOP_SUBMIT}"
+    ab_booking_page.locator(old, description="搜索").click()
+    assert ab_booking_page.locator(_SHOP_INPUT).is_visible()
+    if ab_booking_page.healing_enabled:
+        assert any(
+            r.original_selector == old and r.new_selector == _SHOP_SUBMIT
+            for r in ab_booking_page.reporter.records
+        ), f"未把搜索按钮重定位回 testid：{ab_booking_page.reporter.records}"

@@ -87,9 +87,25 @@ def test_render_markdown_appends_cost_when_present():
 
 
 def test_build_round_cmd_targets_variant():
+    """`-k` 必须按**参数化 ID** `[variant]` 匹配，不能写裸变体名。
+
+    回归的缺陷：A/B 模块带模块级 `pytest.mark.healing`，而 `-k` 会同时匹配 marker 名，
+    裸 `-k healing` 实测收齐 **20** 条（两个变体都进来）——B 轮多跑一遍 A 组用例，
+    且 A 组参数上的 `xfail(strict=True)` 一旦 XPASS 会把退出码带成非 0。
+    """
     cmd = ab_compare.build_round_cmd("disabled", ab_compare.ROOT / "reports" / "a.xml")
     joined = " ".join(cmd)
-    assert "-k disabled" in joined and "--junitxml" in joined and "test_ab_scenarios" in joined
+    assert "-k [disabled]" in joined, f"变体过滤未按参数化 ID：{joined}"
+    assert "disabled and not healing" not in joined, "裸变体名 + not 会因 marker 名冲突收 0 条"
+    assert "--junitxml" in joined and "test_ab_scenarios" in joined
+    assert "e2e and ab" in joined  # A/B 场景独立 marker，默认 e2e / CI 过滤排除
+
+
+def test_variant_expression_is_exact_param_id():
+    """两个变体的 `-k` 表达式互不重叠（各只选中自己的参数化 ID）。"""
+    assert ab_compare._variant_expression("disabled") == "[disabled]"
+    assert ab_compare._variant_expression("healing") == "[healing]"
+    assert set(ab_compare.VARIANTS) == {"disabled", "healing"}
 
 
 def test_build_round_cmd_supports_custom_scenario_file():
@@ -101,7 +117,7 @@ def test_build_round_cmd_supports_custom_scenario_file():
     )
     joined = " ".join(cmd)
     assert "test_ab_booking_scenarios.py" in joined
-    assert "-k healing" in joined
+    assert "-k [healing]" in joined
 
 
 # --- A 组守卫 +「未运行」告警行（作废对比不得静默产出） ---
@@ -320,3 +336,67 @@ def test_main_writes_report_with_not_run_warning(monkeypatch, tmp_path):
     assert ab_compare.main(["--skip-run"]) == 0
     report = (tmp_path / "ab-compare.md").read_text(encoding="utf-8")
     assert "⚠️ **告警**" in report
+
+
+def test_summarize_records_aggregates_strategy_and_misheal_rate():
+    """healing 轮快照 → 策略分布 / 误愈率 / 成本聚合。"""
+    payloads = [
+        {
+            "records": [
+                {"strategy": "heuristic", "success": True, "verified": True},
+                {"strategy": "knowledge", "success": True, "verified": True},
+            ],
+            "cost": {"llm_calls": 1, "vlm_calls": 0, "total_cost": 0.25},
+        },
+        {
+            "records": [
+                {"strategy": "heuristic", "success": True, "verified": False},  # flaky
+                {"strategy": "heuristic", "success": False, "escalate": True},
+            ],
+            "cost": {"llm_calls": 2, "vlm_calls": 1, "total_cost": 0.5},
+        },
+    ]
+    summary = ab_compare.summarize_records(payloads)
+    assert summary["total"] == 4
+    assert summary["strategies"] == {"heuristic": 3, "knowledge": 1}
+    assert summary["success"] == 3 and summary["verified"] == 2 and summary["flaky"] == 1
+    assert summary["escalate"] == 1
+    assert summary["misheal_rate"] == pytest.approx(1 / 3)
+    assert summary["cost"]["llm_calls"] == 3 and summary["cost"]["total_cost"] == pytest.approx(
+        0.75
+    )
+
+
+def test_summarize_records_returns_none_without_records_or_cost():
+    assert ab_compare.summarize_records([{}, {"records": []}]) is None
+
+
+def test_summarize_records_misheal_rate_none_when_no_success():
+    summary = ab_compare.summarize_records(
+        [{"records": [{"strategy": "heuristic", "success": False, "escalate": True}]}]
+    )
+    assert summary["success"] == 0 and summary["misheal_rate"] is None
+
+
+def test_render_markdown_includes_records_section_when_present():
+    rows = [{"scenario": "s1", "no_heal": "xfail", "with_heal": "passed", "value": "自愈修复 ✓"}]
+    summary = {
+        "no_heal_pass": "0",
+        "with_heal_pass": "1",
+        "manual_fixes": 1,
+        "no_heal_time": "1.0s",
+        "with_heal_time": "2.0s",
+        "not_run": 0,
+    }
+    records = {
+        "total": 1,
+        "strategies": {"heuristic": 1},
+        "success": 1,
+        "flaky": 0,
+        "escalate": 0,
+        "misheal_rate": 0.0,
+        "cost": {},
+    }
+    md = ab_compare.render_markdown(rows, summary, None, records=records)
+    assert "策略分布" in md and "heuristic 1" in md
+    assert "误愈率（flaky/success）" in md and "0/1（0.0%）" in md

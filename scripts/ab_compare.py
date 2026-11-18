@@ -11,8 +11,12 @@
 - 标准库零第三方依赖（subprocess / xml.etree / json）；
 - pytest 解析与对比统计均为**纯函数**（parse_junit / build_rows / render_markdown，
   tests/unit/test_ab_compare.py 快照覆盖）；
-- 两轮定向运行以 `-k <variant>` 过滤变体（同一份用例代码，见 tests/e2e/test_ab_scenarios.py）；
-- 守卫：A 组（无自愈基线）为空 → 中止并说明原因；个别行「未运行」→ 报告显式告警。
+- 两轮定向运行以 `-k "[variant]"` 按**参数化 ID** 过滤变体（同一份用例代码，见
+  tests/e2e/test_ab_scenarios.py）。不能写裸变体名：`-k` 同时匹配 marker 名，而 A/B 模块带
+  模块级 `pytest.mark.healing`，裸 `-k healing` 会收齐两个变体（20 条），使 B 轮多跑一遍
+  A 组用例、并可能因 XPASS(strict) 把流水线刷红；
+- 守卫：两变体 `--collect-only` 用例数必须一致且非 0（不一致 = 隔离失效，直接中止）；
+  A/B 组结果为空 → 中止并说明原因；个别行「未运行」→ 报告显式告警。
 
 用法：
     python scripts/ab_compare.py            # 两轮运行 + 产出 reports/ab-compare.md
@@ -23,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -32,22 +37,32 @@ ROOT = Path(__file__).resolve().parent.parent
 SCENARIO_FILE = "tests/e2e/test_ab_scenarios.py"
 REPORT_PATH = ROOT / "reports" / "ab-compare.md"
 HEALING_RECORDS = ROOT / "reports" / "healing-records.json"
+# healing 轮自愈记录快照（每轮一份，供多轮聚合策略分布 / 误愈率）；缺失不阻塞报告
+AB_RECORDS_BASE = ROOT / "reports" / "ab-records.json"
 
 # 变体 → (过滤关键字, 报告列名)；顺序即运行顺序
 VARIANTS: dict[str, str] = {"disabled": "无自愈", "healing": "开启自愈"}
 
 
 def build_round_cmd(variant: str, junitxml: Path, scenario_file: str = SCENARIO_FILE) -> list[str]:
-    """组装单轮 pytest 命令（-k 定向变体 + junitxml 收集）。"""
+    """组装单轮 pytest 命令（`-k` 定向变体 + junitxml 收集）。
+
+    **`-k` 必须按参数化 ID 匹配**（`[variant]`，见 `_variant_expression`）：裸变体名会与
+    模块级 `pytest.mark.healing` 撞车——早期 `-k healing` 实测收齐**两个变体**（20 条）：
+    ① 每轮多跑一遍 A 组的 800ms 超时用例（耗时翻倍）；
+    ② A 组参数挂 `xfail(strict=True)`，某场景原定位器若仍有效，B 轮会因 XPASS(strict)
+       变红并把 `ab_compare.main` 的退出码带成非 0（报告生成失败 / 误报）；
+    ③ `docs/evidence/ab-*.md` 写明的复现前提失真。
+    """
     return [
         sys.executable,
         "-m",
         "pytest",
         scenario_file,
         "-m",
-        "e2e",
+        "e2e and ab",
         "-k",
-        variant,
+        _variant_expression(variant),
         f"--junitxml={junitxml}",
         "-q",
         "--no-header",
@@ -56,8 +71,43 @@ def build_round_cmd(variant: str, junitxml: Path, scenario_file: str = SCENARIO_
 
 def run_round(variant: str, junitxml: Path, scenario_file: str = SCENARIO_FILE) -> int:
     """运行单轮（A 组预期有失败/xfail，不据此判定脚本失败）。"""
-    print(f"\n>>> 运行 {VARIANTS[variant]} 组（-k {variant}）...")
+    print(f"\n>>> 运行 {VARIANTS[variant]} 组（-k {_variant_expression(variant)}）...")
     return subprocess.call(build_round_cmd(variant, junitxml, scenario_file), cwd=str(ROOT))
+
+
+def _variant_expression(variant: str) -> str:
+    """本变体的 `-k` 表达式：按**参数化 ID** `[variant]` 匹配，而不是裸变体名。
+
+    为什么不能用裸名 + `and not <另一变体>`：`-k` 同时匹配 marker 名，A/B 模块带模块级
+    `pytest.mark.healing`，于是 `not healing` 会把**所有**用例排除（实测收 0 条）。
+    而 `[healing]` / `[disabled]` 是 parametrize 生成的参数化 ID，只出现在节点 ID 末尾，
+    与 marker 名不会撞车（实测各收 10 条，B 组旧写法收 20 条）。
+    """
+    return f"[{variant}]"
+
+
+def collect_count(variant: str, scenario_file: str = SCENARIO_FILE) -> int:
+    """`--collect-only` 统计本变体被选中的用例数（守卫用：必须等于场景数）。
+
+    变体隔离一旦失效（marker 名与 `-k` 撞车、场景文件改了参数化方式等），
+    这里会立刻暴露，而不是等报告里的通过数看起来"差不多"。
+    """
+    cmd = [
+        sys.executable,
+        "-m",
+        "pytest",
+        scenario_file,
+        "-m",
+        "e2e and ab",
+        "-k",
+        _variant_expression(variant),
+        "--collect-only",
+        "-q",
+    ]
+    proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True)
+    # `--collect-only -q` 输出每行一个 `tests/x.py::test_a[healing]`（末行是统计摘要）
+    lines = [line for line in (proc.stdout or "").splitlines() if "::" in line]
+    return len(lines)
 
 
 def parse_junit(path: str | Path) -> dict[str, dict[str, float | str]]:
@@ -217,15 +267,21 @@ def build_rows_multi(
 
 
 def render_markdown(
-    rows: list[dict], summary: dict[str, str], cost: dict | None, *, rounds: int = 1
+    rows: list[dict],
+    summary: dict[str, str],
+    cost: dict | None,
+    *,
+    rounds: int = 1,
+    records: dict | None = None,
 ) -> str:
-    """对比结果 → Markdown 报告（纯函数；cost 存在时附自愈成本行）。
+    """对比结果 → Markdown 报告（纯函数；cost / records 存在时附对应指标行）。
 
     rounds > 1 时渲染"稳定性口径"：每场景展示 N 轮里通过几轮，并把
     "部分轮次通过"单列为不稳定——单轮 3/3 不能回答"稳不稳"。
+    records 来自 healing 轮自愈记录聚合（策略分布 / 误愈率），缺失时整段省略。
     """
     if rounds > 1:
-        return _render_stability(rows, summary, cost, rounds)
+        return _render_stability(rows, summary, cost, rounds, records)
     total = len(rows) or 1
     lines = [
         "# 自愈价值 A/B 对比报告",
@@ -259,6 +315,8 @@ def render_markdown(
         "开启自愈组沿用用例默认超时。**总耗时不可横向对比**，本表只用于说明"
         "「通过数」差异；单条失效的耗时收益请看 `docs/architecture.md` 的探测小节。",
     ]
+    if records:
+        lines += _records_lines(records)
     if cost:
         lines.append(
             f"\n> 自愈成本：LLM {cost.get('llm_calls', 0)} 次 / VLM {cost.get('vlm_calls', 0)} 次，"
@@ -269,7 +327,11 @@ def render_markdown(
 
 
 def _render_stability(
-    rows: list[dict], summary: dict[str, str], cost: dict | None, rounds: int
+    rows: list[dict],
+    summary: dict[str, str],
+    cost: dict | None,
+    rounds: int,
+    records: dict | None = None,
 ) -> str:
     """多轮稳定性报告（rounds > 1）。"""
     lines = [
@@ -304,6 +366,8 @@ def _render_stability(
         "这部分必须单列，不能并进「自愈成功」。",
         "> 场景为**构造/半真实**时须在结论里注明来源，不能当生产指标。",
     ]
+    if records:
+        lines += _records_lines(records)
     if cost:
         lines.append(
             f"\n> 自愈成本：LLM {cost.get('llm_calls', 0)} 次 / VLM {cost.get('vlm_calls', 0)} 次，"
@@ -321,6 +385,81 @@ def _load_cost() -> dict | None:
         return json.loads(HEALING_RECORDS.read_text(encoding="utf-8")).get("cost")
     except Exception:  # noqa: BLE001 - 成本缺失不影响对比报告
         return None
+
+
+def summarize_records(payloads: list[dict]) -> dict | None:
+    """自愈记录（healing 轮快照）→ 策略分布 / 误愈率 / 成本聚合（纯函数）。
+
+    payloads 为 `healing-records.json` 反序列化后的字典列表（每轮一份）。
+    无记录也无成本时返回 None（报告不渲染该段，不伪造 0）。
+    """
+    records = [r for p in payloads for r in (p.get("records") or [])]
+    costs = [p.get("cost") or {} for p in payloads if p.get("cost")]
+    if not records and not costs:
+        return None
+    cost = {
+        key: sum((c.get(key) or 0) for c in costs)
+        for key in ("llm_calls", "vlm_calls", "llm_cost", "vlm_cost", "total_cost")
+    }
+    strategies: dict[str, int] = {}
+    for rec in records:
+        name = rec.get("strategy") or "unknown"
+        strategies[name] = strategies.get(name, 0) + 1
+    success = sum(1 for rec in records if rec.get("success"))
+    verified = sum(1 for rec in records if rec.get("success") and rec.get("verified", True))
+    flaky = max(success - verified, 0)
+    return {
+        "cost": cost,
+        "total": len(records),
+        "strategies": strategies,
+        "success": success,
+        "verified": verified,
+        "flaky": flaky,
+        "escalate": sum(1 for rec in records if rec.get("escalate")),
+        "misheal_rate": (flaky / success) if success else None,
+    }
+
+
+def _format_strategies(strategies: dict[str, int]) -> str:
+    """策略分布 → 固定顺序的可读串（未知策略名排在后面，不吞数据）。"""
+    order = ["knowledge", "heuristic", "semantic", "visual"]
+    parts = [f"{name} {strategies[name]}" for name in order if strategies.get(name)]
+    parts += [f"{name} {count}" for name, count in sorted(strategies.items()) if name not in order]
+    return " / ".join(parts) if parts else "—"
+
+
+def _records_lines(records: dict) -> list[str]:
+    """自愈记录指标表（策略分布 + 误愈率 + 升级人工）。"""
+    rate = records.get("misheal_rate")
+    if rate is None:
+        rate_text = "—（无成功记录）"
+    else:
+        rate_text = f"{records['flaky']}/{records['success']}（{rate:.1%}）"
+    return [
+        "",
+        "| 自愈记录指标 | 值 |",
+        "| --- | --- |",
+        f"| 自愈记录数 | {records['total']} |",
+        f"| 策略分布 | {_format_strategies(records.get('strategies') or {})} |",
+        f"| 误愈率（flaky/success） | {rate_text} |",
+        f"| 达轮次上限转人工 | {records.get('escalate', 0)} |",
+        "",
+        "> 策略分布与误愈率来自 healing 轮 `reports/ab-records*.json` 自愈记录快照。"
+        "误愈率 = flaky/success（原定位器已恢复可用 = 偶发变绿，不算真修复）。",
+    ]
+
+
+def _load_records(paths: list[Path]) -> dict | None:
+    """读自愈记录快照并聚合；文件缺失/损坏返回 None（不阻塞报告）。"""
+    payloads: list[dict] = []
+    for path in paths:
+        if not path.exists():
+            continue
+        try:
+            payloads.append(json.loads(path.read_text(encoding="utf-8")))
+        except Exception:  # noqa: BLE001 - 记录损坏不影响对比报告
+            continue
+    return summarize_records(payloads)
 
 
 def _round_path(base: Path, round_no: int, rounds: int) -> Path:
@@ -362,13 +501,40 @@ def main(argv: list[str] | None = None) -> int:
     base_disabled = Path(args.junit_disabled)
     base_healing = Path(args.junit_healing)
     exit_code = 0
+    records_paths: list[Path] = []
     if not args.skip_run:
+        # 变体隔离守卫：两个变体必须收齐同样数量的用例。
+        # 不等 = `-k` 表达式失效（例如 marker 名与变体名撞车），此时跑出来的 A/B 数字
+        # 没有对照意义，宁可中止也不产出一份看起来正常的错报告。
+        counts = {name: collect_count(name, args.scenario_file) for name in VARIANTS}
+        print(f">>> 变体用例数：{counts}")
+        if len(set(counts.values())) != 1 or 0 in counts.values():
+            print(
+                "变体隔离失效：各变体收集到的用例数不一致或为空 "
+                f"{counts} —— -k 表达式未能精确区分变体，中止（报告无对照意义）"
+            )
+            return 1
         for round_no in range(1, args.rounds + 1):
             for variant, base in (("disabled", base_disabled), ("healing", base_healing)):
                 xml = _round_path(base, round_no, args.rounds)
+                # healing 轮会重写 healing-records.json；用 mtime 判断本轮是否真产生记录，
+                # 只有变化才快照，避免把上一轮的旧记录当成本轮结果。
+                before = HEALING_RECORDS.stat().st_mtime_ns if HEALING_RECORDS.exists() else 0
                 code = run_round(variant, xml, args.scenario_file)
                 # A 组预期失败（xfail 记绿），脚本退出码只看 B 组
                 exit_code = max(exit_code, code if variant == "healing" else 0)
+                if variant == "healing":
+                    after = HEALING_RECORDS.stat().st_mtime_ns if HEALING_RECORDS.exists() else 0
+                    if after and after != before:
+                        snapshot = _round_path(AB_RECORDS_BASE, round_no, args.rounds)
+                        snapshot.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(HEALING_RECORDS, snapshot)
+                        records_paths.append(snapshot)
+
+    if not records_paths:
+        # --skip-run 或本轮无自愈记录：回退读既有产物（缺失则由 _load_records 返回 None）
+        records_paths = [AB_RECORDS_BASE, HEALING_RECORDS]
+    records = _load_records(records_paths)
 
     disabled_runs = [
         parse_junit(_round_path(base_disabled, r, args.rounds)) for r in range(1, args.rounds + 1)
@@ -389,7 +555,7 @@ def main(argv: list[str] | None = None) -> int:
         rows, summary = build_rows_multi(disabled_runs, healing_runs)
     else:
         rows, summary = build_rows(disabled_runs[0], healing_runs[0])
-    report = render_markdown(rows, summary, _load_cost(), rounds=args.rounds)
+    report = render_markdown(rows, summary, _load_cost(), rounds=args.rounds, records=records)
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(report, encoding="utf-8")

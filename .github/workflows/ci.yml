@@ -120,7 +120,7 @@ jobs:
           printf 'browser:\n  channel: chromium\nhealing:\n  fix_proposals: true\n' > config/settings.yaml
 
       - name: Integration / e2e tests (-m e2e)
-        run: pytest -m "e2e and not booking and not live" --trace-healing --alluredir=allure-results
+        run: pytest -m "e2e and not booking and not live and not ab" --trace-healing --alluredir=allure-results
         # booking 用例（票多星票务平台）需本地被测环境，CI 排除（本地/演示环境运行）
         # live 用例外呼付费模型（test_llm_smoke / test_visual_smoke），CI 不跑
 
@@ -167,6 +167,8 @@ jobs:
   notify:
     name: 回归通知（webhook）
     runs-on: ubuntu-latest
+    # 超时：webhook 外呼无响应时会挂住（默认 360 分钟白占 runner）
+    timeout-minutes: 5
     # needs 补 publish——此前只有 unit/e2e，publish 挂掉时 failure() 为 false 且不在
     # FAILED_JOBS 里，整条流水线变红却**没有任何告警**（2026-10-21 事故即如此）。
     needs: [unit, e2e, publish]
@@ -210,6 +212,8 @@ jobs:
   propose-pr:
     name: 修复建议草稿 PR（人审）
     runs-on: ubuntu-latest
+    # 超时：git push --force / gh pr create 任一挂住时不再白占 runner
+    timeout-minutes: 5
     needs: [unit, e2e]
     # 仅 main 成功后开草稿 PR（守人审边界：只开草稿、绝不合并）
     if: always() && needs.e2e.result == 'success' && github.ref == 'refs/heads/main'
@@ -219,21 +223,29 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # 刻意**不用** continue-on-error：下载失败（artifact 过期 / 网络抖动）与
+      # "本次确实没有建议产物"是两件事。前者会让 has_proposals=false、job 正常绿灯，
+      # "该开草稿 PR 没开"完全静默。下面的 Skip check 显式区分两者。
       - name: Download fix proposals
+        id: download
         uses: actions/download-artifact@v5
         with:
           name: fix-proposals
           path: reports/fix-proposals
         continue-on-error: true
 
-      # 无产物（本次运行无自愈成功 / 未装 key）时脚本自跳过
+      # 无产物（本次运行无自愈成功 / 未装 key）时脚本自跳过；下载失败则显式告警
       - name: Skip check (no proposals)
         id: check
         run: |
-          if compgen -G "reports/fix-proposals/*.json" > /dev/null; then
+          if [ "${{ steps.download.outcome }}" = "failure" ]; then
+            echo "::warning::fix-proposals 产物下载失败（artifact 过期或网络问题）——本次无法生成草稿 PR，不等于「没有建议」"
+            echo "has_proposals=false" >> "$GITHUB_OUTPUT"
+          elif compgen -G "reports/fix-proposals/*.json" > /dev/null; then
             echo "has_proposals=true" >> "$GITHUB_OUTPUT"
           else
             echo "has_proposals=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::本次运行没有自愈建议产物（无自愈成功 / 未配置模型 key）"
           fi
 
       - name: Commit proposals to head branch
@@ -261,8 +273,15 @@ jobs:
     name: 发布 Allure 报告（GitHub Pages + 历史趋势）
     runs-on: ubuntu-latest
     needs: [unit, e2e]
-    # 仅 main 分支发布报告（PR 只上传 results 产物，不写 Pages）
-    if: always() && github.ref == 'refs/heads/main'
+    # 仅 main 分支发布报告（PR 只上传 results 产物，不写 Pages）。
+    # **且要求 unit 门禁真的通过**：两个 commit 的 results 都用 `if: always()` 上传，
+    # 所以 unit 失败时 publish 照样能拿到非 0 结果文件、通过"空结果守卫"，于是把一份
+    # "看起来正常"的半成品报告发上线，并继承上一轮 history 污染趋势曲线。
+    # unit 是门禁，它红了就该停在这里，不发报告。
+    if: >-
+      always() &&
+      github.ref == 'refs/heads/main' &&
+      needs.unit.result == 'success'
     permissions:
       contents: write # peaceiris 推 gh-pages 必需——新仓库 GITHUB_TOKEN 默认 read-only，缺它 git push 即 128
     # 补超时（此前只有 unit/e2e 有）——下载 / 生成 / 推送任一环节卡死不再白占 runner
