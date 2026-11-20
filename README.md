@@ -25,13 +25,13 @@
 
 > **定位**：项目对外展示页（GitHub 首页）。
 > **状态**：技术文档（事实源，与实现同步）
-> **最后更新**：2026-11-17 · 关联：[docs/architecture.md](docs/architecture.md) 架构 · [docs/decisions.md](docs/decisions.md) 决策记录
+> **最后更新**：2026-12-07 · 关联：[docs/architecture.md](docs/architecture.md) 架构 · [docs/decisions.md](docs/decisions.md) 决策记录
 
 ## 项目预览
 
 被测系统是 **票多星票务平台**：同一套前端的两个真实入口——管理端登录页 `/login`（登录成功后进入「数据概览」看板）与客户端商城 `/shop`、`/shop/login`，后端 `booking-api` 提供 `http://127.0.0.1:8088/api`。框架在真实登录页上演示「前端改版（`data-testid` 改名）→ 旧定位器失效 → 多策略自愈重定位 → 登录成功」，并覆盖管理端 / 商城登录冒烟。
 
-> **不是自建 demo 页**：框架接入真实系统后四层代码零改动，只改测试层（页面对象与 API 客户端）。报告内含每一步的截图、DOM 快照与 Trace 回放，自愈过程可逐帧审计。
+> **不是自建 demo 页**：框架接入真实系统后分层代码零改动，只改测试层（页面对象与 API 客户端）。报告内含每一步的截图、DOM 快照与 Trace 回放，自愈过程可逐帧审计。
 
 <div align="center">
   <img src="docs/evidence/booking-admin-dashboard.png" alt="票多星管理端数据概览" width="49%">
@@ -42,9 +42,9 @@
 **在线报告**（CI 每次成功运行后自动发布，含历史趋势）：
 
 - 自愈审计报告（Allure）：<https://testamentt.github.io/Auto_UITest_SelfHeal/>
-- 自愈看板（自研 HTML）：运行 `pytest -m "e2e and not booking and not live"` 后打开 `reports/dashboard.html`
+- 自愈看板（自研 HTML）：运行 `pytest -m "e2e and not booking and not live and not ab"` 后打开 `reports/dashboard.html`
 - A/B 对比：运行 `python scripts/ab_compare.py` 生成 `reports/ab-compare.md`（多轮稳定性加 `--rounds 2`；
-  真实票多星场景加 `--scenario-file tests/e2e/test_ab_booking_scenarios.py`）
+  真实票多星场景加 `--scenario-file tests/e2e/test_ab_booking_scenarios.py`；A/B 用例带独立 marker `ab`，默认 CI 不跑）
 - 探测耗时基准：运行 `python scripts/benchmark_probe.py` 生成 `reports/probe-benchmark.md`
 
 > 上述产物在本地 `reports/`（已 gitignore）；**关键结论已归档到 [docs/evidence/](docs/evidence/)**，
@@ -71,12 +71,15 @@ UI 自动化测试有两大顽疾：**脚本脆弱**——强依赖 ID/XPath 定
 
 - **修复案例沉淀** — 自愈验证成功后，「原定位器 → 新定位器 → 置信度」写入 SQLite。
 - **语义检索复用** — 本地确定性 n-gram 向量（零 API 费用、毫秒级）+ 余弦相似度，相似场景直接命中历史修复；ID 变了但文本 / 结构不变仍能命中。
-- **失效防护** — 复用前先验证候选 selector **唯一命中**（多命中会被 Playwright strict mode 拒绝），失效即转人审清单，绝不白用过期缓存。
+- **失效防护（三重）** — ① 复用前验证候选 selector **唯一命中**（多命中会被 Playwright strict mode 拒绝），失效即转人审清单；
+  ② 语义向量**只编码元素自身的文案 / 可访问名**，不掺兄弟文本与标签路径——这两项在同一父节点下几乎相同，混进去会把同页「登录」与「取消」两个按钮的相似度抬到 0.93+（实测），让自愈去点另一个控件；
+  ③ 采纳前**身份护栏**：结构键（`repair_key`）或元素语义文本「两侧都有值但对不上」即拒绝——唯一命中只证明「这个定位器点得到一个元素」，证明不了「点的是本来那个控件」。
 - **阈值可标定** — L3 的 4 个检索阈值走配置（`knowledge.semantic`），按被测系统的真实分布调，不必改代码发版。
 - **运维入口** — `scripts/knowledge_admin.py` 支持统计 / 清理 / 去重 / 导出；写操作默认 dry-run，已人审与被复用过的案例永不自动删。
 - **可复现 A/B 基线** — 同一组失效场景双变体对比：关闭自愈 **0/10**（人工修复 10 次）vs 开启自愈 **10/10**（0 干预）；
   10 个构造场景覆盖 id 改版 / 链式断裂 / 属性重生成 / 文案微调 / DOM 结构变化，全走确定性启发式，**0 次模型调用、0 API 成本**；
-  多轮口径 `--rounds 2` 可看稳定性（20/20，不稳定 0）。另有 **2 个真实票多星登录页注入场景**（0/2 → 2/2）。
+  多轮口径 `--rounds 2` 可看稳定性（20/20，不稳定 0）。另有 **4 个真实票多星页面改版场景**（0/4 → 4/4，2 轮 8/8）；
+  报告同时给出**策略分布**与**误愈率**（当前 heuristic 全部命中、误愈率 0%）。
   复现：`python scripts/ab_compare.py`。构造基线不是生产指标，真实场景集扩充是下一步。
 
 ### 🧩 零侵入接入（fixture + 接口代理）
@@ -90,7 +93,7 @@ UI 自动化测试有两大顽疾：**脚本脆弱**——强依赖 ID/XPath 定
   注入原生 Page 时自动忽略并首次告警（原生 Locator 不接受这两个参数）。
 - **断言逃生口** — `expect()` 只接受原生 Locator；写 `expect(page.locator(...))` 会报 `Unsupported type`，
   请用 `locator(...).native` 或 `BasePage.expect_text()`（内置解包）。
-- **被测系统零成本迁移** — 从自建演示页迁移到真实全栈系统（票多星票务平台：React + Vite 前端、Spring Boot 后端），框架四层零改动，只动测试层。
+- **被测系统零成本迁移** — 从自建演示页迁移到真实全栈系统（票多星票务平台：React + Vite 前端、Spring Boot 后端），框架分层代码零改动，只动测试层。
 
 ### 🛡️ 风险控制与人审闸门
 
@@ -102,8 +105,9 @@ UI 自动化测试有两大顽疾：**脚本脆弱**——强依赖 ID/XPath 定
 - **真自愈 vs flaky** — 修复后原定位器仍不可用（不存在 / 多命中）= 真修复，已恢复可用 = flaky 侥幸，看板分开统计不掺水。
 - **轮次上限与升级人工** — 闭环最多两轮（修根 → 修叶），记录实际轮次；两轮都修不回且无 fallback 时记「需人工」并抛错，
   看板单列，不与"自愈失败"混计（D27）。
-- **成本看板** — LLM/VLM 调用次数与估算费用汇总，多模态花钱心里有数。
-- **模型端点韧性（D25）** — 瞬态故障（429 / 超时 / 5xx）按指数退避重试，连续失败自动熔断、毫秒级降级；
+- **成本看板** — LLM/VLM 调用次数与估算费用汇总（按**真实请求数**计、含重试；熔断短路不计），多模态花钱心里有数。
+- **模型端点韧性（D25）** — 瞬态故障（429 / 超时 / 5xx / 连接失败，含 httpx 与内置超时类型）按指数退避重试，连续失败自动熔断、毫秒级降级；
+  **熔断器在进程内跨用例复用**（否则连续失败计数随每个用例重建归零、阈值永远不可达，熔断形同虚设）；半开探针遇中断也会释放，不会永久卡死；
   Fatal（401/403 等配置错误）不重试不熔断；模拟演示 15 次自愈等待 31.55s → 6.30s（`scripts/resilience_demo.py`）。
 - **自愈触发加速（D22）** — 动作前以 2.5s 快速探测替代等满 30s 默认超时，**不改变结论、只改变到达结论的速度**。
   探测本身不产生额外模型调用；代价是慢渲染页面（>2.5s 才就绪）会提前触发一次自愈尝试
@@ -127,7 +131,7 @@ UI 自动化测试有两大顽疾：**脚本脆弱**——强依赖 ID/XPath 定
 - **双 trace 体系** — 整用例 Trace 与失败现场内联 trace，`playwright show-trace` 交互式回放（DOM + 操作时间线）。
 - **Allure 报告** — 环境页、自愈标签分组、自愈记录 / trace 附件，CI 发布 GitHub Pages 含历史趋势。
 - **自研 HTML 看板** — 自愈记录、真自愈 vs flaky 区分、轮次与"需人工"、成本汇总一屏看清。
-- **修复简报** — `scripts/heal_brief.py` 把 `reports/healing-records.json` 渲染成 10 字段人审简报（轮次 / 分类 / 复跑命令 / 残余风险）。
+- **修复简报** — `scripts/heal_brief.py` 把 `reports/healing-records.json` 渲染成 11 字段人审简报（轮次 / 分类 / 复跑命令 / 残余风险）。
 - **CI 两阶段门禁** — unit（不依赖浏览器）先全绿，e2e 才运行；main 回归失败 webhook 告警（钉钉 / 企微 / Slack）。
 
 ## 系统流程
@@ -187,13 +191,13 @@ flowchart TD
 
 ```bash
 pytest -m unit                                # 单元测试（CI 门禁，不依赖浏览器）
-pytest -m "e2e and not booking and not live"  # 端到端测试（自愈闭环 / 弹窗 / 智能等待等场景，CI 默认口径）
+pytest -m "e2e and not booking and not live and not ab"  # 端到端测试（自愈闭环 / 弹窗 / 智能等待等场景，CI 默认口径）
 pytest -m e2e                                 # 含 booking / live 用例（booking 需本地票多星环境，未启动会自动 skip）
 pytest -m booking                             # 票多星票务平台用例（需本地前端 3001 与后端 8088 已启动）
 pytest -m e2e --selfheal                      # 显式开启自愈（--no-selfheal 关闭）
 pytest -m e2e --trace-healing                 # 运行并录制 Playwright Trace
 pytest --alluredir=allure-results             # 生成 Allure 结果
-python scripts/ab_compare.py                  # A/B 对比（10 个构造场景，产出 reports/ab-compare.md）
+python scripts/ab_compare.py                  # A/B 对比（10 构造 + 4 真实场景，产出 reports/ab-compare.md）
 python scripts/ab_compare.py --rounds 2       # 多轮稳定性口径（不稳定场景单列）
 python scripts/ab_compare.py --scenario-file tests/e2e/test_ab_booking_scenarios.py   # 真实票多星场景
 python scripts/benchmark_probe.py             # 自愈触发耗时基准（探测开 / 关，产出 reports/probe-benchmark.md）
@@ -258,7 +262,7 @@ BOOKING_CUSTOMER_PASSWORD=<商城用例客户密码>
 
 ```bash
 pytest -m unit                                # 单元测试，秒级完成
-pytest -m "e2e and not booking and not live"  # 自愈闭环 / 弹窗 / 智能等待等场景（无需票多星环境）
+pytest -m "e2e and not booking and not live and not ab"  # 自愈闭环 / 弹窗 / 智能等待等场景（无需票多星环境）
 python scripts/ab_compare.py                  # A/B 实证：关闭 vs 开启自愈（产出 reports/ab-compare.md）
 ```
 
@@ -318,22 +322,24 @@ def test_login(healing_page):
 AutoAiSelfHeal/
 ├── config/
 │   └── settings.example.yaml    # 运行时配置示例（复制为 settings.yaml 使用）
-├── src/selfheal/                # 框架主体（四层）
-│   ├── engine/                  #   能力建设层：Playwright 封装 / 自愈定位器 / 智能等待 / 弹窗处理
-│   ├── collect/                 #   数据采集层：截图 / DOM 快照 / 网络日志 / 现场 trace
-│   ├── agent/                   #   AI 自愈 Agent：编排闭环 / 诊断 / 多策略修复
-│   │   ├── strategies/          #     可插拔修复策略：启发式 / 语义 / 视觉
-│   │   └── dom/                 #     DOM 解析 / 指纹 / 候选生成
+├── src/selfheal/                # 框架主体（六层，见 docs/architecture.md 分层图）
+│   ├── reporting/               #   展示层：Allure 桥 / 自愈看板 / 修复建议 / 成本指标
+│   ├── plugin/                  #   装配层：HealingPage（自愈 Page 代理）+ 组装知识库与闭环
+│   ├── agent/                   #   AI 自愈 Agent：编排闭环 / 诊断 / 多策略修复 / 持久化
+│   │   └── strategies/          #     可插拔修复策略：启发式 / 语义 / 视觉
 │   ├── llm/                     #   模型抽象层：LLM + VLM，provider 无关
 │   ├── knowledge/               #   知识库：SQLite 修复案例与弹窗特征
-│   └── reporting/               #   展示层：Allure 桥 / 自愈看板 / 修复建议
+│   ├── contracts.py             #   中立层：DTO（FailureContext / HealOutcome / PopupFeature）
+│   ├── collect/                 #   数据采集层：截图 / DOM 快照 / 网络日志 / 现场 trace
+│   ├── engine/                  #   能力建设层：Playwright 封装 / 自愈定位器 / 智能等待 / 弹窗处理
+│   └── dom/                     #   中立层：DOM 解析 / 指纹 / 稳定定位器 / 候选（engine 与 collect 共用）
 ├── tests/
 │   ├── unit/                    # 单元测试（CI 门禁，不依赖浏览器）
-│   └── e2e/                     # 端到端测试（自愈闭环 / 弹窗 / 票多星票务平台等）
+│   └── e2e/                     # 端到端测试（自愈闭环 / 弹窗 / 风控边界 / 票多星票务平台等）
 │       ├── pages/booking/       #   票多星页面对象（管理端登录 / 管理端首页 / 商城登录 / 商城）
 │       └── api/booking_client.py #   票多星 API 客户端（标准库 urllib，零第三方依赖）
 ├── scripts/                     # A/B 对比 / benchmark_probe 耗时基准 / knowledge_admin 知识库运维 / 韧性演示 / 人审标记 / 通知 / 草稿 PR
-├── docs/                        # 主线文档：architecture（架构） / decisions（决策记录）
+├── docs/                        # 主线文档：architecture（架构） / decisions（决策记录） / evidence（度量证据）
 └── .github/workflows/ci.yml     # CI：unit 门禁 → e2e → 报告发布 / 草稿 PR / 告警
 ```
 
@@ -359,7 +365,10 @@ AutoAiSelfHeal/
 | 原生 Page 下传 `description` / `fallback` 报 `TypeError` | 原生 Locator 不接受这两个参数；`BasePage.locator()` 会自动丢弃并首次告警。需要自愈请注入 `healing_page` |
 | Windows 上单测全绿但 exit code 是 1 | pytest 收尾清理临时目录 `PermissionError`；加 `--basetemp=.cache/pytest-tmp` |
 | 想快速搭环境 | `powershell -ExecutionPolicy Bypass -File scripts/bootstrap.ps1`（幂等；可 `-SkipDeps` / `-SkipBrowser` / `-SkipHooks`） |
-| A/B 报告数字怎么复现 | 构造场景：`python scripts/ab_compare.py`；稳定性：加 `--rounds 2`；真实票多星：加 `--scenario-file tests/e2e/test_ab_booking_scenarios.py`（需本地 SUT） |
+| A/B 报告数字怎么复现 | 构造场景：`python scripts/ab_compare.py`；稳定性：加 `--rounds 2`；真实票多星：加 `--scenario-file tests/e2e/test_ab_booking_scenarios.py`（需本地 SUT）。脚本开跑前会用 `--collect-only` 核对两变体用例数一致，不一致直接中止（变体隔离失效时报错而不是产出错报告） |
+| 自愈点了页面上的另一个元素 | 语义复用的身份护栏会拦「有证据但对不上」的情况；若确属误采纳，把该案例从知识库删除（`knowledge_admin.py --stats` 查看、`--prune` 清理）并检查元素是否有稳定的 `aria-label` / 文本——纯图标按钮没有语义字段时 L3 会跳过、交视觉策略 |
+| 熔断器会不会被上一条用例影响 | 会：熔断器按「端点 + 模型 + 语义配置」在**进程内跨用例复用**（这是让「连续失败」真正累计的必要设计）。冷却后自动半开探测恢复；测试里由 autouse fixture 逐用例复位 |
+| 稳态耗时基准能离线复算吗 | 能：`python scripts/benchmark_probe.py --skip-run` 读 `reports/probe-benchmark.json` 重渲染（缓存按单条 / `--full` 分区，不跨口径复用） |
 
 ## 开源说明
 

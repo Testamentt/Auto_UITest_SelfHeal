@@ -3,11 +3,11 @@
 
 > **定位**：影响系统结构与可维护性的决策记录；D 编号稳定，是架构取舍的当前事实源。
 > **状态**：事实源（决策变化须与 [architecture.md](architecture.md) 同批更新）
-> **最后更新**：2026-11-17 · 关联：[architecture.md](architecture.md) 架构 · [../README.md](../README.md) 项目展示
+> **最后更新**：2026-12-07 · 关联：[architecture.md](architecture.md) 架构 · [../README.md](../README.md) 项目展示
 
 ## 使用约定
 
-- 编号沿用 D1–D28，单序列到底（不再有 T 前缀的独立编号）。
+- 编号沿用 D1–D29，单序列到底（不再有 T 前缀的独立编号）。
 - 代码实现细节用「问题 → 方案 → 验证」式注释自解释；关键取舍在注释中引用本表编号（如 D6 兜底、D19 分层、D25 韧性）。
 - 历史评审、计划、待办与路线图为维护者本地记录（不随代码入库）；本文件是决策的当前事实源。
 
@@ -84,7 +84,7 @@
 - **问题**：原被测系统（一套 ERP 类业务系统）的本地环境已不可得，真实系统上的自愈演示与 e2e 无法复跑；真实系统验证需要有前后端都能本地启动、且带真实业务页面的全栈项目承接。
 - **决策**：被测系统切换为**票多星票务平台**（前端一套单页应用同时承载管理端与客户端商城，后端为 Spring Boot 的 `booking-api`）。`SutConfig` 改为 `name="票多星"`、`base_url="http://localhost:3001"`、`api_base_url="http://localhost:8088/api"`；管理端凭证走 `BOOKING_ADMIN_USERNAME` / `BOOKING_ADMIN_PASSWORD`，客户端用例账号 `selfheal_customer` 的密码走 `BOOKING_CUSTOMER_PASSWORD`；marker 由 `erp` 改为 `booking`；页面对象迁至 `tests/e2e/pages/booking/`，API 客户端为 `tests/e2e/api/booking_client.py`（标准库 `urllib`，零第三方依赖）；fixture 为 `booking_api` / `booking_healing_page` / `booking_admin_page` / `booking_shop_page`。
 - **理由**：票多星是前后端均可本地启动的真实全栈项目（前端 `:3001`、后端 `:8088/api`），同时提供**管理端**（`/login` → `/`「数据概览」）与**客户端商城**（`/shop`、`/shop/login`）双入口，能覆盖登录、数据造数与落库断言、"登录页改版 → 自愈重定位 → 登录成功"完整链路，比单一自建演示页更接近真实工程现场。
-- **验证 / 影响**：e2e 被测层整体重写（页面对象、API 客户端、登录冒烟与自愈用例）；CI 与本地默认过滤统一为 `-m "e2e and not booking and not live"`，`booking` 用例只在本地跑（本地服务未启动时 skip）；知识库历史案例不清洗——修复案例按 `page_fingerprint` / selector 检索，与 SUT 品牌无关，旧页面案例仍可用，且不会误命中新页面。
+- **验证 / 影响**：e2e 被测层整体重写（页面对象、API 客户端、登录冒烟与自愈用例）；CI 与本地默认过滤统一为 `-m "e2e and not booking and not live and not ab"`，`booking` 用例只在本地跑（本地服务未启动时 skip）；知识库历史案例不清洗——修复案例按 `page_fingerprint` / selector 检索，与 SUT 品牌无关，旧页面案例仍可用，且不会误命中新页面。
 
 ### D27 · 自愈轮次审计与升级人工（2026-11-17）
 
@@ -96,9 +96,49 @@
 ### D28 · A/B 稳定性口径：构造 + 真实 SUT 双轨（2026-11-17）
 
 - **问题**：A/B 原本只有 3 个构造场景、单轮跑，只能回答"能不能修"，答不了"修得稳不稳"；且场景全在自建 demo 页，缺真实系统证据；`reports/` 被 gitignore，证据在公开仓库点不开。
-- **决策**：场景扩到 **12 个**（10 个构造 demo + 2 个真实票多星登录页注入），分 5 类失效形态（id 改版 / 链式断裂 / 属性重生成 / 文案微调 / DOM 结构变化）；`ab_compare` 增 `--rounds N`（多轮通过率 + **不稳定场景单列**，不并入成功）与 `--scenario-file`（真实 SUT 通道）；关键报告归档 `docs/evidence/` 并在文档里标注「本机单次 / 构造基线 / 非生产指标」。
-- **边界**：真实页只做「登录按钮 testid 改版」——票多星输入框无可访问名，改 testid 后启发式只有弱置信度，硬做会引入模型依赖；真实场景集 10~20 个仍属下一步。
-- **验证**：构造 10 场景 0/10 → 10/10、2 轮 20/20 不稳定 0；真实 SUT 2 场景 0/2 → 2/2、2 轮 4/4 不稳定 0；`pytest -m unit` 与 `-m "e2e and not booking and not live"` 全绿。
+- **决策**：场景扩到 **14 个**（10 个构造 demo + 4 个真实票多星页面改版），分 5 类失效形态（id 改版 / 链式断裂 / 属性重生成 / 文案微调 / DOM 结构变化）；`ab_compare` 增 `--rounds N`（多轮通过率 + **不稳定场景单列**，不并入成功）、`--scenario-file`（真实 SUT 通道）与**策略分布 / 误愈率**聚合；A/B 用例挂独立 marker `ab`，默认 e2e / CI 过滤排除；关键报告归档 `docs/evidence/` 并在文档里标注「本机单次 / 构造基线 / 非生产指标」。
+- **边界**：真实页只做「登录/搜索按钮 testid 改版 + 结构多包一层」——票多星输入框无可访问名，改 testid 后启发式只剩弱词元，硬做会引入模型依赖；真实场景集 10~20 个仍属下一步。
+- **验证**：构造 10 场景 0/10 → 10/10、2 轮 20/20 不稳定 0；真实 SUT 4 场景 0/4 → 4/4、2 轮 8/8 不稳定 0；报告策略分布均为 heuristic、误愈率 0%；`pytest -m unit` 与 `-m "e2e and not booking and not live and not ab"` 全绿。
+
+### D29 · 自愈可信度审计加固（2026-12-07）
+
+- **问题**：一轮全项目审计（静态检查 + 代码精读 + 只读复现）发现若干"文档声称已解决、代码没跟上"的
+  缺陷，其中三条会直接产生**错误的自愈动作或错误的外部结论**：① L3 语义向量把元素文本、附近兄弟与
+  标签路径拼在一起做字符 n-gram，结构信号主导，同页两个语义相反的按钮相似度实测 **0.96**（仅文本为
+  **0.00**），越过 `verified_sim`(0.92) 被自动采纳 → 自愈去点同页另一个控件；② `base_url` 内嵌
+  userinfo（`https://<key>@host/`）时，异常消息用 `urlsplit().netloc` 原样带出密钥，随日志/Allure 附件落地；
+  ③ A/B 报告的 B 组用 `-k healing` 过滤，而 `-k` 同时匹配 marker 名、A/B 模块带模块级
+  `pytest.mark.healing` → 实测收齐**两个变体**（20 条而非 10 条），B 轮多跑 A 组用例并可能因
+  `xfail(strict)` 的 XPASS 把退出码带成非 0。另有一批"护栏只存在于文档"的落差（dry_run / 高风险页豁免
+  无 e2e、本地提交门禁在 bootstrap 产出的 `.venv` 上 fail-open、CI 两个 job 无超时、通知把钉钉
+  `errcode` 当成功、熔断器随用例重建导致跨用例永不熔断）。
+- **决策**：
+  - **L3 输入收窄 + 身份护栏**：语义向量只编码元素自身的语义字段（文本 / aria-label / name /
+    placeholder / title / data-testid / id）；结构隔离由 L1 `repair_key` 承担。采纳前加身份护栏——
+    `repair_key` 或元素自身语义文本「两侧都有值但对不上」即拒绝（只写人审清单）；两侧都缺证据时放行
+    （否则升级后旧库 L3 复用会整体失效）。`embedding_version` 加 `-sem2` 段让旧向量退出 L3 分桶
+    （L1 不受影响）。
+  - **凭据脱敏**：端点标识只取 `hostname:port`，剥掉 userinfo。
+  - **A/B 变体隔离**：`-k "[variant]"` 按参数化 ID 定向；`main()` 用 `--collect-only` 核验两变体用例数
+    一致且非 0，不一致直接中止。
+  - **韧性层修正**：熔断器按「端点 + 模型 + 语义配置」在进程内复用（`reset_breakers()` 供测试隔离）；
+    半开探针改 `except BaseException` 释放；瞬态分类补 httpx/内置超时并读 `exc.response.status_code`；
+    成本口径统一走 `HealingReporter.cost_summary()`（按真实请求数，熔断短路不计）。
+  - **知识库一致性**：打开期去重改用「人审 > 命中次数 > 最早写入」保留策略（与运维 CLI 同一口径）；
+    去重键 `COALESCE(dom_fingerprint,'')`；索引按需重建；`hit_count` NULL 可累加；内存/SQLite
+    parity（脏 confidence / NULL 排序 / `bump_hit(None)` / `created_at=""`）；时间解析统一到
+    `parse_utc_iso`（兼容 `Z` 后缀，Python 3.10 可用）。
+  - **风控边界可测**：新增 `tests/e2e/test_risk_control_e2e.py`，用显式注入配置 + 无 fallback 的失效
+    定位器验证 dry_run 与 `exclude_url_patterns` 的真实链路语义。
+  - **CI / 工具链**：全部 job 加 `timeout-minutes`；publish 追加 `needs.unit.result == 'success'` 门禁；
+    propose-pr 区分"产物下载失败"与"本次无建议"；提交钩子优先探测 `.venv`；通知解析钉钉/企微 `errcode`。
+- **边界**：熔断状态仍为**单进程**（xdist 各 worker 独立）；`-sem2` 换版后旧向量不再参与 L3（属预期
+  失效，L1 精确命中不受影响）；身份护栏在"两侧都缺证据"时放行，属刻意放宽（无证据不等于证据为假）；
+  `dry_run` 下修复建议仍会写人审清单（`fix_proposals` 开关只作用于成功路径，失败路径的人审出口始终开）。
+- **验证**：`tests/unit/test_investigation_fixes.py`（30 条，逐条锁上述缺陷的反向行为）、
+  `tests/e2e/test_risk_control_e2e.py`（5 条真实链路）、`tests/unit/test_benchmark_probe.py`（7 条）；
+  全量 `pytest -m unit` 840 passed、`pytest -m "e2e and not booking and not live and not ab"` 27 passed；
+  `ruff check` / `ruff format --check` 全绿。
 
 ## 全部决策索引
 
@@ -131,4 +171,5 @@
 | D25 | 模型调用韧性 | `llm/resilience.py` 指数退避重试 + 三态熔断；瞬态重试、Fatal 不重试；`CircuitOpenError` 继承 `UnavailableError` 走既有降级；SDK 重试固定关闭；熔断状态单进程 | 异常分级长期无消费者；SDK 重试不可见且与业务层叠加成 9 次付费调用；模拟演示 31.55s → 6.30s |
 | D26 | 被测系统切换 | 由 ERP 类业务系统改为**票多星票务平台**（管理端 + 客户端商城双入口）；SUT 配置、账号 env、marker `booking`、页面对象与 API 客户端同步更名；CI 排除 booking | 原系统本地环境不可得；票多星前后端可本地启动、双入口覆盖真实登录与自愈链路，比自建演示页更接近真实工程现场 |
 | D27 | 轮次审计与升级人工 | `HealOutcome.round` 盖章轮次；`HealingRecord` 增 `round` / `escalate`；两轮耗尽且无 fallback → 记 `rounds_exhausted` 失败审计后抛错；看板单列「需人工」 | 原记录答不出"试了几轮/要不要人接手"；把"自愈失败"与"需人工"混为一谈会掩盖轮次上限失效 |
-| D28 | A/B 稳定性双轨口径 | 场景 12 个（10 构造 + 2 真实 SUT），5 类失效形态；`--rounds N` 多轮通过率 + 不稳定单列；`--scenario-file` 真实 SUT 通道；报告归档 `docs/evidence/` | 单轮 3 场景只能回答"能不能修"；真实页注入能回答"真实系统上是否成立"，构造 vs 真实必须分开标注 |
+| D28 | A/B 稳定性双轨口径 | 场景 14 个（10 构造 + 4 真实 SUT），5 类失效形态；`--rounds N` 多轮通过率 + 不稳定单列；`--scenario-file` 真实 SUT 通道；策略分布 / 误愈率聚合；独立 marker `ab`；报告归档 `docs/evidence/` | 单轮 3 场景只能回答"能不能修"；真实页注入能回答"真实系统上是否成立"，构造 vs 真实必须分开标注 |
+| D29 | 自愈可信度审计加固 | L3 向量只含元素自身语义字段 + 采纳前身份护栏（`-sem2` 版本段）；端点标识剥 userinfo；A/B 用 `-k "[variant]"` 并核验收集数；熔断器进程内跨实例复用、半开探针 `except BaseException` 释放；瞬态分类覆盖 httpx/内置超时 + `response.status_code`；成本统一按真实请求数；知识库去重保留信任标记 / parity / `parse_utc_iso` 单一实现；页面指纹含 hash 路由；CI 全 job 超时 + publish 需 unit 绿灯；提交钩子探测 `.venv`；通知校验 `errcode`；风控边界新增 e2e | 审计复现的三个高风险缺陷：L3 同页误命中（相似度 0.96 vs 阈值 0.92）、密钥随异常消息外泄、A/B 变体过滤器失效（20 条而非 10 条）；另有 dry_run / 提交门禁 / CI 超时 / 通知 errcode / 熔断跨用例失效等"护栏只在文档"的落差 |

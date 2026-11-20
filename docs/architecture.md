@@ -3,7 +3,7 @@
 
 > **定位**：AutoAiSelfHeal 的架构与**关键设计决策**（实现细节以 `src/selfheal/` 为准）。
 > **状态**：技术文档（事实源，与实现同步）
-> **最后更新**：2026-11-17 · 关联：[README.md](../README.md) 项目展示 · [decisions.md](decisions.md) 决策记录（D1–D28） · [evidence/](evidence/) 度量证据
+> **最后更新**：2026-12-07 · 关联：[README.md](../README.md) 项目展示 · [decisions.md](decisions.md) 决策记录（D1–D29） · [evidence/](evidence/) 度量证据
 
 AutoAiSelfHeal 的核心是一个「感知 → 诊断 → 决策 → 修复」的智能自愈闭环，架设在 Playwright 执行引擎之上。
 
@@ -62,12 +62,20 @@ marker 与目录一一对应（`pyproject.toml` 注册，`--strict-markers` 保�
 | 单元测试 | `unit` | `tests/unit/` | 无浏览器 / 网络 | CI 门禁 |
 | 端到端（自建页） | `e2e` | `tests/e2e/` 其余用例 | Playwright 浏览器内核 | CI e2e |
 | 端到端（真实 SUT） | `e2e` + `booking` | `tests/e2e/test_booking_*.py` | 本地票多星前端 3001 + 后端 8088 | 本地，CI 排除 |
+| A/B 对比场景 | `e2e` + `ab`（真实页再加 `booking`） | `tests/e2e/test_ab_*.py` | 构造页零依赖；真实页需本地 SUT | 显式 `python scripts/ab_compare.py`，CI 排除 |
 | 真实模型调用 | `live` | `test_llm_smoke` / `test_visual_smoke` | 可用 API Key（付费外呼） | 显式 `-m live` |
 
 - **基座 fixtures**（`tests/conftest.py`）：`settings` / `context` / `page` / `pom`（原生 Page）/ `healing_page`（`HealingPage`，自愈开启）/ `disabled_page` / `offline_healing_page`；engine 在 fixture 内惰性导入，`-m unit` 不依赖 playwright。
 - **SUT fixtures**：`booking_api`（管理端 API 客户端，session 级）、`booking_healing_page`（匿名 `HealingPage`，自愈开启、无登录态）、`booking_admin_page`（管理端已登录）、`booking_shop_page`（客户端已登录）；凭证缺失或服务不可达即 `pytest.skip`，不产生 ERROR。
 - **报告标签**：Allure feature 按 marker 优先级 `booking > healing > e2e > unit` 推导唯一标签，`booking` 用例归入「票多星票务平台」。
-- **CI / 本地过滤**：`pytest -m "e2e and not booking and not live"`——CI 的 e2e job 与常规本地 e2e 共用该口径，`booking` 与 `live` 只在本地显式运行。
+- **CI / 本地过滤**：`pytest -m "e2e and not booking and not live and not ab"`——CI 的 e2e job 与常规本地 e2e 共用该口径，`booking` / `live` / A/B 用例只在本地显式运行（A/B 走 `scripts/ab_compare.py`，脚本内部按 `-m "e2e and ab"` 选取）。
+- **A/B 变体隔离**：`ab_compare` 用 `-k "[variant]"` 按**参数化 ID** 定向，不能写裸变体名——`-k` 会同时匹配 marker 名，
+  而 A/B 模块带模块级 `pytest.mark.healing`，裸 `-k healing` 实测会收齐两个变体（20 条）。`main()` 开跑前用
+  `--collect-only` 核对两变体用例数一致且非 0，不一致直接中止（不产出"看起来正常"的错报告）。
+- **e2e 基线守卫与风控边界的例外**：`conftest` 的 `_e2e_baseline_guard` 会在本机 `dry_run: true` / 关闭自愈时
+  直接 fail（防止本机配置把 e2e 跑成另一种模式）。风控边界本身的验证（`tests/e2e/test_risk_control_e2e.py`）
+  因此**显式注入独立配置**（不经 session 级 `settings`），用无 `fallback` 的失效定位器跑真实链路：
+  dry_run 下"只出建议、不换定位器、不落库"，URL 命中 `exclude_url_patterns` 时"不触发自愈、记豁免审计"。
 
 ## 分层
 
@@ -148,6 +156,14 @@ marker 与目录一一对应（`pyproject.toml` 注册，`--strict-markers` 保�
 > 编号化、可追溯的决策记录见 [decisions.md](decisions.md)；本节只保留设计层面的要点。
 
 - **知识库优先**：调 LLM 前先查 `knowledge/` 命中的修复案例 / 弹窗特征（L1 → 旧式指纹 → L3 语义），降本增效。
+- **L3 语义检索的输入与身份护栏**：语义向量**只编码元素自身的语义字段**（文本 / aria-label /
+  name / placeholder / title / data-testid / id），**不含兄弟文本与标签路径**——那两项在同一父节点下的
+  任意两个元素之间几乎相同，字符 n-gram 会把「登录」和「取消」两个按钮的余弦相似度从 0.00 抬到
+  0.93+（实测），直接越过 `verified_sim` 被自动采纳，导致自愈去点同页另一个控件。结构隔离由 L1
+  的 `repair_key` 承担。**命中后还有身份护栏**：`repair_key` 或元素自身语义文本「两侧都有值但
+  对不上」即拒绝采纳（只写人审清单），`selector_exists` 只能校验唯一命中、校验不了"是不是同一个
+  控件"。上下文完全无语义字段（纯图标按钮）时 L3 直接跳过、降级 L4——没有语义依据就不做语义匹配。
+  向量输入口径变化时 `embedding_version` 带 `-sem2` 段，旧向量自然退出 L3 分桶（L1 不受影响）。
 - **provider 无关**：模型调用经 `llm/base.py` 抽象 + `llm/registry.py` 注册 + `llm/factory.py` 构建；业务代码不 import 具体 SDK，
   切 provider 只改 `config/settings.yaml`（**`base_url` / `model` 必须与 key 所属平台一致**）。
 - **策略可插拔**：策略继承 `agent/strategies/base.py`，由 `fix_generator` 按 `strategy_order` 与置信度 / 成本调度。
@@ -156,7 +172,7 @@ marker 与目录一一对应（`pyproject.toml` 注册，`--strict-markers` 保�
   按策略独立阈值（`strategy_thresholds` / `strategy_early_accept`）裁决，缺省回退全局。
   **逐候选裁决**：每个候选先按自己策略的阈值过滤，合格者才参与"取最优"——高置信但未达自身阈值的候选
   不会遮蔽低置信但已达标的候选；被拒候选仍进人审建议出口，不丢审计信息。
-- **双来源交叉校验**：`agent/dom/parser.py` 同时用静态 HTMLParser 与 Playwright 原生查询；策略链优先原生候选、静态兜底，
+- **双来源交叉校验**：`selfheal/dom/parser.py` 同时用静态 HTMLParser 与 Playwright 原生查询；策略链优先原生候选、静态兜底，
   两来源口径漂移记 warning 进 `Scene`。
 - **护栏与隔离**：候选采纳与知识复用（L1 / L3）前验证 selector **唯一命中**（多命中会被 Playwright strict mode
   直接拒绝，属硬底线）；**可交互性**（visible / enabled）按动作区分作早接受门槛 / 同分 tie-break 信号而非淘汰条件——`set_input_files`
@@ -190,21 +206,65 @@ marker 与目录一一对应（`pyproject.toml` 注册，`--strict-markers` 保�
   加载期校验 `0 <= min_sim <= fresh_sim <= verified_sim <= 1`，倒挂直接 `ValueError`
   （"更严的信任条件反而更易采纳"属静默错误）。不传配置时逐值等于原模块常量（零回归）。
   边界：阈值可标定，但**分桶粒度仍按 `page_fingerprint`**（见下节「边界与下一步」）。
-- **知识库运维 CLI（D24，2026-11-12）**：`scripts/knowledge_admin.py` 提供 `--stats / --prune / --dedupe / --export`；
-  写操作**默认 dry-run**（需显式 `--apply`），`--prune` 只删「未人审 + 命中 0 次 + 超龄」的案例，
-  **已人审或被复用过的永不自动删除**。只动知识库数据、不改代码与定位器；连接沿用 WAL + `busy_timeout=30000`，
-  避免与运行中的用例抢锁。人审标记仍由 `scripts/verify_case.py` 负责（职责分离）。
-- **模型层护栏（2026-10-08）**：超时 / 输出上限 / 重试次数 / 图片体积上限全部可配（`LLMConfig`、`VisionConfig`）；
-  超限截图经 Pillow 降质 / 缩放转 JPEG（缺 Pillow 记 warning 后发原图）；异常分级为
-  `FatalUnavailableError`（鉴权 / 参数，重试无用）与 `TransientUnavailableError`（限流 / 超时 / 5xx，可重试），
-  统一继承 `UnavailableError` 以保持既有降级契约；错误信息带 provider / model / 端点主机（**不含密钥**）。
+- **知识库运维 CLI（D24，2026-11-12；2026-12-07 一致性加固）**：`scripts/knowledge_admin.py` 提供
+  `--stats / --prune / --dedupe / --export`；写操作**默认 dry-run**（需显式 `--apply`），`--prune` 只删
+  「未人审 + 命中 0 次 + 超龄」的案例，**已人审或被复用过的永不自动删除**。只动知识库数据、不改代码与
+  定位器；连接沿用 WAL + `busy_timeout=30000`，避免与运行中的用例抢锁。人审标记仍由
+  `scripts/verify_case.py` 负责（职责分离）。
+  **一致性修复（2026-12-07）**：
+  - **打开期去重与运维 CLI 同一保留策略**（人审 > 命中次数 > 最早写入）。早期 store 打开时按
+    `MIN(rowid)` 硬删，会把 `is_verified=1` / `hit_count>0` 的行删掉、只留未审未命中的，直接瓦解
+    L3 的信任来源（实测：先插未审行、后插已人审+命中 5 次行 → 去重后存活的是未审那行）。
+  - **去重键与写侧 upsert 键一致**：`dom_fingerprint` 用 `COALESCE(...,'')` 折叠，否则旧库的
+    `NULL` 指纹行既不受 UNIQUE 约束、也不会被去重探测看到 → 每写一次多一行、无界增长。
+  - **索引重建改为按需**：只在 `idx_popups_signature` 确实非唯一时才 DROP+CREATE。无条件重建会在
+    多进程（xdist / 多项目共享库）并发打开时撞 `IntegrityError`，工厂捕获后**静默降级 memory**
+    （本会话所有沉淀丢失）；且每次 open 都拿排他写锁，与 WAL 的读写并发相悖。
+  - **`hit_count` 的 `NULL` 可累加**（`COALESCE(hit_count,0)+1`）：`NULL+1` 仍是 `NULL`，会让被复用过的
+    历史案例永远显示"从未命中"，`--prune` 的 `hit_count>0` 保护对它失效。
+  - **内存 / SQLite 双端 parity**：脏 `confidence` 容错、`NULL`/负值排序口径、`bump_hit(None)`
+    语义、`created_at=""` 归一全部对齐（早期内存端会 `float("abc")` 崩溃、两端选出不同赢家、
+    `None == None` 误加热度）。时间解析统一到 `knowledge/base.parse_utc_iso`（兼容 `Z` 后缀——
+    Python 3.10 的 `fromisoformat` 不认，而本项目声明支持 3.10）。
+  - **L3 新鲜窗口双端有界**：未来时间戳一律判"不新鲜"（早期只判上界，脏案例能获得无限期免人审
+    自动采纳权）。
+- **模型层护栏（2026-10-08，2026-12-07 加固）**：超时 / 输出上限 / 重试次数 / 图片体积上限全部可配
+  （`LLMConfig`、`VisionConfig`）；超限截图经 Pillow 降质 / 缩放转 JPEG，**压不到上限内时返回 None
+  并记 warning 按原图发送**（早期返回"最小但仍超限"的字节且不打日志，调用方误以为压缩成功，
+  服务端 400 → 视觉策略永久"永不生效"）；媒体类型按**魔术字节**判定（不再按"是否超限"猜，
+  否则小 JPEG 会被标成 `image/png`）；异常分级为 `FatalUnavailableError`（鉴权 / 参数，重试无用）
+  与 `TransientUnavailableError`（限流 / 超时 / 连接失败 / 5xx，可重试），统一继承 `UnavailableError`
+  以保持既有降级契约；错误信息带 provider / model / 端点**主机**——`base_url` 里的 userinfo
+  （`https://<key>@host/`）会被剥掉，**不含密钥**（早期用 `urlsplit().netloc` 会原样带出）。
+- **输出截断检测（2026-12-07）**：两个客户端都读 `finish_reason`，为 `length` 时抛
+  `TransientUnavailableError`（可重试、进熔断计数）而非把半截 JSON 当"模型没给候选"——
+  否则现象与"确实找不到"无从区分，且钱已经花了。`content` 为数组形态（部分 OpenAI 兼容网关
+  即便纯文本请求也返回 `[{type:text,...}]`）会被归一成字符串，`extract_json` 也加了非字符串守卫。
+- **provider 构造失败降级（2026-12-07）**：`get_llm_for_settings` / `get_vision_for_settings` 的
+  "任一步不满足返回 None"契约现在覆盖 `TypeError` / `ValueError`——provider 工厂签名不匹配或
+  SDK 拒绝构造参数（如非法 `base_url`）属配置错配，必须降级并记 warning，不能让整批用例 error。
 - **弹窗关闭的作用域与信号分级（2026-10-08）**：知识命中的关闭点击**限定在弹窗容器内**；
   候选按"强信号（整串等于关闭类标签）优先、弱信号（子串命中，如"关闭订单"）兜底"分级，降低误点业务控件风险。
-- **模型调用韧性（D25，2026-11-10）**：瞬态故障（429 / 超时 / 5xx / 连接失败）按 `llm.retry` 指数退避重试，
-  连续 `circuit_breaker.failure_threshold` 次逻辑调用失败后打开熔断（冷却后半开单探针）；熔断期间抛
-  `CircuitOpenError`（`UnavailableError` 子类）直接走既有降级链。Fatal（401/403/400/404）不重试、不参与熔断计数。
-  **SDK 自带重试固定关闭**（`llm/factory.py` 传 `max_retries=0`），避免本层与 SDK 叠加成 3×3=9 次付费调用；
-  熔断状态为单进程（xdist 各 worker 独立）；重试 / 熔断计数进 `reporter.stats`，成本按**真实尝试次数**估算。
+- **模型调用韧性（D25，2026-11-10；2026-12-07 加固）**：瞬态故障（429 / 超时 / 5xx / 连接失败）按
+  `llm.retry` 指数退避重试，连续 `circuit_breaker.failure_threshold` 次逻辑调用失败后打开熔断
+  （冷却后半开单探针）；熔断期间抛 `CircuitOpenError`（`UnavailableError` 子类）直接走既有降级链。
+  Fatal（401/403/400/404）不重试、不参与熔断计数。
+  **SDK 自带重试固定关闭**（`llm/factory.py` 传 `max_retries=0`），避免本层与 SDK 叠加成 3×3=9 次付费调用。
+  **熔断器按「端点 + 模型 + 语义配置」在进程内复用**（`llm/resilience._BREAKERS`）：客户端实例的
+  生命周期只是一个用例（`HealingPage` 是 function 级 fixture），若熔断器随客户端新建，连续失败计数会
+  在每个用例开头归零，默认阈值 3 在单次自愈（≤2 次逻辑调用）内永远不可达 → 熔断在实际装配路径上
+  **从不触发**（早期 D25 的收益在真实链路不成立，e2e 之所以通过是因为用例手工注入了低阈值 breaker）。
+  熔断状态为单进程（xdist 各 worker 独立）；`reset_breakers()` 供测试隔离与运维手动恢复。
+  **半开探针遇 `BaseException` 也必须释放**（`KeyboardInterrupt` 穿经调用栈时）：早期只捕 `Exception`，
+  漏释放会让熔断器永久卡 HALF_OPEN——此后全部调用直接短路、冷却时间不再起算，只能重启进程恢复。
+  重试 / 熔断计数进 `reporter.stats`，**成本与看板一律按真实请求数（attempts）估算**：
+  `conftest` 的会话成本改走 `HealingReporter.cost_summary()`（与单测锁定同一实现），熔断短路也
+  不再让计数代理虚增 `llm_calls`（无真实请求发出就不计数）。
+- **瞬态异常分类覆盖 HTTP 客户端（2026-12-07）**：除按异常类名白名单，还读
+  `exc.status_code` **以及 `exc.response.status_code`**（httpx 把码放在 response 上）并接受数字串，
+  同时把 `TimeoutError` / `ReadTimeout` / `ConnectError` / `RemoteProtocolError` 等内置与 httpx
+  类型纳入瞬态集合——早期只认 `*TimeoutError` 命名，这些"典型瞬态"会落回基类
+  `UnavailableError`，既不重试也不计熔断（静默失效）。
 - **候选裁决与定位器唯一性**：修复两个审计复现的缺陷——①阈值裁决改为「逐候选按自身阈值过滤后再比」
   （此前先按原始置信度取最大、再用赢家自己的阈值裁决，会让高置信未达标候选遮蔽低置信达标候选，导致本可修复却判失败）；
   ②`selector_exists` 从"存在即可"升级为"**唯一命中**"，统一用于候选采纳 / 知识复用 / `verified` 判定
@@ -221,17 +281,27 @@ marker 与目录一一对应（`pyproject.toml` 注册，`--strict-markers` 保�
 > 其他文档（README / decisions / 面试材料）**只引用本表，不复述数字**；换机器重跑会浮动，
 > 归档证据见 `docs/evidence/`，每份报告都写明测量条件与复现命令。
 
-| 度量 | 当前值（2026-11-17 本机） | 口径 | 复现命令 |
+| 度量 | 当前值（2026-12-07 本机） | 口径 | 复现命令 |
 | --- | --- | --- | --- |
-| 单元测试 | **791 passed** | 不依赖浏览器 / 网络；含编码、注释、分层、提交信息门禁 | `pytest -m unit --basetemp=.cache/pytest-tmp` |
-| e2e（默认口径） | **32 passed / 10 xfailed** | 排除 `booking` / `live`；10 个 xfailed 是 A/B 场景的 `disabled` 变体（无自愈预期失败） | `pytest -m "e2e and not booking and not live"` |
+| 单元测试 | **840 passed** | 不依赖浏览器 / 网络；含编码、注释、分层、提交信息门禁 | `pytest -m unit --basetemp=.cache/pytest-tmp` |
+| e2e（默认口径） | **27 passed / 0 xfailed** | 排除 `booking` / `live` / `ab`；A/B 由 `ab_compare` 独立运行（默认 CI 不跑） | `pytest -m "e2e and not booking and not live and not ab"` |
 | A/B 构造场景（单轮） | 关闭 **0/10**、开启 **10/10**，人工修复 10 → 0，LLM/VLM **0 次**、¥0 | 10 个构造失效场景 × 双变体；确定性启发式，不依赖模型 | `python scripts/ab_compare.py` |
 | A/B 构造场景（2 轮） | 通过率 **20/20**，不稳定 **0** | 场景 × 轮次口径；「不稳定」= 部分轮次通过（flaky） | `python scripts/ab_compare.py --rounds 2` |
-| A/B 真实 SUT（单轮） | 关闭 **0/2**、开启 **2/2** | 票多星管理端 / 商城登录按钮改版注入；需本地 SUT | `python scripts/ab_compare.py --scenario-file tests/e2e/test_ab_booking_scenarios.py` |
-| A/B 真实 SUT（2 轮） | 通过率 **4/4**，不稳定 **0** | 同上 × 2 轮 | 同上 + `--rounds 2` |
+| A/B 真实 SUT（单轮） | 关闭 **0/4**、开启 **4/4** | 票多星登录/搜索按钮改版与结构多包一层；需本地 SUT | `python scripts/ab_compare.py --scenario-file tests/e2e/test_ab_booking_scenarios.py` |
+| A/B 真实 SUT（2 轮） | 通过率 **8/8**，不稳定 **0** | 同上 × 2 轮 | 同上 + `--rounds 2` |
+| A/B 报告补充指标 | 策略分布 **heuristic 全部命中**；误愈率 **0%**（0/10 构造、0/4 真实） | 来自 healing 轮自愈记录快照；flaky/success | 同上 |
 | 自愈触发延迟（单条） | **34.72s → 7.09s（-80%）** | 同机单次；唯一变量 `healing.probe.enabled` | `python scripts/benchmark_probe.py` |
 | 自愈触发延迟（全量 e2e） | **726.53s → 169.94s（-77%）** | `--full` 口径（含 pytest / 浏览器启动开销），**不可与单条口径换算** | `python scripts/benchmark_probe.py --full` |
-| 模型端点韧性 | **31.55s → 6.30s（-80%）**，请求 **45 → 9** | 默认参数（15 次逻辑调用 / 200ms / 熔断阈值 3）；模拟 429，数字为模拟值 | `python scripts/resilience_demo.py` |
+| 模型端点韧性 | **31.55s → 6.30s（-80%）**，请求 **45 → 9** | 脚本内置参数（15 次逻辑调用 / 200ms / 熔断阈值 3 / 冷却 60s；配置默认冷却 30s，脚本刻意用更长冷却以便观察）；模拟 429，数字为模拟值 | `python scripts/resilience_demo.py` |
+
+**口径纪律（机器可校验的部分）**：
+
+- 单条与全量两种耗时口径**不可换算**（固定开销占比不同）；`benchmark_probe` 的缓存也按口径分区，
+  `--skip-run` 拒绝跨口径复用。
+- 配置示例与代码 docstring **不写裸数字**，一律指向本表——同一批数字出现两处必然漂移
+  （此前 `config/settings.example.yaml` 与 `config.py` 的 docstring 各留了一套与本节冲突的旧值）。
+- 本表数字与 CI 实际值不强制相等（CI 的 Python / 依赖版本可能不同），但**同一份代码在本机
+  同一命令下的值必须与表一致**；改动数字请连同复现日期一起更新。
 
 **度量边界**：以上都是本机单次测量或构造基线，**不是生产指标**；真实场景集扩充（10~20 个真实页面注入）
 仍是下一步——在补齐之前，禁止把构造基线的比例写成「日常场景修复率」。
@@ -308,15 +378,24 @@ Allure 桥 + GitHub Pages 发布；通知基建（定时回归 cron 未启用）
 成本按真实尝试计、假 provider e2e）；**2026-11-12 延迟与知识库**（D22 自愈触发快速探测、D23 L3 阈值外置、
 D24 知识库运维 CLI）；**2026-11-17 被测系统切换**（D26：管理端 + 客户端商城双入口的真实全栈系统，
 e2e 被测层、fixture 与 marker 同步更名）；**2026-11-17 统计与证据**（D27 轮次审计 / 升级人工、
-D28 A/B 稳定性双轨口径：10 个构造场景 + 2 个真实 SUT 场景、多轮稳定性报告、`docs/evidence/` 归档）。
+D28 A/B 稳定性双轨口径：10 个构造场景 + 4 个真实 SUT 场景、多轮稳定性报告、
+策略分布 / 误愈率指标、独立 marker `ab`、`docs/evidence/` 归档）；
+**2026-12-07 审计加固**（D29：L3 语义向量只用元素自身语义字段 + 采纳前身份护栏、
+A/B 变体隔离与收集数守卫、熔断器进程内跨实例复用与半开探针释放、异常分类覆盖 httpx/内置超时、
+密钥脱敏、输出截断检测、成本按真实请求数统一口径、知识库去重保留信任标记 / parity / 时间解析单一实现、
+页面指纹含 hash 路由、CI 全 job 超时与发布门禁、提交钩子 `.venv` 探测、通知 errcode 校验、
+风控边界 e2e 覆盖）。
 
 **边界与下一步**（明细见维护者本地记录，不随代码入库）：
 
-- **真实场景集仍偏小**：当前 12 个 A/B 场景 = 10 个构造 + 2 个真实 SUT（登录按钮改版）。
+- **真实场景集仍偏小**：当前 14 个 A/B 场景 = 10 个构造 + 4 个真实 SUT（登录/搜索按钮 testid 改版 + 结构多包一层）。
   真实页注入受"可观测锚点"限制（输入框无可访问名，改 testid 后启发式只有弱置信度），
   扩充到 10~20 个真实场景需要更多页面观测点，是下一步第一优先级。
-- **L3 分桶仍按 `page_fingerprint`**（URL 路径 + DOM 结构哈希）：前端改版会换桶，极端情况下历史修复在换桶后不被检索到。
-  计划 §3.2 的 **URL 路径分桶未实施**，列为下一步；当前取舍是不引入跨桶检索，避免把不同页面的修复互相污染。
+- **L3 分桶仍按 `page_fingerprint`**（URL 路由 + DOM 结构哈希）：前端改版会换桶，极端情况下历史修复在换桶后不被检索到。
+  URL 路径分桶方案未实施（当前取舍是不引入跨桶检索，避免把不同页面的修复互相污染）。
+  **2026-12-07 已修正**：指纹的路由部分现在包含 **hash 路由段**（`#/login` vs `#/order`），并把空 path
+  归一为 `/`——早期只取 `urlparse().path`，hash 路由 SPA 的所有页面 path 都是 `/`、共用同一个桶
+  （跨页误采纳），而 `https://x` 与 `https://x/` 又分属两个桶（同页产生两套知识）。
 - **iframe / Shadow DOM 自愈**：跨 frame 候选解析与存在性验证属架构级改动，当前定位在 POM 的 `locator()` 边界，
   先做评估 spike 再决定是否立项。
 - **其余路线**：自愈指标跨运行时间序列；定时回归 cron 启用；视觉成本重估、链节点级描述、链式低置信兜底、
