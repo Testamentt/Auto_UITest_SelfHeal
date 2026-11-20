@@ -23,7 +23,10 @@ class RepairCase:
 
     语义化扩展字段：
     - page_fingerprint: URL 路径 + 关键 DOM 结构哈希（页面隔离，防跨页误修复）。
-    - repair_key: md5(page_fingerprint + 元素文本 + 标签路径)，L1 精确命中键（确定性哈希）。
+    - repair_key: md5(page_fingerprint + 标签路径)，L1 精确命中键（确定性哈希）。
+    - semantic_text: 写入时元素**自身**的语义字段（文本 + aria-label 等），L3 身份护栏用。
+      刻意不存兄弟文本/标签路径：那是结构信号（由 repair_key 承担），混进语义身份比对会把
+      "同页不同元素"误判成同一个（详见 `dom/extractor.ElementContext.semantic_text`）。
     - embedding / embedding_version: 本地向量（BLOB）与版本（迁移用）。
     - hit_count / last_hit_at: 命中次数与时间（热度与衰减）。
     - is_verified: 人工确认标记（防误修复自命中）。
@@ -38,6 +41,7 @@ class RepairCase:
     dom_fingerprint: str | None = None  # 旧相似度指纹（保留兼容）
     page_fingerprint: str | None = None
     repair_key: str | None = None
+    semantic_text: str | None = None
     embedding: bytes | None = None
     embedding_version: str | None = None
     hit_count: int = 0

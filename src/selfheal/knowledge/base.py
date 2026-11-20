@@ -38,7 +38,7 @@ def utc_now_iso() -> str:
 
 
 def utc_now_iso_if_missing(raw: str | None) -> str:
-    """``created_at`` 写入归一：未提供（``None``）时补当前 UTC ISO 串，已提供原样返回。
+    """``created_at`` 写入归一：未提供（``None`` / 空串 / 纯空白）时补当前 UTC ISO 串。
 
     背景：两端曾各自兜底——SQLite 靠列默认值 ``DEFAULT CURRENT_TIMESTAMP`` 产出
     ``"2026-10-08 12:00:00"``（空格分隔、无时区），内存后端写入方不传则整字段为 ``None``，
@@ -46,10 +46,41 @@ def utc_now_iso_if_missing(raw: str | None) -> str:
     ``agent/strategies/semantic._is_fresh``（L3 七天新鲜窗口）的判定口径。
 
     约定：写入侧统一调用本函数补齐，读出侧再按同一契约归一（SQLite 读侧兼容旧空格格式），
-    因此两端读出的 ``created_at`` 必然同格式、同可解析性。空串等假值视为已提供、不覆盖
-    （与 SQLite 列默认值只在字段缺席时生效的语义保持一致）。
+    因此两端读出的 ``created_at`` 必然同格式、同可解析性。
+
+    **空串按缺席处理**（此前注释写"空串视为已提供"，但 SQLite 读侧把 ``""`` 归一成 ``None``，
+    内存端却原样保留 ``""`` —— 两端读出不一致，违反本文件的格式契约）。空串没有任何
+    可解析的时间语义，补一个真实时刻比保留一个"看似有时间"的空值更诚实。
     """
-    return raw if raw is not None else utc_now_iso()
+    return raw if raw and raw.strip() else utc_now_iso()
+
+
+def parse_utc_iso(raw: str | None) -> datetime | None:
+    """把知识库时间字段解析为 tz-aware ``datetime``；不可解析返回 ``None``。
+
+    **单一实现**：此前同一段逻辑在 ``sqlite_store._normalize_utc_iso``、
+    ``semantic._is_fresh``、``knowledge_admin._parse_created_at`` 各写一份，已出现漂移
+    （三处对 ``Z`` 后缀、对空串的处理不一致）。统一到本函数后，改动只需一处。
+
+    兼容形态（全部归一到 UTC）：
+    - 当前写入口径：``2026-10-13T02:41:24+00:00``（``utc_now_iso()``）；
+    - SQLite 历史口径：``2026-09-01 03:09:05``（空格分隔、无时区，未写入默认端的
+      ``CURRENT_TIMESTAMP`` 产物）——按 UTC 解释；
+    - **``Z`` 后缀**（``2026-10-13T02:41:24Z``）：``datetime.fromisoformat`` 在 Python 3.10
+      不接受它（3.11 起才支持），而本项目声明 ``requires-python >= 3.10``，且
+      ``reporting/fix_proposals.py`` 自己就产出 ``Z`` 结尾时间戳。不归一化的话，在 3.10 上
+      会静默走进"不可解析 → 不新鲜 / 原样返回"分支。
+    """
+    if not raw or not str(raw).strip():
+        return None
+    text = str(raw).strip()
+    if text.endswith(("Z", "z")):
+        text = f"{text[:-1]}+00:00"
+    try:
+        parsed = datetime.fromisoformat(text.replace(" ", "T"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
 
 
 class KnowledgeBackend(Protocol):

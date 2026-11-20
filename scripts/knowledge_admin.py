@@ -35,6 +35,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from selfheal.config import load_settings  # noqa: E402
+from selfheal.knowledge.base import parse_utc_iso  # noqa: E402
 
 # upsert 唯一键（与 schema 的 UNIQUE(original_selector, new_selector, dom_fingerprint) 对齐；
 # NULL 指纹归一为 "" 才能正确分组——SQLite 的 UNIQUE 对 NULL 不生效）
@@ -139,20 +140,11 @@ def _cutoff_iso(days: int) -> str:
 def _parse_created_at(raw: str | None) -> datetime | None:
     """把 `created_at` 解析为 tz-aware datetime；无法解析返回 None（保守：不删）。
 
-    兼容两种历史格式（见 `knowledge/base.py` 的时间契约）：
-    - ISO 8601：``2026-10-13T02:41:24+00:00``（当前写入格式）；
-    - SQLite 历史格式：``2026-09-01 03:09:05``（空格分隔、无时区，早期 CURRENT_TIMESTAMP 产物）。
+    走 `knowledge.base.parse_utc_iso`（**单一实现**）：同一段逻辑此前在本脚本、
+    `sqlite_store._normalize_utc_iso`、`semantic._is_fresh` 各写一份且已漂移
+    （`Z` 后缀与空串处理不一致）。保留本函数名是为了既有调用点与单测不受影响。
     """
-    if not raw:
-        return None
-    text = str(raw).strip()
-    if not text:
-        return None
-    try:
-        parsed = datetime.fromisoformat(text.replace(" ", "T"))
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+    return parse_utc_iso(raw)
 
 
 def _select_prune_candidates(conn: sqlite3.Connection, cutoff: datetime) -> list[int]:

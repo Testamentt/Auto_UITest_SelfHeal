@@ -15,10 +15,28 @@ from selfheal.dom.selector_builder import build_stable_selector
 
 
 def _url_path(url: str) -> str:
-    """取 URL 的路径部分（去 query/fragment），作为页面隔离的一部分。"""
+    """取 URL 的**路由标识**（path + 前端路由片段），作为页面隔离的一部分。
+
+    为什么不能只取 `urlparse(url).path`：hash 路由的 SPA（React Router 的 hash 模式、
+    早期 Vue 脚手架）所有页面 path 都是 `/`，仅靠 `#/login`、`#/order` 区分；只取 path
+    会让这些页面共用同一个 page_fingerprint 桶 → L3 跨页误采纳、L1 键碰撞。
+
+    同时把空 path 归一成 `/`：`https://x` 与 `https://x/` 此前分属两个桶，同一页面产生
+    两套知识（命中率减半且现象隐蔽）。
+
+    query / fragment 里的**路由段**保留，但剔除纯噪声（跳到顶部的锚点 `#`、空片段）。
+    不把整个 query 拼进指纹：埋点参数（utm_*）与时间戳参数会让同一页面每次换桶。
+    """
     from urllib.parse import urlparse
 
-    return urlparse(url).path or url or ""
+    parsed = urlparse(url or "")
+    path = parsed.path or "/"
+    route = ""
+    # hash 路由：`#/order/123`；纯锚点（`#section`）不是路由，忽略
+    fragment = (parsed.fragment or "").strip()
+    if fragment.startswith("/") or fragment.startswith("!"):
+        route = f"#{fragment}"
+    return f"{path}{route}"
 
 
 def dom_fingerprint(dom: str | None) -> str | None:

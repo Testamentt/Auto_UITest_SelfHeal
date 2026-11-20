@@ -26,18 +26,25 @@ from selfheal.knowledge.schema import PopupFeature, RepairCase, RepairQuery
 
 
 def _normalize_confidence(value: float | None) -> float:
-    """confidence 的 NULL / 负值归一（与 SQLite 端同规则，实现各自独立）。
+    """confidence 的 NULL / 非数值 / 负值归一（与 SQLite 端同规则，实现各自独立）。
 
-    内存端正常写入即 0.0–1.0，本函数是**契约护栏**：调用方塞了 ``None`` / 负值时，与 SQLite
-    端（``sqlite_store._normalize_confidence``）归一到同一取值，保证两端读出的 ``confidence``
-    逐值相同、排序结论一致（脏库含负值时两端曾排序相反）。
+    内存端正常写入即 0.0–1.0，本函数是**契约护栏**：调用方塞了 ``None`` / 非数值 / 负值时，
+    与 SQLite 端（``sqlite_store._normalize_confidence``）归一到同一取值，保证两端读出的
+    ``confidence`` 逐值相同、排序结论一致。
+
+    非数值容错（``ValueError`` / ``TypeError`` → 0.0）此前只有 SQLite 侧有，内存侧会直接
+    `float("abc")` 抛异常炸掉整条读路径 —— 同一份脏库在两端一个降级一个崩溃，parity 破裂。
 
     刻意**不**夹取 ``> 1.0``：越上界的置信度属无效数据，由 ``fix_generator.lookup_knowledge``
     的 ``0.0 <= conf <= 1.0`` 门槛 fail-closed 拒绝；在此洗成 1.0 会静默绕过该门槛。
     """
     if value is None:
         return 0.0
-    return max(0.0, float(value))
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return max(0.0, numeric)
 
 
 def _normalized_case(case: RepairCase) -> RepairCase:
@@ -69,7 +76,7 @@ class KnowledgeStore:
         """沉淀一条修复案例：按键 upsert，已存在则更新（对齐 SQLite 的 ON CONFLICT）。
 
         覆盖列与 SQLite 的 DO UPDATE 清单完全一致：strategy / confidence / page_url /
-        page_fingerprint / repair_key / embedding / embedding_version；
+        page_fingerprint / repair_key / semantic_text / embedding / embedding_version；
         hit_count / last_hit_at / is_verified / created_at 保留原值——尤其 is_verified 是
         人工审核标记，再次沉淀不得静默清除（L3 防污染自动采纳依赖该信任状态）。
 
@@ -134,15 +141,25 @@ class KnowledgeStore:
         return ordered[0]
 
     def find_by_repair_key(self, repair_key: str) -> RepairCase | None:
-        """L1：按确定性 repair_key 精确命中（读出归一 confidence，与 SQLite 端对称）。"""
-        for case in self._repairs:
-            if case.repair_key == repair_key:
-                return _normalized_case(case)
+        """L1：按确定性 repair_key 精确命中（读出归一 confidence，与 SQLite 端对称）。
+
+        同键多行时按「人审 > 命中次数 > 最新写入」取最优（SQLite 端用同一 ORDER BY
+        语义），避免两端对同一脏库返回不同行。
+        """
+        matches = [c for c in self._repairs if c.repair_key == repair_key]
+        if not matches:
+            return None
+        best = max(
+            matches,
+            key=lambda c: (bool(c.is_verified), c.hit_count or 0),
+        )
+        return _normalized_case(best)
 
     def query(self, q: RepairQuery) -> list[tuple[RepairCase, str]]:
         """按优先级返回候选（L1 精确命中优先，其次旧式 selector+指纹）；可能为空列表。
 
-        去重按 (new_selector, confidence)：同一案例经两条路径取回时不重复追加。
+        去重键 = **修复目标身份 (repair_key, new_selector)**（与 SQLite 端同口径）：
+        同一案例经两条路径取回时 confidence 可能不同，用旧键会重复追加并重复累加热度。
         """
         results: list[tuple[RepairCase, str]] = []
         if q.repair_key:
@@ -151,7 +168,7 @@ class KnowledgeStore:
                 results.append((case, "l1"))
         legacy = self.find_repair(q.original_selector, q.dom_fingerprint)
         if legacy is not None and not any(
-            (c.new_selector, c.confidence) == (legacy.new_selector, legacy.confidence)
+            (c.repair_key, c.new_selector) == (legacy.repair_key, legacy.new_selector)
             for c, _s in results
         ):
             results.append((legacy, "legacy"))
@@ -195,21 +212,29 @@ class KnowledgeStore:
                 break
         return results
 
-    def bump_hit(self, repair_key: str) -> None:
+    def bump_hit(self, repair_key: str | None) -> None:
         """命中递增（热度 / 衰减用）。
 
         last_hit_at 统一写 UTC ISO 串（见 base.utc_now_iso），与 SQLite 端同格式——
         修复前 SQLite 端写 ``datetime('now')``（空格分隔、无时区），两端读出的字符串
         不可互认。
+
+        ``repair_key`` 为空（静态上下文沉淀的案例没有 L1 键）时**直接返回**：早期实现
+        用 ``case.repair_key == repair_key`` 匹配，``None == None`` 会把热度错误地加到
+        "第一条无键案例"上（SQLite 端 `WHERE repair_key = NULL` 恒不命中，双方行为相反）。
         """
+        if not repair_key:
+            return
         for case in self._repairs:
             if case.repair_key == repair_key:
                 case.hit_count += 1
                 case.last_hit_at = utc_now_iso()
                 return
 
-    def set_verified(self, repair_key: str, verified: bool) -> None:
-        """人工审核标记。"""
+    def set_verified(self, repair_key: str | None, verified: bool) -> None:
+        """人工审核标记（键为空同 `bump_hit`：不匹配任何行）。"""
+        if not repair_key:
+            return
         for case in self._repairs:
             if case.repair_key == repair_key:
                 case.is_verified = verified
