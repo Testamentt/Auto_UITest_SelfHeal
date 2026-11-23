@@ -125,13 +125,22 @@ class EmbeddingClient:
 class NgramEmbedding(EmbeddingClient):
     """v1：字符 n-gram 哈希 TF 向量（确定性、本地、零费用）。"""
 
+    # 向量语义版本。**改变向量输入文本的口径时必须改它**：
+    # 知识库按 (page_fingerprint, embedding_version) 分桶，版本一致就默认可比。
+    # 早期向量输入是「元素文本 + 兄弟 + 标签路径」，会让同页不同元素余弦相似度 0.93+
+    # （结构信号主导），L3 因此会误采纳别的元素的修复。改为「只用元素自身语义字段」后
+    # 旧向量与新查询向量**不可比**，故版本号变更，让旧条目自然退出 L3 分桶
+    # （L1 repair_key 不受影响，历史案例仍可精确命中）。
+    SEMANTIC_TEXT_EPOCH = "sem2"
+
     def __init__(self, dim: int = 512, ngram_max: int = 2):
         self._dim = dim
         self._ngram_max = ngram_max
         # 版本号含 dim：库中向量按 (page_fingerprint, embedding_version) 分桶，
         # 若版本不含 dim，用户调整 dim 后新旧向量同版本不同维度，find_semantic 的
         # numpy 矩阵乘法会直接 ValueError 崩溃。
-        self.embedding_version = f"v1-ngram-{dim}"
+        # 含 SEMANTIC_TEXT_EPOCH：向量输入口径变化时旧向量不得与新查询混算（见类注释）。
+        self.embedding_version = f"v1-ngram-{dim}-{self.SEMANTIC_TEXT_EPOCH}"
 
     @property
     def dim(self) -> int:

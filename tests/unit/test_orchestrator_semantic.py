@@ -22,8 +22,14 @@ pytestmark = pytest.mark.unit
 EMB = NgramEmbedding()
 
 
-def _ctx(text: str, siblings=(), path="html>body>button") -> ElementContext:
-    return ElementContext(text=text, siblings=list(siblings), tag_path=path, source="snapshot")
+def _ctx(text: str, siblings=(), path="html>body>button", attrs=None) -> ElementContext:
+    return ElementContext(
+        text=text,
+        siblings=list(siblings),
+        tag_path=path,
+        attrs=dict(attrs or {}),
+        source="snapshot",
+    )
 
 
 def _store_case(
@@ -46,7 +52,9 @@ def _store_case(
         page_url=f"https://x/{page_fp}",
         page_fingerprint=page_fp,
         repair_key=compute_repair_key(page_fp, path),
-        embedding=EMB.embed(ctx.query_text),
+        # 向量输入 = 元素自身语义字段（与写入侧 persistence 同口径）
+        semantic_text=ctx.semantic_text,
+        embedding=EMB.embed(ctx.semantic_text),
         embedding_version=EMB.embedding_version,
         is_verified=verified,
         created_at=created_at,

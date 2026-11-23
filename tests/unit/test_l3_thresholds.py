@@ -167,6 +167,8 @@ def _semantic_with_thresholds(thresholds: L3Thresholds, *, sim_case: RepairCase)
             page_url=sim_case.page_url,
             page_fingerprint=sim_case.page_fingerprint,
             repair_key=sim_case.repair_key,
+            # 向量输入与查询上下文用同一段文本（元素自身语义字段），相似度 1.0
+            semantic_text=text,
             embedding=embedding.embed(text),
             embedding_version=embedding.embedding_version,
             is_verified=sim_case.is_verified,

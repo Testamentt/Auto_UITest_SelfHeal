@@ -49,10 +49,18 @@ _LIVE_JS = (
         node = node.nextElementSibling;
       }
     }
+    // 元素**自身**的可辨识属性（语义向量输入源，见 ElementContext.semantic_text）：
+    // 不含兄弟文本与标签路径——那是结构信号，会把"同页不同元素"的余弦相似度抬到 0.9+。
+    const attrs = {};
+    for (const n of ['aria-label', 'name', 'placeholder', 'id', 'data-testid', 'title']) {
+      const v = el.getAttribute ? el.getAttribute(n) : null;
+      if (v !== null && v !== '') attrs[n] = v;
+    }
     return {
       text: (el.innerText || el.textContent || "").trim(),
       path: path.join(">"),
       siblings: siblings.slice(0, _MAX_SIB),
+      attrs: attrs,
     };
   } catch (e) {
     return null;
@@ -70,13 +78,15 @@ class ElementContext:
 
     - text: 元素文本（含嵌套子元素文本，与 parse_interactive_elements 语义一致）。
     - tag_path: 标签路径摘要（html>body>...>button，用于页面内定位与 repair_key）。
-    - siblings: 附近兄弟元素文本（最多 5 个，供 L3 语义向量丰富上下文）。
+    - siblings: 附近兄弟元素文本（最多 5 个，供审计与排障；**不进语义向量**）。
+    - attrs: 元素自身的可辨识属性（aria-label / name / placeholder / id / data-testid / title）。
     - source: live / snapshot / static —— 三级回退的落点，便于审计与调试。
     """
 
     text: str = ""
     tag_path: str = ""
     siblings: list[str] = field(default_factory=list)
+    attrs: dict[str, str] = field(default_factory=dict)
     source: str = ""
 
     @property
@@ -86,8 +96,32 @@ class ElementContext:
 
     @property
     def query_text(self) -> str:
-        """L3 查询拼接文本：元素文本 + 附近兄弟 + 标签路径。"""
+        """全量上下文文本：元素文本 + 附近兄弟 + 标签路径。
+
+        **只用于审计 / 排障与"上下文是否为空"判定**，不得作为 L3 语义向量输入
+        （结构性内容会让同页不同元素高度相似，见 `semantic_text`）。
+        """
         return " ".join(filter(None, [self.text, *self.siblings, self.tag_path]))
+
+    @property
+    def semantic_text(self) -> str:
+        """L3 语义向量的输入文本：**只看元素自身**的语义字段。
+
+        为什么必须剔除兄弟文本与标签路径：二者在同一父节点下的任意两个元素之间几乎相同，
+        字符 n-gram 会把"登录"和"取消"两个按钮的余弦相似度从 0.00 抬到 0.93+（实测），
+        直接越过 `verified_sim`（0.92）被自动采纳——自愈会去点同页另一个元素，
+        而 `selector_exists` 只能校验"唯一命中"，校验不了"是不是同一个元素"。
+
+        结构信号（标签路径）由 L1 的 `repair_key` 承担，L3 只负责"文案/可访问名是否同义"。
+        元素自身没有任何语义字段时（如无文本的纯图标按钮）返回空串 → L3 跳过、降级 L4，
+        这是诚实的降级：没有语义依据就不该做语义匹配。
+        """
+        parts = [self.text]
+        for name in ("aria-label", "placeholder", "name", "title", "data-testid", "id"):
+            value = (self.attrs or {}).get(name) or ""
+            if value:
+                parts.append(value)
+        return " ".join(filter(None, parts)).strip()
 
 
 def _live_element_context(page, failed_selector: str) -> dict | None:
@@ -156,10 +190,17 @@ def _snapshot_element_context(dom_snapshot: str, failed_selector: str) -> dict |
                     siblings.append(t)
                 if len(siblings) >= _MAX_SIBLINGS:
                     break
+    # 元素自身的可辨识属性（与 live 路径同口径，供 L3 语义向量使用）
+    attrs: dict[str, str] = {}
+    for name in ("aria-label", "name", "placeholder", "id", "data-testid", "title"):
+        value = el.get(name)
+        if value:
+            attrs[name] = str(value)
     return {
         "text": (el.get_text(" ", strip=True) or "").strip(),
         "path": ">".join(parts),
         "siblings": siblings[:_MAX_SIBLINGS],
+        "attrs": attrs,
     }
 
 
@@ -168,7 +209,7 @@ def extract_element_context(
 ) -> ElementContext:
     """三级回退提取元素上下文（L1/L3 查询输入源）。
 
-    1. **live**：page.evaluate 从活动页面取「元素文本 + 附近5兄弟 + 标签路径」；
+    1. **live**：page.evaluate 从活动页面取「元素文本 + 附近5兄弟 + 标签路径 + 自身属性」；
     2. **snapshot**：DOM 快照 + BeautifulSoup 离线解析（~20ms，页面不可交互时兜底）；
     3. **static**：静态属性/描述兜底（description 或失败 selector 末段），保证查询可进行。
     """
@@ -182,6 +223,7 @@ def extract_element_context(
             text=(raw.get("text") or "").strip(),
             tag_path=(raw.get("path") or "").strip(),
             siblings=[s for s in (raw.get("siblings") or []) if s],
+            attrs={k: v for k, v in (raw.get("attrs") or {}).items() if v},
             source=source,
         )
     text = (description or "").strip() or failed_selector.strip()

@@ -55,14 +55,25 @@ def test_factory_returns_ngram_when_enabled():
     s = Settings()
     client = get_embedding_for_settings(s)
     assert isinstance(client, NgramEmbedding)
-    assert client.embedding_version == "v1-ngram-512"  # 版本号含 dim
+    assert client.embedding_version == "v1-ngram-512-sem2"  # 版本号含 dim 与向量语义口径
 
 
 def test_embedding_version_includes_dim():
     """版本号含维度，改 dim 后新旧向量不同版本（防 L3 维度崩溃）。"""
-    assert NgramEmbedding(dim=512).embedding_version == "v1-ngram-512"
-    assert NgramEmbedding(dim=256).embedding_version == "v1-ngram-256"
+    assert NgramEmbedding(dim=512).embedding_version == "v1-ngram-512-sem2"
+    assert NgramEmbedding(dim=256).embedding_version == "v1-ngram-256-sem2"
     assert NgramEmbedding(dim=512).embedding_version != NgramEmbedding(dim=256).embedding_version
+
+
+def test_embedding_version_carries_semantic_epoch():
+    """版本号还含向量**输入口径**标识：输入口径变化必须换版本，否则新旧向量混算。
+
+    向量输入由「元素文本 + 兄弟 + 标签路径」改成「只用元素自身语义字段」后，
+    旧向量与新查询向量语义不可比；版本号变更让旧条目自然退出 L3 分桶
+    （L1 repair_key 不受影响，历史案例仍可精确命中）。
+    """
+    assert NgramEmbedding.SEMANTIC_TEXT_EPOCH == "sem2"
+    assert NgramEmbedding().embedding_version.endswith("-sem2")
 
 
 def test_factory_disabled_returns_none():
@@ -143,4 +154,4 @@ def test_embedding_version_roundtrip_survives_dim_check():
     vec = emb.to_vector(data)
     assert vec.shape == (16,)
     assert emb.dim == 16
-    assert emb.embedding_version == "v1-ngram-16"
+    assert emb.embedding_version == "v1-ngram-16-sem2"

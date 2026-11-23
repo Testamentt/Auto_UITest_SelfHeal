@@ -182,7 +182,11 @@ class PersistenceHandler:
                 if self._embedding is not None:
                     # 文本为空 / 向量不可比较 → 不写 embedding（embedding=None +
                     # embedding_version=None），避免零长/全零 BLOB 进库污染 L3 分桶。
-                    embedding = _comparable_embedding(self._embedding, element_context.query_text)
+                    # **只用元素自身的语义字段**（semantic_text）：把兄弟文本/标签路径写进向量
+                    # 会让同页不同元素的余弦相似度逼近 1.0，L3 必然误命中（见 ElementContext）。
+                    embedding = _comparable_embedding(
+                        self._embedding, element_context.semantic_text
+                    )
                     if embedding is None:
                         logger.debug(
                             "跳过 embedding 写入：查询文本为空或向量不可比较（repair_key=%s）",
@@ -200,6 +204,9 @@ class PersistenceHandler:
                     dom_fingerprint=context.dom_fingerprint,
                     page_fingerprint=context.page_fingerprint,
                     repair_key=repair_key,
+                    # 元素自身的语义字段：L3 采纳前的身份护栏据此判断"是不是同一个控件"
+                    semantic_text=(element_context.semantic_text if element_context else None)
+                    or None,
                     embedding=embedding,
                     embedding_version=embedding_version,
                     created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),

@@ -49,7 +49,7 @@ from selfheal.dom import (
     build_stable_selector,
     interactive_candidates,
 )
-from selfheal.knowledge.base import KnowledgeBackend
+from selfheal.knowledge.base import KnowledgeBackend, parse_utc_iso
 from selfheal.llm.base import ChatMessage, LLMClient
 from selfheal.llm.embedding import EmbeddingClient
 from selfheal.llm.io import extract_json, safe_float, safe_str
@@ -93,6 +93,16 @@ class L3Thresholds:
 # 单字符子串（如候选文本"登"落在描述"登录按钮"里）是噪声，不构成"意图依据"。
 INTENT_BASIS_MIN_SPAN = 2
 
+
+def _normalize_semantic_text(text: str | None) -> str:
+    """归一化"元素自身语义文本"，用于 L3 身份比对（不是向量化）。
+
+    只做空白折叠与大小写归一——两侧来自同一条写入/读取链路，归一过度会掩盖真实差异
+    （而该比对是"拒绝采纳"的门槛，宁可严一点）。
+    """
+    return " ".join((text or "").split()).lower()
+
+
 logger = logging.getLogger(__name__)
 
 _PROMPT_TEMPLATE = """你是 Web UI 自动化测试专家。原定位器已失效，请根据描述在页面中重新定位目标元素。
@@ -105,17 +115,23 @@ _PROMPT_TEMPLATE = """你是 Web UI 自动化测试专家。原定位器已失�
 
 
 def _is_fresh(created_at: str | None, days: int = L3_FRESH_DAYS) -> bool:
-    """created_at 是否在新鲜窗口内（容错解析：ISO 'T' 或 SQLite ' ' 分隔）。"""
+    """created_at 是否在新鲜窗口内（容错解析：ISO 'T' / 带 Z / SQLite ' ' 分隔）。
+
+    **必须两端都有界**：早期只判上界（`age <= days*86400`），写入方若把本地时间当 UTC
+    （或机器时钟回拨、旧库人工导入未来日期），`age` 为负且恒 ≤ 窗口 → 任意未来时间戳都
+    "新鲜"。脏案例因此能获得**无限期**免人审自动采纳权。未来值一律按"不可信 → 不新鲜"
+    处理，与解析失败（`ValueError`）分支的保守口径一致。
+    """
     if not created_at:
         return False
     try:
-        dt = datetime.fromisoformat(created_at.replace(" ", "T"))
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        age = datetime.now(timezone.utc) - dt
-        return age.total_seconds() <= days * 86400
+        dt = parse_utc_iso(created_at)
     except ValueError:
         return False
+    if dt is None:
+        return False
+    age_seconds = (datetime.now(timezone.utc) - dt).total_seconds()
+    return 0 <= age_seconds <= days * 86400
 
 
 def _description_has_basis(description: str, elements: Iterable[Element]) -> bool:
@@ -224,9 +240,11 @@ class SemanticStrategy(RepairStrategy):
         # 查询向量不可比较（空文本 / 不可比较标记 / 全零向量）→ 直接跳过 L3。
         # 上游 is_empty 已挡过"完全空上下文"，此处挡的是"文本非空但向量退化"（纯标点等），
         # 以及 `llm/embedding.py` 的显式不可比较标记——不必白跑一次检索。
-        query_vec = _comparable_embedding(self._embedding, self._element_context.query_text)
+        # **输入只用元素自身的语义字段**（semantic_text），不含兄弟文本与标签路径：
+        # 后者是结构信号（由 L1 repair_key 承担），混进向量会让同页不同元素相似度 0.9+。
+        query_vec = _comparable_embedding(self._embedding, self._element_context.semantic_text)
         if query_vec is None:
-            logger.debug("L3 跳过：查询文本为空或向量不可比较（不进入知识库检索）")
+            logger.debug("L3 跳过：元素自身无语义字段或向量不可比较（不进入知识库检索）")
             return None
         hits = self._knowledge.find_semantic(
             query_vec,
@@ -238,6 +256,22 @@ class SemanticStrategy(RepairStrategy):
         if not hits:
             return None
         case, sim = hits[0]
+        # 身份护栏（与 L1 对称）：L3 只回答"文案是否同义"，回答不了"是不是同一个元素"。
+        # 同一父节点下两个不同控件文案相近（或同为空）时，语义相似度仍可能很高；
+        # 采纳前要求结构身份也对得上（repair_key 相同，或用元素自身文本归一后相等），
+        # 否则只写人审清单、不采纳（交 L4 重定位）。selector_exists 只能校验"唯一命中"，
+        # 校验不了"点的是不是同一个控件"——点错元素的代价远高于放弃这次复用。
+        if not self._identity_matches(case):
+            if self._review_writer is not None:
+                self._review_writer(
+                    original_selector=original_selector,
+                    new_selector=case.new_selector,
+                    confidence=sim,
+                    page_url=case.page_url,
+                    strategy=self.name,
+                    reason="semantic_identity_mismatch",
+                )
+            return None
         # 护栏（与 L1 对称）：知识库候选可能已再次失效（页面又改版）——
         # 采纳前验证 new_selector 仍**唯一命中**（多命中时重试会 strict-mode 失败）；
         # 可见 / enabled 属瞬态且与动作相关，不作为淘汰条件。
@@ -277,6 +311,51 @@ class SemanticStrategy(RepairStrategy):
                 reason="sim_not_auto_accept",
             )
         return None
+
+    def _identity_matches(self, case) -> bool:
+        """L3 候选的身份护栏：**只在能证明"不是同一个元素"时拒绝**。
+
+        这是"误采纳同页其他元素"缺陷的纵深防御：向量输入已改为只用元素自身语义字段
+        （见 `semantic_text`），但"文案相近的不同控件"（如两个都叫「确定」的按钮）
+        仍可能相似度很高，而 `selector_exists` 只能校验"唯一命中"，校验不了
+        "点的是不是同一个控件"。
+
+        判定（按证据强度）：
+        1. **repair_key 相同** → 同一位置，放行；
+        2. **元素自身语义文本归一后相等** → 文案相同（结构可能变），放行；
+        3. 上述任一**在两侧都有值但不相等** → 证明不是同一元素，**拒绝**；
+        4. 两侧都没有可比对的证据（历史案例 `semantic_text` 为空、上下文无 tag_path）
+           → 无法证明错，放行（否则升级后旧库的 L3 复用会整体失效）。
+
+        条件 3 是这道护栏的全部价值：有证据且对不上才拦。
+        """
+        current = self._element_context
+        if current is None or current.is_empty:
+            return True  # 当前上下文为空：无从比对，交调用方既有路径
+
+        case_key = getattr(case, "repair_key", None)
+        current_key = self._current_repair_key()
+        if case_key and current_key:
+            # ① 结构身份一致 → 放行；③ 都有但对不上 → 不是同一元素（最强反证）
+            return case_key == current_key
+
+        cached_text = _normalize_semantic_text(getattr(case, "semantic_text", None) or "")
+        current_text = _normalize_semantic_text(current.semantic_text)
+        if cached_text and current_text:
+            # ② 语义身份一致 → 放行；③ 都有但对不上 → 不是同一元素
+            return cached_text == current_text
+
+        # ④ 至少一侧缺证据（历史案例 / 无语义字段的图标按钮）：无从证明错，放行
+        return True
+
+    def _current_repair_key(self) -> str | None:
+        """当前失败元素的 repair_key（与沉淀侧同一公式；tag_path 为空则不产键）。"""
+        current = self._element_context
+        if current is None or not current.tag_path:
+            return None
+        from selfheal.dom import compute_repair_key
+
+        return compute_repair_key(self._page_fingerprint, current.tag_path)
 
     def _accept(self, case, sim: float) -> bool:
         """L3 采纳规则：已 verified 高相似 / 新鲜窗口内高相似 → 自动采纳（阈值来自配置）。"""
