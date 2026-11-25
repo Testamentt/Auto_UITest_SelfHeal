@@ -29,6 +29,7 @@ from selfheal.config import Settings
 from selfheal.dom import compute_repair_key
 from selfheal.knowledge.base import KnowledgeBackend
 from selfheal.knowledge.schema import RepairQuery
+from selfheal.llm._exceptions import CircuitOpenError
 
 logger = logging.getLogger(__name__)
 
@@ -46,9 +47,14 @@ def _better_rejected(
 
 
 def counting_proxy(client, key: str, stats: dict):
-    """计数代理工厂——每次真实模型调用（chat/analyze_image/complete）递增 stats[key]。
+    """计数代理工厂——每次**真实发出的请求**递增 stats[key]。
 
     语义向量检索（L3）命中时不走 LLM，调用不计数 → 成本看板如实反映"策略短路省下的调用"。
+
+    **熔断短路不计**：代理包在韧性层外侧，而熔断短路时并没有真实请求发出；若照常 +1，
+    `llm_calls` 会随熔断期间的每次调用虚增，与韧性层记录的 `llm_attempts`（真实请求数）
+    互相矛盾，任何按它算的账都不可信。这里捕获 `CircuitOpenError` 并原样上抛、不计数。
+
     client 为 None 时返回 None（调用方优雅降级）。
     """
     if client is None:
@@ -59,16 +65,28 @@ def counting_proxy(client, key: str, stats: dict):
 
     class _CountingProxy:
         def chat(self, messages, **kwargs):
+            try:
+                result = client.chat(messages, **kwargs)
+            except CircuitOpenError:
+                raise  # 熔断短路：无真实请求发出，不计数
             _bump()
-            return client.chat(messages, **kwargs)
+            return result
 
         def analyze_image(self, image, prompt, **kwargs):
+            try:
+                result = client.analyze_image(image, prompt, **kwargs)
+            except CircuitOpenError:
+                raise
             _bump()
-            return client.analyze_image(image, prompt, **kwargs)
+            return result
 
         def complete(self, prompt, **kwargs):
+            try:
+                result = client.complete(prompt, **kwargs)
+            except CircuitOpenError:
+                raise
             _bump()
-            return client.complete(prompt, **kwargs)
+            return result
 
     return _CountingProxy()
 

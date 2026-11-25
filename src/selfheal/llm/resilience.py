@@ -18,6 +18,9 @@
 边界（有意为之）：
 
 - **单进程**：熔断状态在进程内，xdist 各 worker 各持一份（不跨进程共享）。
+- **熔断器跨客户端实例复用**：熔断器按「端点 + 模型 + 语义配置」在进程内共享（见
+  `_BREAKERS`）。客户端实例的生命周期只是一个用例（`HealingPage` 是 function 级 fixture），
+  若熔断器随客户端新建，连续失败计数会在每个用例开头归零，阈值永远不可达 → 熔断从不触发。
 - **失败计数按逻辑调用**：一次 `chat()` 重试 3 次仍失败只记 1 次熔断失败——熔断衡量的是
   "服务是否持续不可用"，不是"内部重试了几次"。
 - **Fatal 不参与熔断**：配置错误（key 与端点不匹配）应立即暴露，不应被熔断掩盖。
@@ -313,8 +316,11 @@ class _Resilience:
             if self.breaker is not None:
                 self.breaker.probe_failed()
             raise
-        except Exception:
-            # 编程错误等非 Unavailable 异常：同样释放半开探针后原样上抛（不吞异常）。
+        except BaseException:
+            # 编程错误 / KeyboardInterrupt / SystemExit 等：同样释放半开探针后原样上抛（不吞异常）。
+            # 刻意用 BaseException 而非 Exception——半开探针若以 KeyboardInterrupt 收场
+            # （pytest 被 Ctrl-C 打断时穿经调用栈），漏释放会让熔断器永久卡在 HALF_OPEN：
+            # 此后所有调用直接短路，冷却时间不再起算，且只能靠重启进程恢复。
             if self.breaker is not None:
                 self.breaker.probe_failed()
             raise
@@ -437,15 +443,53 @@ def _build_policy(max_retries: int, retry_cfg) -> RetryPolicy:
     )
 
 
-def _build_breaker(cfg, *, name: str) -> CircuitBreaker | None:
-    """按配置构建熔断器；`enabled=False` 返回 None（不参与熔断）。"""
+# 进程内熔断器注册表：`(kind, provider, 端点, 模型, 阈值, 冷却) -> CircuitBreaker`。
+#
+# **为什么必须跨客户端复用**：熔断器语义是"这个端点是否持续不可用"，而客户端实例的
+# 生命周期是"一个用例"（`HealingPage` → `SelfHealOrchestrator` 都是 function 级 fixture）。
+# 若熔断器随客户端创建，连续失败计数会在每个用例开头归零：默认阈值 3、单次自愈最多约
+# 2 次逻辑调用，阈值在一次用例内几乎不可达 → 熔断在实际装配路径上从不触发（D25 声称的
+# "CI 不被逐条用例拖死"因此不成立）。改为进程内复用后，端点持续故障会真正短路后续用例。
+#
+# 键里带上 failure_threshold / cooldown_s：它们改变熔断语义，属身份的一部分（否则不同
+# 配置会互相干扰）。xdist 各 worker 是独立进程，各持一份，与"单进程"边界一致。
+_BREAKERS: dict[tuple, CircuitBreaker] = {}
+_BREAKERS_LOCK = threading.Lock()
+
+
+def _breaker_key(kind: str, provider: str, base_url: str | None, model: str, cfg) -> tuple:
+    """熔断器身份：同一端点 + 同一语义配置共享一个实例。"""
+    return (kind, provider, base_url or "", model, cfg.failure_threshold, cfg.cooldown_s)
+
+
+def _build_breaker(cfg, *, name: str, kind: str = "", provider: str = "", base_url=None, model=""):
+    """按配置取/建熔断器；`enabled=False` 返回 None（不参与熔断）。
+
+    同名同端点的调用拿到**同一个实例**（见 `_BREAKERS` 的注释），使"连续失败"跨用例累计。
+    """
     if not cfg.enabled:
         return None
-    return CircuitBreaker(
-        failure_threshold=cfg.failure_threshold,
-        cooldown_s=cfg.cooldown_s,
-        name=name,
-    )
+    key = _breaker_key(kind or name, provider, base_url, model, cfg)
+    with _BREAKERS_LOCK:
+        breaker = _BREAKERS.get(key)
+        if breaker is None:
+            breaker = CircuitBreaker(
+                failure_threshold=cfg.failure_threshold,
+                cooldown_s=cfg.cooldown_s,
+                name=name,
+            )
+            _BREAKERS[key] = breaker
+        return breaker
+
+
+def reset_breakers() -> None:
+    """清空进程内熔断器注册表（测试隔离 / 运维手动恢复入口）。
+
+    生产运行不需要调用它：熔断器自愈（半开探针成功即回 CLOSED）。仅供测试在用例之间
+    复位共享状态，避免"上一条用例打出的熔断"污染下一条。
+    """
+    with _BREAKERS_LOCK:
+        _BREAKERS.clear()
 
 
 def wrap_llm_client(
@@ -457,7 +501,14 @@ def wrap_llm_client(
 ) -> LLMClient:
     """按配置包装 LLM 客户端；无需韧性时原样返回（零开销）。"""
     policy = _build_policy(cfg.max_retries, cfg.retry)
-    breaker = _build_breaker(cfg.circuit_breaker, name="LLM")
+    breaker = _build_breaker(
+        cfg.circuit_breaker,
+        name="LLM",
+        kind="llm",
+        provider=cfg.provider,
+        base_url=cfg.base_url,
+        model=cfg.model,
+    )
     if policy.max_retries == 0 and breaker is None:
         return client
     return ResilientLLMClient(
@@ -474,7 +525,14 @@ def wrap_vision_client(
 ) -> VisionClient:
     """按配置包装 VLM 客户端；无需韧性时原样返回（零开销）。"""
     policy = _build_policy(cfg.max_retries, cfg.retry)
-    breaker = _build_breaker(cfg.circuit_breaker, name="VLM")
+    breaker = _build_breaker(
+        cfg.circuit_breaker,
+        name="VLM",
+        kind="vlm",
+        provider=cfg.provider,
+        base_url=cfg.base_url,
+        model=cfg.model,
+    )
     if policy.max_retries == 0 and breaker is None:
         return client
     return ResilientVisionClient(

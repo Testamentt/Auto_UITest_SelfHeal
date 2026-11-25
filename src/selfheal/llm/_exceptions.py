@@ -54,6 +54,9 @@ _FATAL_NAMES = frozenset(
         "UnprocessableEntityError",
     }
 )
+# 瞬态类名兜底。除 openai SDK 自带异常外，还收录 **httpx / 内置** 的超时与连接类：
+# 兼容端点常把底层 httpx 异常直接抛出（ReadTimeout / ConnectError / RemoteProtocolError），
+# 早期只认 `*TimeoutError` 命名，导致"典型瞬态既不复试也不计熔断"（静默降级为基类）。
 _TRANSIENT_NAMES = frozenset(
     {
         "RateLimitError",
@@ -61,8 +64,60 @@ _TRANSIENT_NAMES = frozenset(
         "APIConnectionError",
         "InternalServerError",
         "ConflictError",
+        # httpx / 内置超时与连接故障（OpenAI 兼容网关的常见裸抛出形态）
+        "TimeoutError",
+        "TimeoutException",
+        "ReadTimeout",
+        "WriteTimeout",
+        "PoolTimeout",
+        "ConnectTimeout",
+        "APIConnectionTimeoutError",
+        "ConnectError",
+        "ConnectionError",
+        "RemoteProtocolError",
+        "LocalProtocolError",
     }
 )
+
+# 可容忍的状态码形态：int，或能转成 int 的数字串（部分 SDK 把状态码放在响应对象里且为 str）
+_STATUS_TRANSIENT = frozenset({408, 409, 429})
+_STATUS_FATAL = frozenset({400, 401, 403, 404, 405, 422})
+
+
+def _status_code(exc: BaseException) -> int | None:
+    """尽力取 HTTP 状态码：`exc.status_code` → `exc.response.status_code`，兼容 int/数字串。
+
+    为什么读 `response`：httpx 的 `HTTPStatusError` 把码放在 `exc.response.status_code`，
+    早期只读 `exc.status_code` 会让 429/5xx 落回基类（不重试、不计熔断），属静默失效。
+    """
+    for holder in (exc, getattr(exc, "response", None)):
+        if holder is None:
+            continue
+        raw = getattr(holder, "status_code", None)
+        if isinstance(raw, bool):  # bool 是 int 子类，`True` 不是状态码
+            continue
+        if isinstance(raw, int):
+            return raw
+        if isinstance(raw, str):
+            try:
+                return int(raw.strip())
+            except ValueError:
+                continue
+    return None
+
+
+def _endpoint_label(base_url: str) -> str:
+    """端点标识：只保留主机与端口，**剥掉 userinfo**（URL 内嵌的 key 不得进日志）。
+
+    `urlsplit(...).netloc` 会原样保留 `user@host`；网关类端点常见
+    `https://<key>@host/v1` 写法，若直接用 netloc，密钥会随异常消息进入日志与报告附件。
+    """
+    parsed = urlsplit(base_url)
+    host = parsed.hostname or ""
+    if not host:
+        return ""
+    port = parsed.port
+    return f"{host}:{port}" if port else host
 
 
 def classify_sdk_error(
@@ -91,17 +146,17 @@ def classify_sdk_error(
     where = f"provider={provider!r} model={model!r}"
     if base_url:
         with contextlib.suppress(ValueError):
-            where = f"{where} endpoint={urlsplit(base_url).netloc!r}"
+            endpoint = _endpoint_label(base_url)
+            if endpoint:
+                where = f"{where} endpoint={endpoint!r}"
 
-    status = getattr(exc, "status_code", None)
-    if not isinstance(status, int):
-        status = None
+    status = _status_code(exc)
 
-    if status in (401, 403, 404, 400, 405, 422) or name in _FATAL_NAMES:
+    if status in _STATUS_FATAL or name in _FATAL_NAMES:
         hint = "（配置或密钥类故障，重试无用：请核对 api_key_env 的密钥与 base_url/model 是否属同一平台）"
         return FatalUnavailableError(f"模型调用失败: {name} {where}{hint}")
     if (
-        status in (408, 409, 429)
+        status in _STATUS_TRANSIENT
         or (status is not None and status >= 500)
         or name in _TRANSIENT_NAMES
     ):

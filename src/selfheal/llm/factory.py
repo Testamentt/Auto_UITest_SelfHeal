@@ -75,6 +75,19 @@ def get_llm_for_settings(settings: Settings, *, stats: dict | None = None) -> LL
     except UnavailableError as exc:  # SDK 缺失 / 不可用
         logger.warning("LLM 不可用：%s", exc)
         return None
+    except (TypeError, ValueError) as exc:
+        # provider 工厂签名不匹配（新 provider 少字段）或 SDK 拒绝构造参数
+        # （如 base_url 是非法 URL）。这两类都是**配置/实现错配**，但都不属
+        # UnavailableError，若不在这里兜住会穿出 fixture 构造，让整批用例 error 而不是
+        # 优雅降级（本函数的契约就是"任一步不满足返回 None"）。
+        logger.warning(
+            "LLM 不可用：provider %r 构造失败（检查 config 的 llm: 段字段是否与该 provider 匹配）："
+            "%s: %s",
+            llm_cfg.provider,
+            type(exc).__name__,
+            exc,
+        )
+        return None
 
 
 def get_vision_for_settings(
@@ -116,4 +129,14 @@ def get_vision_for_settings(
         return wrap_vision_client(raw, vcfg, stats=stats)
     except UnavailableError as exc:  # SDK 缺失 / 不可用
         logger.warning("VLM 不可用：%s", exc)
+        return None
+    except (TypeError, ValueError) as exc:
+        # 同 LLM 侧：provider 构造失败属配置错配，必须降级而非炸掉 fixture（契约见 OP 文档）。
+        logger.warning(
+            "VLM 不可用：provider %r 构造失败（检查 config 的 vision: 段字段是否与该 provider 匹配）："
+            "%s: %s",
+            vcfg.provider,
+            type(exc).__name__,
+            exc,
+        )
         return None
