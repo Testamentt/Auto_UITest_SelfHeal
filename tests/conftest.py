@@ -46,6 +46,22 @@ def _allure_auto_labels(request):
     yield
 
 
+@pytest.fixture(autouse=True)
+def _reset_circuit_breakers():
+    """用例间复位**进程内共享**的熔断器注册表。
+
+    熔断器按「端点 + 模型 + 语义配置」在进程内复用（见 `llm/resilience._BREAKERS`）——
+    这是让"连续失败"跨用例累计的必要设计，但也意味着上一条用例打出的熔断会污染下一条
+    （默认阈值 3，一旦某用例把端点打红，后续用例会直接 CircuitOpenError 短路）。
+    生产路径不需要复位（熔断自愈），测试必须复位才能保证用例顺序无关。
+    """
+    from selfheal.llm.resilience import reset_breakers
+
+    reset_breakers()
+    yield
+    reset_breakers()
+
+
 def pytest_addoption(parser):
     group = parser.getgroup("selfheal", "AI 自愈开关")
     group.addoption(
@@ -500,9 +516,8 @@ def _finalize_healing_reports(config, records: list, stats: dict) -> None:
         return
     try:
         from selfheal.reporting.dashboard import write_dashboard
-        from selfheal.reporting.fix_proposals import estimate_cost
 
-        cost = estimate_cost(merged_stats.get("llm_calls", 0), merged_stats.get("vlm_calls", 0))
+        cost = _merged_cost(merged_stats)
         write_dashboard(all_records, "reports/dashboard.html", cost=cost)
         _write_healing_records_json(all_records, cost)  # 通知摘要数据源（CI artifact）
     except Exception:  # noqa: BLE001 - 看板生成失败不影响测试结果
@@ -533,6 +548,21 @@ def pytest_sessionfinish(session, exitstatus):  # noqa: ARG001 - pytest 钩子�
         for key, value in reporter.stats.items():
             stats[key] = stats.get(key, 0) + value
     _finalize_healing_reports(session.config, records, stats)
+
+
+def _merged_cost(stats: dict) -> dict:
+    """会话级成本口径：与 `HealingReporter.cost_summary()` **同一份实现**。
+
+    此前这里直接 `estimate_cost(llm_calls, vlm_calls)`，与 reporter 的
+    "按 attempts（真实请求，含重试）计费"口径分叉：重试产生的付费调用在会话报告里被漏计，
+    而 `cost_summary()` 在 `src/` 下没有任何调用点。统一走同一个出口后，
+    看板 / healing-records.json / 通知摘要的成本口径与单测里锁定的契约一致。
+    """
+    from selfheal.reporting.hooks import HealingReporter
+
+    reporter = HealingReporter()
+    reporter.stats.update(stats)
+    return reporter.cost_summary()
 
 
 def _write_healing_records_json(records: list, cost: dict) -> None:
