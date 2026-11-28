@@ -63,8 +63,12 @@ def extract_json(text: str | None) -> dict | None:
     2. markdown 围栏内的内容（```json ... ``` / ``` ... ```）；
     3. 整串中按出现顺序扫描到的 JSON 对象——**逐个尝试而非只取贪婪片段**，
        因此"先输出一个坏对象、再输出一个合法对象"这类回复也能取到可用结果。
+
+    非字符串入参（网关把 content 返回成数组等）按**无结果**处理，不抛异常：本函数是
+    调用方的"降级出口"，抛 `AttributeError` 只会被外层 `except Exception` 吞成
+    "模型没给答案"，反而掩盖真实格式问题（根因处理见 `openai_client._normalize_content`）。
     """
-    if not text:
+    if not text or not isinstance(text, str):
         return None
     stripped = text.strip()
     if not stripped:

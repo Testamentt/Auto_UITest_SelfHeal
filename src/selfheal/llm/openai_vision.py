@@ -26,7 +26,11 @@ from typing import Any
 
 from selfheal.llm._exceptions import UnavailableError, classify_sdk_error
 from selfheal.llm.base import VisionClient
-from selfheal.llm.openai_client import reject_unsupported_kwargs
+from selfheal.llm.openai_client import (
+    _check_truncation,
+    _normalize_content,
+    reject_unsupported_kwargs,
+)
 from selfheal.llm.registry import register_vision
 
 logger = logging.getLogger(__name__)
@@ -35,21 +39,41 @@ logger = logging.getLogger(__name__)
 _QUALITY_LADDER = (85, 70, 55, 40)
 _SCALE_LADDER = (1.0, 0.75, 0.5, 0.35)
 
+# 媒体类型按**魔术字节**判定，而不是按"是否超过体积上限"猜。
+# 此前超出上限才返回 image/jpeg、否则一律 image/png——一张本来就小的 JPEG 会被标成
+# image/png（data-url 前缀与实际字节不符，严格校验的端点直接 400/invalid image）。
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_JPEG_SIGNATURE = b"\xff\xd8\xff"
+
+
+def detect_media_type(image: bytes) -> str:
+    """按图片头字节判定 media type（无法识别时保守回退 image/png）。"""
+    if image[:8] == _PNG_SIGNATURE:
+        return "image/png"
+    if image[:3] == _JPEG_SIGNATURE:
+        return "image/jpeg"
+    if image[:4] == b"RIFF" and image[8:12] == b"WEBP":
+        return "image/webp"
+    if image[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    return "image/png"
+
 
 def shrink_image(image: bytes, max_bytes: int) -> tuple[bytes, str] | None:
     """把图片压到 `max_bytes` 以内（JPEG）。
 
-    返回 `(字节, media_type)`；Pillow 不可用或图片无法解码时返回 None（调用方按原图发送）。
+    返回 `(字节, media_type)`；Pillow 不可用、图片无法解码、或**穷举阶梯后仍超限**时
+    返回 None（调用方按原图发送）。
 
     Args:
         image: 原始图片字节（通常为 Playwright 的 PNG 截图）。
         max_bytes: 目标上限（字节）。
 
     Returns:
-        压缩后的 `(data, "image/jpeg")`，或 None（无法压缩）。
+        压缩后的 `(data, "image/jpeg")`，或 None（无法压到上限内）。
     """
     if max_bytes <= 0 or len(image) <= max_bytes:
-        return image, "image/png"
+        return image, detect_media_type(image)
     try:
         from io import BytesIO
 
@@ -59,7 +83,7 @@ def shrink_image(image: bytes, max_bytes: int) -> tuple[bytes, str] | None:
     try:
         with Image.open(BytesIO(image)) as img:
             source = img.convert("RGB") if img.mode not in ("RGB", "L") else img
-            best: bytes | None = None
+            smallest = len(image)
             for scale in _SCALE_LADDER:
                 target = source
                 if scale != 1.0:
@@ -69,11 +93,19 @@ def shrink_image(image: bytes, max_bytes: int) -> tuple[bytes, str] | None:
                     buffer = BytesIO()
                     target.save(buffer, format="JPEG", quality=quality, optimize=True)
                     data = buffer.getvalue()
-                    if best is None or len(data) < len(best):
-                        best = data
                     if len(data) <= max_bytes:
                         return data, "image/jpeg"
-            return best, "image/jpeg"
+                    smallest = min(smallest, len(data))
+            # 阶梯穷举后仍超限：返回 None 让调用方走"原图 + 一次性 warning"的既有兜底。
+            # 早期实现返回"最小但仍超限"的字节且不打日志，调用方误以为压缩成功，
+            # 服务端按请求体上限 400 → 视觉策略永久"永不生效"（正是护栏要消灭的故障模式）。
+            logger.warning(
+                "截图无法压到 %d 字节以内（原图 %d 字节，阶梯穷举后最小值 %d）",
+                max_bytes,
+                len(image),
+                smallest,
+            )
+            return None
     except Exception:  # noqa: BLE001 - 解码/编码失败：按原图发送，由上层降级
         logger.warning("截图压缩失败（按原图发送）", exc_info=True)
         return None
@@ -125,18 +157,18 @@ class OpenAICompatibleVLM(VisionClient):
     def _prepare_image(self, image: bytes) -> tuple[bytes, str]:
         """按护栏压缩截图；无法压缩且超限时记一次 warning 后原样返回。"""
         if len(image) <= self._max_image_bytes:
-            return image, "image/png"
+            return image, detect_media_type(image)
         shrunk = shrink_image(image, self._max_image_bytes)
         if shrunk is None:
             if not self._oversize_warned:
                 self._oversize_warned = True
                 logger.warning(
-                    "截图 %d 字节超过 max_image_bytes=%d 且无法压缩（未安装 Pillow？），"
+                    "截图 %d 字节超过 max_image_bytes=%d 且无法压缩（未装 Pillow / 压不到上限内），"
                     "按原图发送，服务端可能拒绝",
                     len(image),
                     self._max_image_bytes,
                 )
-            return image, "image/png"
+            return image, detect_media_type(image)
         logger.debug("截图压缩：%d → %d 字节（%s）", len(image), len(shrunk[0]), shrunk[1])
         return shrunk
 
@@ -177,10 +209,12 @@ class OpenAICompatibleVLM(VisionClient):
             ) from exc
         if not resp.choices:
             raise UnavailableError("模型返回了空 choices")
-        content = resp.choices[0].message.content
+        choice = resp.choices[0]
+        _check_truncation(choice, provider=self._provider, model=self._model)
+        content = choice.message.content
         if content is None:
             raise UnavailableError("模型返回了空内容")
-        return content
+        return _normalize_content(content)
 
     def close(self) -> None:
         """幂等释放底层 client（与 OpenAICompatibleLLM 对齐——orchestrator.close()

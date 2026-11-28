@@ -28,7 +28,7 @@ import logging
 import os
 from typing import Any, Literal
 
-from selfheal.llm._exceptions import UnavailableError, classify_sdk_error
+from selfheal.llm._exceptions import TransientUnavailableError, UnavailableError, classify_sdk_error
 from selfheal.llm.base import ChatMessage, LLMClient
 from selfheal.llm.registry import register_llm
 
@@ -42,6 +42,48 @@ def get_api_key(env_var: str) -> str | None:
     """从环境变量读取密钥；缺失或空白返回 None。"""
     value = os.getenv(env_var, "")
     return value.strip() or None
+
+
+def _normalize_content(content: Any) -> str:
+    """把 SDK 返回的 content 归一为字符串。
+
+    部分 OpenAI 兼容网关即便纯文本请求也返回 content 数组
+    （`[{"type": "text", "text": "..."}]`）。不归一化时，下游 `extract_json` 会在
+    `text.strip()` 处抛 `AttributeError`，被策略层的 `except Exception` 吞成"模型没给答案"，
+    排障时完全看不到真实原因。
+    """
+    if isinstance(content, str):
+        return content
+    if isinstance(content, (list, tuple)):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and item.get("type") == "text":
+                parts.append(str(item.get("text") or ""))
+            else:
+                text = getattr(item, "text", None)
+                if text:
+                    parts.append(str(text))
+        return "".join(parts)
+    return str(content)
+
+
+def _check_truncation(choice: Any, *, provider: str, model: str) -> None:
+    """输出被截断（`finish_reason == "length"`）时抛瞬态异常，而不是把半截 JSON 当答案。
+
+    此前全层不读 `finish_reason`：截断时返回半截 JSON，`extract_json` 解析失败返回 None，
+    策略层 `return None` —— 现象是"策略没有产出候选"，与"模型确实找不到"无从区分，
+    而且钱已经花了。归类为瞬态（可重试）会让上层按既有退避策略再试一次，
+    并在熔断计数里留痕。
+    """
+    finish_reason = getattr(choice, "finish_reason", None)
+    if finish_reason != "length":
+        return
+    raise TransientUnavailableError(
+        f"模型输出被截断（finish_reason='length'）：provider={provider!r} model={model!r}，"
+        "请调大 llm.max_tokens / vision.max_tokens"
+    )
 
 
 def reject_unsupported_kwargs(api: str, unsupported: dict[str, Any]) -> None:
@@ -154,10 +196,12 @@ class OpenAICompatibleLLM(LLMClient):
             ) from exc
         if not resp.choices:
             raise UnavailableError("模型返回了空 choices")
-        content = resp.choices[0].message.content
+        choice = resp.choices[0]
+        _check_truncation(choice, provider=self._provider, model=self._model)
+        content = choice.message.content
         if content is None:
             raise UnavailableError("模型返回了空内容")
-        return content
+        return _normalize_content(content)
 
     def close(self) -> None:
         """幂等释放底层 client（生命周期管理用，非必须）。"""
