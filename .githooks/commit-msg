@@ -14,9 +14,13 @@
 MSG_FILE="$1"
 
 # 逐个候选解释器试跑，用 -c 验证"能真正启动"再采用。
-# venv 优先（项目依赖齐全），但 venv 可能因基础 Python 迁移而失效，故必须实测。
+# **`.venv` 必须排在 `venv` 之前**：scripts/bootstrap.ps1 建的是 `.venv`，而早期钩子只探测
+# 旧名 `venv/` —— 在标准安装路径下全部候选都失败，钩子按"工具故障不阻断提交"的原则
+# exit 0 放行，于是提交信息门禁在最主流的安装方式上**完全失效且没有任何红色信号**。
+# venv 优先（项目依赖齐全），但可能因基础 Python 迁移而失效，故必须实测。
 find_python() {
-    for candidate in "venv/Scripts/python.exe" python python3; do
+    for candidate in ".venv/Scripts/python.exe" ".venv/bin/python" \
+        "venv/Scripts/python.exe" "venv/bin/python" python python3; do
         if "$candidate" -c "import sys" >/dev/null 2>&1; then
             echo "$candidate"
             return 0
@@ -28,6 +32,7 @@ find_python() {
 PY=$(find_python)
 if [ -z "$PY" ]; then
     echo "⚠️  未找到可用 Python，跳过提交信息检查（请手动确认信息不含批次编号）" >&2
+    echo "   排查：git config core.hooksPath（应为 .githooks）；或运行 scripts/bootstrap.ps1 建 .venv" >&2
     exit 0
 fi
 

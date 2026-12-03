@@ -126,8 +126,34 @@ def build_payload(provider: str, summary: dict[str, Any]) -> dict[str, Any]:
     raise ValueError(f"未知 provider: {provider}（可选: {', '.join(PROVIDERS)}）")
 
 
-def send(url: str, payload: dict[str, Any], timeout_s: float = 10.0) -> bool:
-    """POST JSON 到 webhook；2xx 视为成功。best-effort：失败记 warning 返回 False。"""
+def _business_error(provider: str, body: bytes) -> str | None:
+    """解析 webhook 响应体里的业务错误码；无错误返回 None。
+
+    **为什么必须解析**：钉钉 / 企微机器人在 token 失效、关键词不匹配、被限流时返回的是
+    **HTTP 200 + `{"errcode":310000, "errmsg":"..."}`**。只看 HTTP 状态码会判定"发送成功"，
+    打印"通知已发送"、`::warning::` 不触发 —— 回归告警静默丢失，正是本模块要消灭的
+    "绿色 job 掩盖告警没发出去"。Slack / generic 无此约定，直接跳过。
+    """
+    if provider not in ("dingtalk", "wecom"):
+        return None
+    try:
+        payload = json.loads(body.decode("utf-8")) if body else {}
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None  # 非 JSON 响应交给调用方的 HTTP 层判断，不额外报错
+    if not isinstance(payload, dict):
+        return None
+    errcode = payload.get("errcode")
+    if errcode in (None, 0, "0"):
+        return None
+    errmsg = payload.get("errmsg") or payload.get("message") or ""
+    return f"errcode={errcode} errmsg={errmsg}"
+
+
+def send(url: str, payload: dict[str, Any], timeout_s: float = 10.0, *, provider: str = "") -> bool:
+    """POST JSON 到 webhook；2xx **且业务 errcode 为 0** 才算成功。
+
+    best-effort：失败记 warning 返回 False，不抛异常、不炸 CI。
+    """
     try:
         req = urllib.request.Request(
             url,
@@ -135,8 +161,13 @@ def send(url: str, payload: dict[str, Any], timeout_s: float = 10.0) -> bool:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=timeout_s):
-            return True
+        with urllib.request.urlopen(req, timeout=timeout_s) as response:
+            body = response.read()
+        error = _business_error(provider, body)
+        if error is not None:
+            logger.warning("webhook 返回业务错误（HTTP 成功但未送达）：%s", error)
+            return False
+        return True
     except Exception:  # noqa: BLE001 - 通知失败不影响 CI 结果
         logger.warning("webhook 推送失败（best-effort 忽略）", exc_info=True)
         return False
@@ -180,7 +211,7 @@ def main(argv: list[str] | None = None) -> int:
         run_url=args.run_url,
         failed_jobs=args.failed_jobs,
     )
-    ok = send(webhook_url, build_payload(args.provider, summary))
+    ok = send(webhook_url, build_payload(args.provider, summary), provider=args.provider)
     if not ok:
         # 通知失败仍 exit 0（best-effort 设计），但必须显式冒泡（webhook 长期不可达时
         # 此前只有日志 + 一行 print，绿色 job 掩盖了"告警根本没发出去"）

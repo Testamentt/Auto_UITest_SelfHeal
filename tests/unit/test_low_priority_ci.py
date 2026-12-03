@@ -102,10 +102,46 @@ def _workflow() -> dict:
 
 
 def test_jobs_have_timeout_minutes():
-    """unit 15 / e2e 30——卡死不再拖到 GitHub 默认 6 小时。"""
+    """**每个** job 都必须有 timeout-minutes——卡死不再拖到 GitHub 默认 6 小时。
+
+    早期只给 unit / e2e 加了超时，后加的 propose-pr / notify 长期裸奔：`git push --force`、
+    `gh pr create`、webhook 外呼任一挂住都会白占 runner 6 小时。这里遍历全部 job，
+    新增 job 忘了加超时会被直接拦下（而不是靠人记得）。
+    """
     jobs = _workflow()["jobs"]
+    missing = [name for name, job in jobs.items() if "timeout-minutes" not in job]
+    assert missing == [], f"以下 job 缺 timeout-minutes：{missing}"
     assert jobs["unit"]["timeout-minutes"] == 15
     assert jobs["e2e"]["timeout-minutes"] == 30
+
+
+def test_publish_requires_unit_gate_success():
+    """publish 必须在 unit 门禁**通过**时才发报告（不得只看 `always()`）。
+
+    两个阶段的 allure results 都用 `if: always()` 上传，因此 unit 失败时 publish 照样能
+    拿到非空结果、通过"空结果守卫"，把半成品报告发上线并污染 gh-pages 的历史趋势。
+    """
+    publish = _workflow()["jobs"]["publish"]
+    condition = publish["if"]
+    assert "needs.unit.result == 'success'" in condition, (
+        f"publish 的 if 未校验 unit 门禁结果：{condition!r}"
+    )
+
+
+def test_propose_pr_distinguishes_download_failure_from_no_proposals():
+    """产物下载失败必须显式告警，不能与"本次没有建议"混为一谈。
+
+    `download-artifact` 带 `continue-on-error` 时，下载失败会让 `has_proposals=false`、
+    job 正常绿灯 —— "该开草稿 PR 没开"完全静默。这里锁定：
+    ① 下载步骤有 id（供后续读 outcome）；② 失败分支输出 `::warning::`。
+    """
+    steps = _workflow()["jobs"]["propose-pr"]["steps"]
+    download = next(step for step in steps if "download-artifact" in step.get("uses", ""))
+    assert download.get("id"), "下载步骤缺 id，后续无法读取 outcome"
+    check = next(step for step in steps if step.get("id") == "check")
+    script = check["run"]
+    assert f"steps.{download['id']}.outcome" in script, "Skip check 未读取下载结果"
+    assert "::warning::" in script, "下载失败分支没有显式告警"
 
 
 def test_workflow_has_concurrency_group():

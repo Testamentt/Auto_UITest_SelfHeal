@@ -72,7 +72,7 @@ def render_brief(
     records: list[dict],
     cost: dict | None = None,
     *,
-    rerun_cmd: str = 'pytest -m "e2e and not booking and not live"',
+    rerun_cmd: str = 'pytest -m "e2e and not booking and not live and not ab"',
 ) -> str:
     """把记录渲染为 Markdown 简报（纯函数，便于单测）。"""
     total = len(records)
@@ -134,7 +134,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", default=str(DEFAULT_OUT), help="简报输出路径")
     parser.add_argument(
         "--rerun-cmd",
-        default='pytest -m "e2e and not booking and not live"',
+        default='pytest -m "e2e and not booking and not live and not ab"',
         help="简报里展示的复跑命令",
     )
     args = parser.parse_args(argv)

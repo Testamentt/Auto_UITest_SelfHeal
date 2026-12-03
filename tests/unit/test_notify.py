@@ -97,6 +97,14 @@ def test_payload_unknown_provider_raises():
 
 
 class _FakeResp:
+    """urlopen 返回体替身（`send` 会 read() 出 body 以判定业务错误码）。"""
+
+    def __init__(self, body: bytes = b""):
+        self._body = body
+
+    def read(self):
+        return self._body
+
     def __enter__(self):
         return self
 
@@ -127,6 +135,38 @@ def test_send_swallows_network_error(monkeypatch):
     assert notify.send("https://hook.example/x", {}) is False  # 不抛、返回 False
 
 
+def test_send_detects_dingtalk_business_errcode(monkeypatch):
+    """钉钉 token 失效时返回 **HTTP 200 + errcode=310000**：必须判为失败。
+
+    只看 HTTP 状态码会把"没送达"当成"已送达"，绿色 job 掩盖告警丢失。
+    """
+    body = json.dumps({"errcode": 310000, "errmsg": "keywords not in content"}).encode()
+    monkeypatch.setattr(notify.urllib.request, "urlopen", lambda req, timeout: _FakeResp(body))
+    payload = notify.build_payload("dingtalk", _summary())
+    assert notify.send("https://hook.example/x", payload, provider="dingtalk") is False
+
+
+def test_send_accepts_dingtalk_errcode_zero(monkeypatch):
+    """errcode=0 才是真成功（HTTP 200 + errcode 0 是钉钉的正常响应形态）。"""
+    body = json.dumps({"errcode": 0, "errmsg": "ok"}).encode()
+    monkeypatch.setattr(notify.urllib.request, "urlopen", lambda req, timeout: _FakeResp(body))
+    payload = notify.build_payload("dingtalk", _summary())
+    assert notify.send("https://hook.example/x", payload, provider="dingtalk") is True
+
+
+def test_send_ignores_errcode_for_providers_without_it(monkeypatch):
+    """Slack / generic 没有 errcode 约定：响应体里有 errcode 也不据此判失败。"""
+    body = json.dumps({"errcode": 310000, "ok": True}).encode()
+    monkeypatch.setattr(notify.urllib.request, "urlopen", lambda req, timeout: _FakeResp(body))
+    assert notify.send("https://hook.example/x", {"text": "hi"}, provider="slack") is True
+
+
+def test_business_error_tolerates_non_json_body():
+    """非 JSON 响应体不报错（交 HTTP 层判断），由 send 的异常分支兜底。"""
+    assert notify._business_error("dingtalk", b"<html>502</html>") is None
+    assert notify._business_error("dingtalk", b"") is None
+
+
 # --- main：webhook 未配置跳过 / 摘要缺失降级 ---
 
 
@@ -139,7 +179,7 @@ def test_main_skips_without_webhook_url(monkeypatch, capsys):
 def test_main_sends_with_missing_summary_file(monkeypatch, tmp_path):
     monkeypatch.setenv("WEBHOOK_URL", "https://hook.example/x")
     sent = {}
-    monkeypatch.setattr(notify, "send", lambda url, payload: sent.update(url=url) or True)
+    monkeypatch.setattr(notify, "send", lambda url, payload, **kw: sent.update(url=url) or True)
     missing = tmp_path / "nope.json"
     assert notify.main(["--summary-file", str(missing)]) == 0  # 缺摘要仍告警
     assert sent["url"] == "https://hook.example/x"
@@ -154,7 +194,7 @@ def test_main_reads_summary_file(monkeypatch, tmp_path):
     )
     captured = {}
 
-    def fake_send(url, payload):
+    def fake_send(url, payload, **kw):
         captured["payload"] = payload
         return True
 
@@ -181,7 +221,7 @@ def test_main_reads_summary_file(monkeypatch, tmp_path):
 def test_main_send_failure_emits_github_annotation(monkeypatch, tmp_path, capsys):
     """webhook 推送失败 → ::warning:: 注解可见，退出码保持 0（不炸流水线）。"""
     monkeypatch.setenv("WEBHOOK_URL", "https://hook.example/x")
-    monkeypatch.setattr(notify, "send", lambda url, payload: False)
+    monkeypatch.setattr(notify, "send", lambda url, payload, **kw: False)
     assert notify.main(["--summary-file", str(tmp_path / "nope.json")]) == 0
     out = capsys.readouterr().out
     assert "::warning::" in out
@@ -192,7 +232,7 @@ def test_main_send_failure_emits_github_annotation(monkeypatch, tmp_path, capsys
 def test_main_success_has_no_annotation(monkeypatch, tmp_path, capsys):
     """注解只给失败：成功路径不得输出 ::warning::（避免告警疲劳）。"""
     monkeypatch.setenv("WEBHOOK_URL", "https://hook.example/x")
-    monkeypatch.setattr(notify, "send", lambda url, payload: True)
+    monkeypatch.setattr(notify, "send", lambda url, payload, **kw: True)
     assert notify.main(["--summary-file", str(tmp_path / "nope.json")]) == 0
     out = capsys.readouterr().out
     assert "::warning::" not in out
@@ -202,7 +242,7 @@ def test_main_success_has_no_annotation(monkeypatch, tmp_path, capsys):
 def test_main_broken_summary_emits_github_annotation(monkeypatch, tmp_path, capsys):
     """摘要解析失败降级为空摘要 → 同样冒泡注解（否则告警口径静默失真）。"""
     monkeypatch.setenv("WEBHOOK_URL", "https://hook.example/x")
-    monkeypatch.setattr(notify, "send", lambda url, payload: True)
+    monkeypatch.setattr(notify, "send", lambda url, payload, **kw: True)
     broken = tmp_path / "broken.json"
     broken.write_text("{not json", encoding="utf-8")
     assert notify.main(["--summary-file", str(broken)]) == 0
