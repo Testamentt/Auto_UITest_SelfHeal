@@ -8,7 +8,29 @@ name = "auto-ai-self-heal"
 version = "0.1.0"
 description = "带 AI 自愈能力的 UI 自动化测试框架（感知-诊断-决策-修复闭环）"
 readme = "README.md"
+license = { text = "MIT" }
 requires-python = ">=3.10"
+keywords = [
+    "playwright",
+    "pytest",
+    "ui-testing",
+    "self-healing",
+    "ai",
+    "automation",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Framework :: Pytest",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Testing",
+]
 dependencies = [
     "playwright>=1.44",
     "pydantic>=2.5",
@@ -20,6 +42,11 @@ dependencies = [
     "pillow>=10",
 ]
 
+[project.urls]
+Homepage = "https://github.com/Testamentt/Auto_UITest_SelfHeal"
+Repository = "https://github.com/Testamentt/Auto_UITest_SelfHeal"
+Issues = "https://github.com/Testamentt/Auto_UITest_SelfHeal/issues"
+
 [project.optional-dependencies]
 # 开发 / 测试 / 报告
 dev = [
@@ -27,7 +54,6 @@ dev = [
     "pytest-playwright>=0.5",
     "pytest-xdist>=3.5",
     "allure-pytest>=2.13",
-    "pytest-html>=4.1",
     "ruff>=0.4",
 ]
 # LLM / VLM provider（OpenAI 兼容接口，默认可移植基线 DeepSeek + qwen3-vl-plus，经 llm/ 抽象层接入）
@@ -42,6 +68,15 @@ semantic = [
 patch = [
     "libcst>=1.1",
 ]
+# 完整可选能力聚合（LLM/VLM + 本地语义向量 + LibCST 代码补丁）
+all = [
+    "openai>=1.30",
+    "fastembed>=0.3",
+    "libcst>=1.1",
+]
+
+[project.scripts]
+selfheal = "selfheal.cli:main"
 
 [project.entry-points."pytest11"]
 auto_ai_selfheal = "selfheal.plugin.pytest_plugin"
@@ -76,11 +111,27 @@ src = ["src", "tests"]
 extend-exclude = ["*.md"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM"]
+select = [
+    "E",
+    "F",
+    "I",
+    "UP",
+    "B",
+    "SIM",
+    "PIE",
+    "C4",
+    "PERF",
+    "TRY203",
+    "TRY400",
+    "PLW1510",
+    "PLW0108",
+    "RUF012",
+]
 # E501 保留 ignore：启用后全仓 52 处告警，绝大多数是
 # 中文注释与长字符串字面量（`ruff format` 无法换行的那类），修它只产生噪音；
 # 代码换行约束改由 CI 的 `ruff format --check .` 真正兜住（此前完全没跑）。
-ignore = ["E501"]
+# PERF203 保留 ignore：重试循环与容错解析中必需的 try/except。
+ignore = ["E501", "PERF203"]
 # UP009：兼容仓库既有源码首行保留的历史 `# -*- coding: utf-8 -*-` 声明，避免批量改动旧文件；
 # 新增文件不再强制要求首行编码声明（仅校验 UTF-8 无 BOM）。
 [tool.ruff.lint.per-file-ignores]

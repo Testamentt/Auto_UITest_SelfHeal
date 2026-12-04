@@ -1,0 +1,8 @@
+# 本项目统一使用 UTF-8（无 BOM）编码。
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.png binary
+*.jpg binary
+*.webp binary
+*.zip binary
+*.db binary

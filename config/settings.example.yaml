@@ -142,7 +142,7 @@ replay:
   cache_dir: .cache/llm-replay   # 已 gitignore，相对路径按项目根解析
   key_mode: snapshot        # snapshot（离线固定快照） | scenario（在线 E2E，须经 replay_scenario_scope 注入 ID）
   overwrite: false          # record 模式下是否覆盖同键已有条目
-  # 落盘前对消息文本脱敏的正则列表（默认覆盖 JWT / 手机号 / 邮箱 / 密钥 token，可按业务扩展）
+  # 落盘前对消息文本脱敏的正则列表（默认覆盖 11 位手机号 / 邮箱 / ORD-* 订单号 / Bearer·JSON与KV凭据·sk-/pk-密钥 / 三段式裸 JWT，可按业务扩展）
   # redact_patterns: []
 
 # 被测系统（票多星票务平台）：UI 测试目标为前端；后端 API 仅用于测试数据造数/清理与

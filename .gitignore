@@ -23,6 +23,7 @@ config/settings.yaml
 
 # 测试 / 报告产物
 allure-results/
+allure-report/
 reports/
 test-results/
 *.log
@@ -52,4 +53,5 @@ chromedriver-win64/
 coverage.json
 cov.json
 *.coverage
+htmlcov/
 allure-results*/
