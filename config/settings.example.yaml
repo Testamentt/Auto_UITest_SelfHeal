@@ -89,7 +89,8 @@ healing:
     stable_ms: 300             # 元素 bounding_box 需保持不变的时长（毫秒）
   # 自愈触发前的快速探测（默认开启）：定位失败不必等满 Playwright 默认超时（30s），
   # 先以 timeout_ms 短探测；不就绪直接进自愈。探测不改变"是否自愈"的判断，只缩短到达结论的时间。
-  # 实测：单条失效步骤 30.6s → 0.6s，e2e 全量 492s → 106s。
+  # 实测数字不以本文件为准：统一见 docs/architecture.md「可复现度量与口径」表
+  # （本机单次、可用 scripts/benchmark_probe.py 复现；换机器会浮动）。
   # 注意：配得比页面正常加载还短会让"慢但最终会出现"的元素提前触发自愈（不会直接失败，有兜底）。
   probe:
     enabled: true

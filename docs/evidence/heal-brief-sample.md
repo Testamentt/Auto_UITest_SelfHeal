@@ -1,5 +1,5 @@
 <!-- 本项目统一使用 UTF-8（无 BOM）编码。 -->
-# 证据：修复简报样例（10 字段人审视图）
+# 证据：修复简报样例（11 字段人审视图）
 
 > **数据源**：`reports/healing-records.json`（一次 e2e 会话的 10 条自愈记录，全部为构造 A/B 场景）
 > **生成**：`python scripts/heal_brief.py` · **日期**：2026-11-17
@@ -30,7 +30,7 @@
 | 新定位 | `[data-testid="submit-btn"]` |
 | 依据 | 策略 `heuristic`，置信度 0.95 |
 | 缓存是否已写入 | 已沉淀知识库 |
-| 复跑命令 | `pytest -m "e2e and not booking and not live"` |
+| 复跑命令 | `pytest -m "e2e and not booking and not live and not ab"` |
 | 残余风险 | 低：修复后原定位器仍不可用（真自愈），已沉淀知识库 |
 
 ### 2. `#inner-btn-old` → `#inner-btn-v2`
