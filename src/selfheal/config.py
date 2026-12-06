@@ -12,10 +12,11 @@ import math
 import os
 import re
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[2] / "config" / "settings.yaml"
 
@@ -39,25 +40,66 @@ _PATH_FIELDS: tuple[tuple[str, str], ...] = (
     ("embedding", "cache_dir"),
 )
 
-# 加载本地 .env（已被 .gitignore 忽略，绝不提交）；不覆盖已存在的同名环境变量。
-# 未安装 python-dotenv 时静默跳过（此时仅从系统环境变量读取密钥）。
-try:
-    from dotenv import load_dotenv
 
-    load_dotenv(Path(__file__).resolve().parents[2] / ".env")
-except ImportError:  # pragma: no cover - 取决于是否安装 python-dotenv
-    pass
+def _load_dotenv_file(env_path: Path) -> None:
+    """加载本地 .env（已被 .gitignore 忽略，绝不提交）；不覆盖已存在的同名环境变量。
+
+    未安装 python-dotenv 时静默跳过（此时仅从系统环境变量读取密钥）。
+    刻意放在加载期按需调用，避免 import selfheal.config 产生磁盘 IO 与环境变量突变副作用。
+    """
+    try:
+        from dotenv import load_dotenv
+    except ImportError:  # pragma: no cover - 取决于是否安装 python-dotenv
+        return
+    load_dotenv(env_path, override=False)
+
+
+def _reject_bool(value: Any) -> Any:
+    """拒绝 bool 被 pydantic 宽松强转为 int / float（如 True -> 1、False -> 0）。"""
+    if isinstance(value, bool):
+        raise ValueError(f"数值配置字段不接受布尔值: {value!r}")
+    return value
+
+
+_NoBoolInt = Annotated[int, BeforeValidator(_reject_bool)]
+_NoBoolFloat = Annotated[float, BeforeValidator(_reject_bool)]
+
+
+def _validate_non_blank(value: str, field_name: str) -> str:
+    """校验关键标识字符串非空且非纯空白。"""
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError(f"{field_name} 不能为空或纯空白")
+    return stripped
+
+
+def _validate_http_url(value: str | None, field_name: str = "base_url") -> str | None:
+    """校验可选 HTTP(S) 端点 URL：允许 None；非 None 时必须是带合法主机与端口的 http/https URL。"""
+    if value is None:
+        return None
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError(f"{field_name} 不能为空白字符串（若使用默认端点请设为 null）")
+    try:
+        parsed = urlsplit(stripped)
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"{field_name} 格式非法（请检查协议、主机与端口）") from exc
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"{field_name} 必须使用 http 或 https 协议且包含有效主机名")
+    return stripped
 
 
 class _StrictModel(BaseModel):
-    """配置模型基类：extra='forbid'（由顶层下发到全部子模型）。
+    """配置模型基类：extra='forbid' + allow_inf_nan=False（由顶层下发到全部子模型）。
 
     此前只有顶层 Settings 拒绝未建模字段，嵌套段（如 healing:）里拼错/多余的键
     被 pydantic 默认静默丢弃（extra='ignore'）——恰是"死配置"漂移的温床（如
-    dry_run 安全开关拼错后静默失效）。统一基类后，任何层级出现未建模键都在加载期报错。
+    dry_run 安全开关拼错后静默失效）。统一基类后，任何层级出现未建模键或 NaN/Inf
+    都在加载期报错。
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
 
 class BrowserConfig(_StrictModel):
@@ -76,7 +118,7 @@ class BrowserConfig(_StrictModel):
 
     headless: bool = True
     channel: str = "chrome"
-    slow_mo: int = Field(default=0, ge=0)
+    slow_mo: _NoBoolInt = Field(default=0, ge=0)
     viewport: dict[str, int] = {"width": 1280, "height": 800}
     trace: bool = False
     trace_dir: str = "reports/traces"
@@ -125,8 +167,8 @@ class RetryConfig(_StrictModel):
     - jitter: 是否在 [0, delay] 内取随机（full jitter），避免多 worker 同时重试形成风暴。
     """
 
-    base_delay_s: float = Field(default=0.5, ge=0.0)
-    max_delay_s: float = Field(default=8.0, ge=0.0)
+    base_delay_s: _NoBoolFloat = Field(default=0.5, ge=0.0)
+    max_delay_s: _NoBoolFloat = Field(default=8.0, ge=0.0)
     jitter: bool = True
 
     @model_validator(mode="after")
@@ -149,8 +191,8 @@ class CircuitBreakerConfig(_StrictModel):
     """
 
     enabled: bool = True
-    failure_threshold: int = Field(default=3, ge=1)
-    cooldown_s: float = Field(default=30.0, gt=0.0)
+    failure_threshold: _NoBoolInt = Field(default=3, ge=1)
+    cooldown_s: _NoBoolFloat = Field(default=30.0, gt=0.0)
 
 
 class LLMConfig(_StrictModel):
@@ -179,14 +221,24 @@ class LLMConfig(_StrictModel):
     model: str = "deepseek-v4-flash"
     api_key_env: str = "OPENAI_API_KEY"
     base_url: str | None = "https://api.deepseek.com"
-    temperature: float = 0.0
-    timeout_s: float = Field(default=15.0, gt=0)
-    max_tokens: int = Field(default=2000, gt=0)
+    temperature: _NoBoolFloat = Field(default=0.0, ge=0.0, le=2.0)
+    timeout_s: _NoBoolFloat = Field(default=15.0, gt=0)
+    max_tokens: _NoBoolInt = Field(default=2000, gt=0)
     max_tokens_field: Literal["max_tokens", "max_completion_tokens"] = "max_tokens"
-    max_retries: int = Field(default=2, ge=0)
+    max_retries: _NoBoolInt = Field(default=2, ge=0)
     # D25：退避重试节奏与熔断参数（与 vision 各自独立，端点故障互不影响）
     retry: RetryConfig = RetryConfig()
     circuit_breaker: CircuitBreakerConfig = CircuitBreakerConfig()
+
+    @field_validator("provider", "model", "api_key_env")
+    @classmethod
+    def _validate_identifiers(cls, value: str, info) -> str:
+        return _validate_non_blank(value, f"llm.{info.field_name}")
+
+    @field_validator("base_url")
+    @classmethod
+    def _validate_base_url(cls, value: str | None) -> str | None:
+        return _validate_http_url(value, "llm.base_url")
 
 
 class ProbeConfig(_StrictModel):
@@ -208,7 +260,7 @@ class ProbeConfig(_StrictModel):
     """
 
     enabled: bool = True
-    timeout_ms: int = Field(default=2500, gt=0)
+    timeout_ms: _NoBoolInt = Field(default=2500, gt=0)
 
 
 class ActionWaitConfig(_StrictModel):
@@ -224,8 +276,8 @@ class ActionWaitConfig(_StrictModel):
     """
 
     enabled: bool = False
-    timeout_ms: int = Field(default=2000, gt=0)
-    stable_ms: int = Field(default=300, ge=0)
+    timeout_ms: _NoBoolInt = Field(default=2000, gt=0)
+    stable_ms: _NoBoolInt = Field(default=300, ge=0)
 
     @model_validator(mode="after")
     def _validate_bounds(self) -> ActionWaitConfig:
@@ -261,11 +313,11 @@ class CalibrationBucketParams(_StrictModel):
 
     method: Literal["identity", "temperature", "platt", "isotonic"] = "identity"
     status: Literal["uncalibrated", "calibrated"] = "uncalibrated"
-    sample_count: int = Field(default=0, ge=0)
+    sample_count: _NoBoolInt = Field(default=0, ge=0)
     embedding_version: str = ""
-    temperature: float = Field(default=1.0, gt=0.0)
-    platt_a: float = Field(default=1.0, gt=0.0)
-    platt_b: float = 0.0
+    temperature: _NoBoolFloat = Field(default=1.0, gt=0.0)
+    platt_a: _NoBoolFloat = Field(default=1.0, gt=0.0)
+    platt_b: _NoBoolFloat = 0.0
     iso_x: list[float] = Field(default_factory=list)
     iso_y: list[float] = Field(default_factory=list)
 
@@ -326,9 +378,14 @@ class CalibrationConfig(_StrictModel):
                 )
             if "@" in key:
                 prefix, ver = key.split("@", 1)
-                if not prefix.strip() or not ver.strip():
+                if prefix != prefix.strip() or ver != ver.strip() or not prefix or not ver:
                     raise ValueError(
-                        f"校准桶键 {key!r} 格式非法：'@' 两侧均不得为空（禁止空向量版本桶）"
+                        f"校准桶键 {key!r} 格式非法：'@' 两侧不得为空或包含空白（禁止空向量版本桶）"
+                    )
+                if prefix not in _VECTOR_CALIBRATION_BUCKET_PREFIXES:
+                    raise ValueError(
+                        f"非向量策略校准桶键 {key!r} 不允许带 '@' 版本后缀"
+                        f"（仅 {sorted(_VECTOR_CALIBRATION_BUCKET_PREFIXES)} 使用 @<embedding_version>）"
                     )
         return self
 
@@ -396,6 +453,19 @@ class HealingConfig(_StrictModel):
             return self.strategy_early_accept[strategy]
         return max(self.early_accept_threshold, self.accept_threshold(strategy))
 
+    @field_validator("strategy_order")
+    @classmethod
+    def _validate_strategy_order(cls, value: list[str]) -> list[str]:
+        """拒绝空策略名与重复项，避免同一策略在一轮内重复调度。"""
+        seen: set[str] = set()
+        for name in value:
+            if not name or not name.strip():
+                raise ValueError(f"healing.strategy_order 不得包含空策略名: {value!r}")
+            if name in seen:
+                raise ValueError(f"healing.strategy_order 包含重复策略名 {name!r}: {value!r}")
+            seen.add(name)
+        return value
+
     @model_validator(mode="after")
     def _validate_thresholds(self) -> HealingConfig:
         """阈值层级约束：值域 [0,1]、early_accept > confidence、llm_diagnose > confidence、按策略同构（防配置倒挂）。"""
@@ -439,10 +509,10 @@ class SemanticKnowledgeConfig(_StrictModel):
     fresh 还低）意味着"更严的信任条件反而更容易采纳"，属配置错误，加载期直接报错。
     """
 
-    min_sim: float = Field(default=0.75, ge=0.0, le=1.0)
-    verified_sim: float = Field(default=0.92, ge=0.0, le=1.0)
-    fresh_sim: float = Field(default=0.80, ge=0.0, le=1.0)
-    fresh_days: int = Field(default=7, ge=0)
+    min_sim: _NoBoolFloat = Field(default=0.75, ge=0.0, le=1.0)
+    verified_sim: _NoBoolFloat = Field(default=0.92, ge=0.0, le=1.0)
+    fresh_sim: _NoBoolFloat = Field(default=0.80, ge=0.0, le=1.0)
+    fresh_days: _NoBoolInt = Field(default=7, ge=0)
 
     @model_validator(mode="after")
     def _validate_ordering(self) -> SemanticKnowledgeConfig:
@@ -476,22 +546,27 @@ class KnowledgeConfig(_StrictModel):
     write_negative_feedback: bool = True
 
 
-_TRUTHY_ENV = frozenset({"1", "true", "yes"})
-_FALSY_ENV = frozenset({"0", "false", "no"})
+_TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
+_FALSY_ENV = frozenset({"0", "false", "no", "off"})
 
 
-def should_write_negative_feedback(cfg: KnowledgeConfig) -> bool:
-    """判定当前是否允许回写复用负反馈：遵循标准 env > config 双向覆写规则。"""
-    raw = os.environ.get("SELFHEAL_WRITE_NEGATIVE_FEEDBACK")
+def parse_env_bool(name: str, default: bool = False) -> bool:
+    """统一解析布尔环境变量（未设置/纯空白返回 default；非法值抛 ValueError）。"""
+    raw = os.environ.get(name)
     if raw is None or not raw.strip():
-        return bool(cfg.write_negative_feedback)
+        return bool(default)
     norm = raw.strip().lower()
     if norm in _TRUTHY_ENV:
         return True
     if norm in _FALSY_ENV:
         return False
-    raise ValueError(
-        f"SELFHEAL_WRITE_NEGATIVE_FEEDBACK 取值非法: {raw!r}（仅接受 true/1/yes/false/0/no）"
+    raise ValueError(f"{name} 取值非法: {raw!r}（仅接受 true/1/yes/on/false/0/no/off）")
+
+
+def should_write_negative_feedback(cfg: KnowledgeConfig) -> bool:
+    """判定当前是否允许回写复用负反馈：遵循标准 env > config 双向覆写规则。"""
+    return parse_env_bool(
+        "SELFHEAL_WRITE_NEGATIVE_FEEDBACK", default=bool(cfg.write_negative_feedback)
     )
 
 
@@ -516,15 +591,25 @@ class VisionConfig(_StrictModel):
     model: str = "qwen3-vl-plus"
     api_key_env: str = "DASHSCOPE_API_KEY"
     base_url: str | None = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-    temperature: float = 0.0
-    timeout_s: float = Field(default=60.0, gt=0)
-    max_tokens: int = Field(default=1000, gt=0)
+    temperature: _NoBoolFloat = Field(default=0.0, ge=0.0, le=2.0)
+    timeout_s: _NoBoolFloat = Field(default=60.0, gt=0)
+    max_tokens: _NoBoolInt = Field(default=1000, gt=0)
     max_tokens_field: Literal["max_tokens", "max_completion_tokens"] = "max_tokens"
-    max_retries: int = Field(default=2, ge=0)
-    max_image_bytes: int = Field(default=1_500_000, gt=0)
+    max_retries: _NoBoolInt = Field(default=2, ge=0)
+    max_image_bytes: _NoBoolInt = Field(default=1_500_000, gt=0)
     # D25：VLM 独立退避/熔断（与 LLM 端点隔离：一方故障不影响另一方）
     retry: RetryConfig = RetryConfig()
     circuit_breaker: CircuitBreakerConfig = CircuitBreakerConfig()
+
+    @field_validator("provider", "model", "api_key_env")
+    @classmethod
+    def _validate_identifiers(cls, value: str, info) -> str:
+        return _validate_non_blank(value, f"vision.{info.field_name}")
+
+    @field_validator("base_url")
+    @classmethod
+    def _validate_base_url(cls, value: str | None) -> str | None:
+        return _validate_http_url(value, "vision.base_url")
 
 
 class EmbeddingConfig(_StrictModel):
@@ -540,7 +625,7 @@ class EmbeddingConfig(_StrictModel):
 
     enabled: bool = True
     method: Literal["ngram", "fastembed"] = "ngram"
-    dim: int = 512
+    dim: _NoBoolInt = 512
     model_name: str = "BAAI/bge-small-zh-v1.5"
     cache_dir: str | None = None
     local_files_only: bool = False
@@ -596,7 +681,8 @@ DEFAULT_REPLAY_REDACT_PATTERNS: tuple[str, ...] = (
     r"(?<!\d)1[3-9]\d{9}(?!\d)",  # 11 位中国大陆手机号
     r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",  # 邮箱
     r"\bORD-[A-Za-z0-9_-]+\b",  # 订单号 ORD-\w+
-    r"(?i)(?:\bbearer\s+[A-Za-z0-9._~+/=-]{8,}|\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|token)\s*[:=]\s*['\"]?[A-Za-z0-9._~+/=-]{8,}['\"]?|\b(?:sk|pk)[_-][A-Za-z0-9._-]{12,})\b",  # Bearer / 显式键值凭据 / sk- pk- 密钥（不误伤 skip-navigation / skeleton-loader / sku-selector / token-input）
+    r"(?i)(?:\bbearer\s+[A-Za-z0-9._~+/=-]{8,}|['\"]?\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|token)['\"]?\s*[:=]\s*['\"]?[A-Za-z0-9._~+/=-]{8,}['\"]?|\b(?:sk|pk)[_-][A-Za-z0-9._-]{12,})",  # Bearer / JSON 与 KV 显式凭据 / sk- pk- 密钥（兼容 Base64 '=' 尾部且不误伤普通 DOM ID）
+    r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])",  # 三段式裸 JWT
 )
 
 
@@ -657,14 +743,14 @@ class Settings(_StrictModel):
     sut: SutConfig = SutConfig()  # 被测系统（票多星票务平台）
 
 
-def _resolve_relative(raw: str) -> str:
-    """把已知路径字段的**相对**取值解析到 `PROJECT_ROOT`；绝对路径与 SQLite 特殊串原样返回。
+def _resolve_relative(raw: str, *, base_root: Path = PROJECT_ROOT) -> str:
+    """把已知路径字段的**相对**取值解析到 `base_root`；绝对路径与 SQLite 特殊串原样返回。
 
     - 空串 / 空白：原样返回（空值由消费方判断，不在这里编造路径）；
     - SQLite 内存库与 URI（`:memory:` / `file:...`）：原样保留，绝不拼进文件系统路径；
     - `~` 展开后再判断绝对性（`Path.is_absolute()` 不认 `~`）；
     - Windows 下缺盘符根相对路径（`/foo`、`\\foo`）与盘符相对路径（`C:foo`）在 `pathlib` 中
-      `is_absolute()` 为 False 且与 `PROJECT_ROOT` 拼接会静默丢弃 `PROJECT_ROOT`，直接报
+      `is_absolute()` 为 False 且与 `base_root` 拼接会静默丢弃 `base_root`，直接报
       ``ValueError`` 拦截；
     - 解析失败（非法路径）抛 ``ValueError`` 并带上原值：宁可加载失败，也不返回一个
       看似正常却指向 CWD 的路径（避免静默失败）。
@@ -677,7 +763,7 @@ def _resolve_relative(raw: str) -> str:
     try:
         candidate = Path(stripped).expanduser()
     except (OSError, ValueError) as exc:
-        raise ValueError(f"配置路径无法解析为绝对路径: {raw!r}（项目根 {PROJECT_ROOT}）") from exc
+        raise ValueError(f"配置路径无法解析为绝对路径: {raw!r}（基准根 {base_root}）") from exc
     if candidate.is_absolute():
         return str(candidate)
     if candidate.drive or candidate.root:
@@ -685,28 +771,35 @@ def _resolve_relative(raw: str) -> str:
             f"配置路径禁止使用缺盘符根相对路径或盘符相对路径（请写相对路径或带盘符绝对路径）: {raw!r}"
         )
     try:
-        return str((PROJECT_ROOT / candidate).resolve())
+        return str((base_root / candidate).resolve())
     except (OSError, ValueError) as exc:
-        raise ValueError(f"配置路径无法解析为绝对路径: {raw!r}（项目根 {PROJECT_ROOT}）") from exc
+        raise ValueError(f"配置路径无法解析为绝对路径: {raw!r}（基准根 {base_root}）") from exc
 
 
-def _resolve_known_paths(settings: Settings) -> Settings:
-    """就地归一 `_PATH_FIELDS` 声明的相对路径，返回同一实例便于链式使用。"""
+def resolve_settings_paths(settings: Settings, *, base_root: Path = PROJECT_ROOT) -> None:
+    """就地归一 `_PATH_FIELDS` 声明的相对路径至 `base_root`（供 load_settings 与插件层共用）。"""
     for section_name, field_name in _PATH_FIELDS:
         section = getattr(settings, section_name)
         current = getattr(section, field_name)
         if current is None:
             continue
-        setattr(section, field_name, _resolve_relative(current))
+        setattr(section, field_name, _resolve_relative(current, base_root=base_root))
+
+
+def _resolve_known_paths(settings: Settings, *, base_root: Path = PROJECT_ROOT) -> Settings:
+    """就地归一 `_PATH_FIELDS` 声明的相对路径，返回同一实例便于链式使用。"""
+    resolve_settings_paths(settings, base_root=base_root)
     return settings
 
 
-def load_settings(path: Path | str = DEFAULT_CONFIG_PATH) -> Settings:
+def load_settings(path: Path | str = DEFAULT_CONFIG_PATH, *, load_env: bool = True) -> Settings:
     """加载并校验配置；文件不存在时返回默认配置（便于骨架阶段运行）。
 
-    相对路径解析：`browser.trace_dir`、`knowledge.path` 这类**指向仓库内产物**的
-    路径，若配置里写的是相对路径，则在此统一以 `PROJECT_ROOT`（仓库根，由本文件位置
-    推导）解析为绝对路径；显式绝对路径不做改动。
+    - `load_env`：默认 True 时按需加载 `PROJECT_ROOT / ".env"`（不覆盖已有环境变量）；
+      测试或隔离场景可传 `load_env=False` 避免读磁盘 `.env`。
+    - 相对路径解析：`browser.trace_dir`、`knowledge.path` 这类**指向仓库内产物**的
+      路径，若配置里写的是相对路径，则在此统一以 `PROJECT_ROOT`（仓库根，由本文件位置
+      推导）解析为绝对路径；显式绝对路径不做改动。
 
     为什么在加载期做：此前相对路径由各消费方按**进程当前工作目录（CWD）**解析，
     于是"在项目根跑"与"在 tests/ 下跑"会各自生成一份 `reports/traces` 与
@@ -714,6 +807,8 @@ def load_settings(path: Path | str = DEFAULT_CONFIG_PATH) -> Settings:
     对显式传参的构造（如 `Settings()` 的类默认值）不做隐式改造：那里没有"项目根"语境，
     保持字面值最不意外；需要绝对路径请走本函数。
     """
+    if load_env:
+        _load_dotenv_file(PROJECT_ROOT / ".env")
     path = Path(path)
     if not path.exists():
         return _resolve_known_paths(Settings())

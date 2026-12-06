@@ -18,7 +18,17 @@ from typing import Any, Literal
 
 TraceActiveProvider = Callable[[], bool]
 
-LocatorKind = Literal["css", "xpath", "role", "text", "label", "placeholder", "testid"]
+LocatorKind = Literal[
+    "css",
+    "xpath",
+    "role",
+    "text",
+    "label",
+    "placeholder",
+    "alt_text",
+    "title",
+    "testid",
+]
 
 # 跳过帧注册表：存储 @skip_selfheal_frame 标记函数的 __code__（O(1) 判定，零 wrapper 开销）
 _SKIPPED_CODES: set[CodeType] = set()
@@ -28,13 +38,60 @@ _KIND_TO_METHOD: dict[str, str] = {
     "text": "get_by_text",
     "label": "get_by_label",
     "placeholder": "get_by_placeholder",
-    "testid": "get_by_test_id",
-}
-_CHAIN_KIND_TO_METHOD: dict[str, str] = {
-    **_KIND_TO_METHOD,
     "alt_text": "get_by_alt_text",
     "title": "get_by_title",
+    "testid": "get_by_test_id",
 }
+_CHAIN_KIND_TO_METHOD: dict[str, str] = dict(_KIND_TO_METHOD)
+
+
+def _split_chain_outside_quotes(selector: str) -> list[str]:
+    """按引号外的 `>>` 拆出 Playwright 链式定位器各段（不误拆属性值内的 `>>`）。"""
+    parts: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    i = 0
+    n = len(selector)
+    while i < n:
+        ch = selector[i]
+        if quote is not None:
+            buf.append(ch)
+            if ch == "\\" and i + 1 < n:
+                buf.append(selector[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == ">" and i + 1 < n and selector[i + 1] == ">":
+            parts.append("".join(buf))
+            buf = []
+            i += 2
+            continue
+        buf.append(ch)
+        i += 1
+    parts.append("".join(buf))
+    return parts
+
+
+def _looks_like_xpath(selector: str) -> bool:
+    """与 dom.selector_builder.is_xpath_selector 同口径：识别各类大小写/链式 XPath 写法。"""
+    s = (selector or "").strip()
+    if not s:
+        return False
+    for raw_seg in _split_chain_outside_quotes(s):
+        seg = raw_seg.strip()
+        if not seg:
+            continue
+        if seg.startswith(("//", "..", "(//", ".//", "(.//")) or seg.lower().startswith("xpath="):
+            return True
+    return False
 
 
 def skip_selfheal_frame(fn):
@@ -128,12 +185,19 @@ class CallSite:
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any] | CallSite | None) -> CallSite | None:
-        """从字典还原 CallSite（已是 CallSite 或 None 时原样返回）。"""
+        """从字典还原 CallSite（已是 CallSite 或 None 时原样返回；非 Mapping 安全返回 None）。"""
         if data is None or isinstance(data, cls):
             return data
+        if not isinstance(data, Mapping):
+            return None
+        raw_line = data.get("line", 0)
+        try:
+            line = int(raw_line or 0)
+        except (TypeError, ValueError):
+            line = 0
         return cls(
             file=str(data.get("file", "")),
-            line=int(data.get("line", 0) or 0),
+            line=line,
             function=str(data.get("function", "")),
             class_name=data.get("class_name"),
         )
@@ -168,10 +232,21 @@ class LocatorSpec:
 
     @classmethod
     def from_selector(cls, selector: str) -> LocatorSpec:
-        """由字符串定位器构造基础 LocatorSpec（区分 css 与 xpath）。"""
-        trimmed = selector.lstrip()
-        kind: LocatorKind = "xpath" if trimmed.startswith(("//", "..", "xpath=")) else "css"
+        """由字符串定位器构造基础 LocatorSpec（区分 css 与 xpath，与 is_xpath_selector 同口径）。"""
+        kind: LocatorKind = "xpath" if _looks_like_xpath(selector) else "css"
         return cls.create(kind, selector)
+
+    def has_opaque_filter(self) -> bool:
+        """判断是否含无法无损重放的 has / has_not 子定位器占位符。"""
+        if any(self.options.get(k) is not None for k in ("has", "has_not")):
+            return True
+        for step in self.chain:
+            opts = step.get("options")
+            if isinstance(opts, Mapping) and any(
+                opts.get(k) is not None for k in ("has", "has_not")
+            ):
+                return True
+        return False
 
     def with_chain_op(self, op: Mapping[str, Any]) -> LocatorSpec:
         """追加一个同帧内子链操作并返回新 LocatorSpec（深拷贝隔离）。"""
@@ -184,11 +259,11 @@ class LocatorSpec:
         )
 
     def canonical_selector(self) -> str:
-        """生成确定性规范串：css/xpath 无链时原样返回以保 L1 兼容，其余带规范前缀与双引号转义。"""
-        if self.kind in ("css", "xpath") and not self.chain:
+        """生成确定性规范串：css/xpath 无选项且无链时原样返回保 L1 兼容，其余拼规范后缀/前缀。"""
+        if self.kind in ("css", "xpath") and not self.options and not self.chain:
             return str(self.value)
         if self.kind in ("css", "xpath"):
-            root = str(self.value)
+            root = f"{self.value}{_format_options_suffix(self.options)}"
         else:
             root = f"{self.kind}:{_format_spec_value(self.value)}{_format_options_suffix(self.options)}"
         if not self.chain:
@@ -215,8 +290,12 @@ class LocatorSpec:
             base = name_text or extract_intent_text(self.value)
             if base:
                 parts.append(base)
-        elif self.kind in ("label", "placeholder", "text", "testid"):
+        elif self.kind in ("label", "placeholder", "text", "testid", "alt_text", "title"):
             base = extract_intent_text(self.value)
+            if base:
+                parts.append(base)
+        elif self.kind in ("css", "xpath"):
+            base = extract_intent_text(self.options.get("has_text"))
             if base:
                 parts.append(base)
         for step in self.chain:
@@ -228,7 +307,7 @@ class LocatorSpec:
                 )
             elif op in ("label", "placeholder", "text", "testid", "alt_text", "title"):
                 txt = extract_intent_text(step.get("value"))
-            elif op == "filter":
+            elif op in ("filter", "locator"):
                 opts = step.get("options") or {}
                 txt = extract_intent_text(opts.get("has_text"))
             else:
@@ -284,14 +363,19 @@ def resolve_playwright_locator(
         scope = scope.frame_locator(frame_sel)
     if spec is None:
         return scope.locator(selector)
-    root_opts = decode_pattern_value(spec.options)
     if spec.kind in ("css", "xpath"):
+        raw_root_opts = dict(spec.options or {})
+        loc_opts: dict[str, Any] = {}
+        for key in ("has_text", "has_not_text"):
+            if key in raw_root_opts and raw_root_opts[key] is not None:
+                loc_opts[key] = decode_pattern_value(raw_root_opts[key])
         target = (
-            scope.locator(str(spec.value), **root_opts)
-            if root_opts
+            scope.locator(str(spec.value), **loc_opts)
+            if loc_opts
             else scope.locator(str(spec.value))
         )
     elif spec.kind in _KIND_TO_METHOD:
+        root_opts = decode_pattern_value(spec.options)
         method_name = _KIND_TO_METHOD[spec.kind]
         target = getattr(scope, method_name)(decode_pattern_value(spec.value), **root_opts)
     else:
@@ -304,7 +388,11 @@ def resolve_playwright_locator(
         elif op == "nth":
             target = target.nth(int(step["index"]))
         elif op == "locator":
-            step_opts = decode_pattern_value(step.get("options") or {})
+            raw_step_opts = dict(step.get("options") or {})
+            step_opts: dict[str, Any] = {}
+            for key in ("has_text", "has_not_text"):
+                if key in raw_step_opts and raw_step_opts[key] is not None:
+                    step_opts[key] = decode_pattern_value(raw_step_opts[key])
             target = (
                 target.locator(str(step["value"]), **step_opts)
                 if step_opts
@@ -318,8 +406,8 @@ def resolve_playwright_locator(
         elif op == "filter":
             raw_opts = dict(step.get("options") or {})
             filter_opts: dict[str, Any] = {}
-            for key in ("has_text", "has_not_text"):
-                if key in raw_opts:
+            for key in ("has_text", "has_not_text", "visible"):
+                if key in raw_opts and raw_opts[key] is not None:
                     filter_opts[key] = decode_pattern_value(raw_opts[key])
             if filter_opts:
                 target = target.filter(**filter_opts)
