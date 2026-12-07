@@ -57,6 +57,8 @@ _VOID_TAGS = frozenset(
 
 # 表单/交互控件标签集合：计算祖先 <label> 文本时跳过其子树（避免 <select><option> 文案混入）
 _CONTROL_SUBTREE_TAGS = frozenset({"input", "select", "textarea", "button"})
+# 非渲染/模板标签：子树内所有标签与文本均不进入候选或污染父文本
+_IGNORED_SUBTREE_TAGS = frozenset({"template", "script", "style", "noscript"})
 
 
 class Element:
@@ -91,7 +93,11 @@ class Element:
         """转为纯 JSON 可序列化字典（供离线结构化快照落盘）。"""
         data: dict[str, Any] = {
             "tag": self.tag,
-            "attrs": {k: v for k, v in self.attrs.items() if v is not None},
+            "attrs": {
+                k: ("" if v is None and k == "contenteditable" else v)
+                for k, v in self.attrs.items()
+                if v is not None or k == "contenteditable"
+            },
             "text": self.text,
             "accessible_name": self.accessible_name,
         }
@@ -131,6 +137,7 @@ class _DOMParser(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.elements: list[Element] = []
         self._stack: list[Element] = []
+        self._ignored_stack: list[str] = []
         self._control_depth = 0
         self._label_stack: list[tuple[Element, list[str], list[Element]]] = []
         self._label_for: dict[str, list[str]] = {}
@@ -148,6 +155,13 @@ class _DOMParser(HTMLParser):
         return el
 
     def handle_starttag(self, tag, attrs):
+        if self._ignored_stack:
+            if tag in _IGNORED_SUBTREE_TAGS:
+                self._ignored_stack.append(tag)
+            return
+        if tag in _IGNORED_SUBTREE_TAGS:
+            self._ignored_stack.append(tag)
+            return
         el = self._make_element(tag, attrs)
         self.elements.append(el)
         if self._label_stack and tag in _CONTROL_SUBTREE_TAGS:
@@ -162,12 +176,41 @@ class _DOMParser(HTMLParser):
                 self._control_depth += 1
 
     def handle_startendtag(self, tag, attrs):
+        if self._ignored_stack or tag in _IGNORED_SUBTREE_TAGS:
+            return
         el = self._make_element(tag, attrs)
         self.elements.append(el)
         if self._label_stack and tag in _CONTROL_SUBTREE_TAGS:
             self._label_stack[-1][2].append(el)
 
+    def _pop_one(self) -> None:
+        el = self._stack.pop()
+        if el.tag in _CONTROL_SUBTREE_TAGS and self._control_depth > 0:
+            self._control_depth -= 1
+        if el_id := el.attr("id"):
+            clean = " ".join(el.text.split())
+            if clean:
+                self._id_texts[el_id] = clean
+        if el.tag == "label" and self._label_stack and self._label_stack[-1][0] is el:
+            _, chunks, enclosed = self._label_stack.pop()
+            clean_label = " ".join("".join(chunks).split())
+            if clean_label:
+                if for_id := el.attr("for"):
+                    self._label_for.setdefault(for_id, []).append(clean_label)
+                else:
+                    # 仅无 for 属性的包裹型 <label> 关联内部控件；有 for 时严格指向目标 id
+                    for ctrl in enclosed:
+                        self._enclosed_labels.setdefault(id(ctrl), clean_label)
+        if self._stack:
+            self._stack[-1].text += el.text
+
     def handle_endtag(self, tag):
+        if self._ignored_stack:
+            for idx in range(len(self._ignored_stack) - 1, -1, -1):
+                if self._ignored_stack[idx] == tag:
+                    del self._ignored_stack[idx:]
+                    break
+            return
         # 在栈中自顶向下查找匹配的 tag；若未找到（孤立闭合标签）则忽略。
         # 找到时逐层弹出并向上汇聚文本，避免内层未闭合标签（如 <button><span>x</button>）
         # 导致外层 <button> 永不弹出而吸收后续全部文本。
@@ -179,32 +222,20 @@ class _DOMParser(HTMLParser):
         if match_idx is None:
             return
         while len(self._stack) > match_idx:
-            el = self._stack.pop()
-            if el.tag in _CONTROL_SUBTREE_TAGS and self._control_depth > 0:
-                self._control_depth -= 1
-            if el_id := el.attr("id"):
-                clean = " ".join(el.text.split())
-                if clean:
-                    self._id_texts[el_id] = clean
-            if el.tag == "label" and self._label_stack and self._label_stack[-1][0] is el:
-                _, chunks, enclosed = self._label_stack.pop()
-                clean_label = " ".join("".join(chunks).split())
-                if clean_label:
-                    if for_id := el.attr("for"):
-                        self._label_for.setdefault(for_id, []).append(clean_label)
-                    for ctrl in enclosed:
-                        self._enclosed_labels.setdefault(id(ctrl), clean_label)
-            if self._stack:
-                self._stack[-1].text += el.text
+            self._pop_one()
 
     def handle_data(self, data):
+        if self._ignored_stack:
+            return
         if self._stack:
             self._stack[-1].text += data
         if self._label_stack and self._control_depth == 0:
             self._label_stack[-1][1].append(data)
 
     def finalize_accessible_names(self) -> None:
-        """按 W3C AccName 核心优先级回填每个元素的 accessible_name。"""
+        """按 W3C AccName 核心优先级回填每个元素的 accessible_name（先 flush 未闭合栈）。"""
+        while self._stack:
+            self._pop_one()
         for el in self.elements:
             if labelledby := el.attr("aria-labelledby"):
                 parts = [self._id_texts[ref] for ref in labelledby.split() if ref in self._id_texts]
@@ -225,11 +256,12 @@ class _DOMParser(HTMLParser):
 
 def is_native_control(el: Element) -> bool:
     """元素本身是否为原生交互控件或显式交互 ARIA 角色（区别于仅挂 data-testid 的外层容器）。"""
-    return (
-        el.tag in _INTERACTIVE_TAGS
-        or el.attr("role").lower() in _INTERACTIVE_ROLES
-        or el.attr("contenteditable").lower() == "true"
-    )
+    if el.tag in _INTERACTIVE_TAGS or el.attr("role").lower() in _INTERACTIVE_ROLES:
+        return True
+    if "contenteditable" in el.attrs:
+        ce = (el.attrs["contenteditable"] or "").strip().lower()
+        return ce in ("", "true", "plaintext-only")
+    return False
 
 
 def parse_interactive_elements(dom: str | None) -> list[Element]:
@@ -250,7 +282,8 @@ _NATIVE_SELECTOR = (
     "button, input, a, select, textarea, "
     "[role='button'], [role='link'], [role='menuitem'], [role='tab'], [role='option'], "
     "[role='checkbox'], [role='radio'], [role='switch'], [role='combobox'], "
-    "[role='textbox'], [role='searchbox'], [contenteditable='true'], [data-testid]"
+    "[role='textbox'], [role='searchbox'], "
+    "[contenteditable='true'], [contenteditable=''], [data-testid]"
 )
 
 # 浏览器端一次性取回候选元素（tag / 关注的属性 / 展平文本 / W3C AccName），避免逐个 handle 交互
@@ -273,6 +306,24 @@ _NATIVE_ATTRS_JS = """els => {
         walk(root);
         return norm(parts.join(''));
     };
+    const labelForByRoot = new Map();
+    const getLabelForMap = (root) => {
+        let map = labelForByRoot.get(root);
+        if (map) return map;
+        map = new Map();
+        const qRoot = root && root.querySelectorAll ? root : document;
+        for (const lbl of qRoot.querySelectorAll('label[for]')) {
+            const fid = lbl.htmlFor;
+            if (!fid) continue;
+            const t = labelText(lbl);
+            if (!t) continue;
+            const list = map.get(fid);
+            if (list) list.push(t);
+            else map.set(fid, [t]);
+        }
+        labelForByRoot.set(root, map);
+        return map;
+    };
     return els.map(el => {
         const get = (n) => el.getAttribute(n);
         const tag = el.tagName.toLowerCase();
@@ -281,7 +332,7 @@ _NATIVE_ATTRS_JS = """els => {
         for (const n of ['data-testid', 'id', 'aria-label', 'name', 'placeholder', 'role', 'title', 'alt', 'type', 'value', 'contenteditable']) {
             if (isPassword && n === 'value') continue;
             const v = get(n);
-            if (v !== null && v !== '') attrs[n] = v;
+            if (v !== null && (v !== '' || n === 'contenteditable')) attrs[n] = v;
         }
         let text = el.innerText || '';
         if (!text.trim() && tag === 'input' && ['submit', 'button', 'reset'].includes((get('type') || '').toLowerCase())) {
@@ -306,20 +357,13 @@ _NATIVE_ATTRS_JS = """els => {
         if (!acc) {
             const elId = get('id');
             if (elId) {
-                const matched = [];
-                const lblNodes = (root.querySelectorAll ? root.querySelectorAll('label[for]') : document.querySelectorAll('label[for]'));
-                for (const lbl of lblNodes) {
-                    if (lbl.htmlFor === elId) {
-                        const t = labelText(lbl);
-                        if (t) matched.push(t);
-                    }
-                }
-                acc = matched.join(' ');
+                const matched = getLabelForMap(root).get(elId);
+                if (matched && matched.length) acc = matched.join(' ');
             }
         }
         if (!acc && el.closest) {
             const anc = el.closest('label');
-            if (anc) acc = labelText(anc);
+            if (anc && !anc.htmlFor) acc = labelText(anc);
         }
         if (!acc) acc = norm(get('placeholder')) || norm(get('alt')) || norm(get('title'));
         return { tag, attrs, text, accessible_name: acc, in_shadow: inShadow };

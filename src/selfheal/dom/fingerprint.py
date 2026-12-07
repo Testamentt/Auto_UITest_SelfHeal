@@ -23,21 +23,24 @@ def _url_path(url: str) -> str:
     早期 Vue 脚手架）所有页面 path 都是 `/`，仅靠 `#/login`、`#/order` 区分；只取 path
     会让这些页面共用同一个 page_fingerprint 桶 → L3 跨页误采纳、L1 键碰撞。
 
-    同时把空 path 归一成 `/`：`https://x` 与 `https://x/` 此前分属两个桶，同一页面产生
-    两套知识（命中率减半且现象隐蔽）。
+    同时把空 path 与非根路径尾斜杠归一（`https://x` 与 `https://x/`、`/login` 与 `/login/`、
+    `#/login?t=1` 与 `#/login/` 落入同一桶），避免同一页面因 query 噪声或尾斜杠分裂知识桶。
 
-    query / fragment 里的**路由段**保留，但剔除纯噪声（跳到顶部的锚点 `#`、空片段）。
-    不把整个 query 拼进指纹：埋点参数（utm_*）与时间戳参数会让同一页面每次换桶。
+    query / fragment 里的**路由段**保留，但剔除 hash 内 `?query` 与纯锚点（`#section`）。
     """
     from urllib.parse import urlparse
 
     parsed = urlparse(url or "")
-    path = parsed.path or "/"
+    raw_path = parsed.path or "/"
+    path = raw_path.rstrip("/") or "/"
     route = ""
-    # hash 路由：`#/order/123`；纯锚点（`#section`）不是路由，忽略
+    # hash 路由：`#/order/123`；先剥离 hash 内 `?query` 并规整非根尾斜杠；纯锚点（`#section`）忽略
     fragment = (parsed.fragment or "").strip()
-    if fragment.startswith("/") or fragment.startswith("!"):
-        route = f"#{fragment}"
+    if fragment.startswith(("/", "!")):
+        frag_route = fragment.split("?", 1)[0]
+        if frag_route not in ("/", "!", "!/"):
+            frag_route = frag_route.rstrip("/") or "/"
+        route = f"#{frag_route}"
     return f"{path}{route}"
 
 
@@ -65,16 +68,24 @@ def compute_page_fingerprint(
     dom: str | None = None,
     *,
     elements: Iterable[Element] | None = None,
+    dom_fp: str | None = None,
 ) -> str:
     """页面指纹 = md5(URL 路径 + DOM 结构指纹)——跨页面隔离（防"张冠李戴"误修复）。
 
-    `elements` 非 None 时直接按结构化 Element 列表计算（供离线结构化快照与实时页面同源对齐）。
+    `dom_fp` 非 None 时直接复用，避免调用方重复解析 DOM；
+    否则 `elements` 非 None 时按结构化 Element 列表计算（供离线快照与实时页面同源对齐）。
     确定性：md5（非内置 hash()，避免跨进程随机化）。
     """
-    dom_fp = (
-        dom_fingerprint_from_elements(elements) if elements is not None else dom_fingerprint(dom)
+    resolved_dom_fp = (
+        dom_fp
+        if dom_fp is not None
+        else (
+            dom_fingerprint_from_elements(elements)
+            if elements is not None
+            else dom_fingerprint(dom)
+        )
     ) or ""
-    raw = f"{_url_path(url)}\n{dom_fp}"
+    raw = f"{_url_path(url)}\n{resolved_dom_fp}"
     return hashlib.md5(raw.encode("utf-8")).hexdigest()
 
 
