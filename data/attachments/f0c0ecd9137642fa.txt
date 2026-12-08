@@ -1,0 +1,19 @@
+>>> 使用缓存结果重渲染：{'probe_off': 30.0, 'probe_on': 6.0}
+
+# 自愈触发延迟基准（probe 开 / 关）
+
+> 范围：单条「失效定位器 → 自愈」用例 `tests/e2e/test_healing_flow.py::test_heal_success`。
+> 唯一变量：`healing.probe.enabled`；其余（浏览器 / 机器 / 驱动版本）完全一致。
+
+| 场景 | 单次耗时 |
+| --- | --- |
+| 关闭探测（`probe.enabled=false`） | 30.00s |
+| 开启探测（默认 2500ms） | 6.00s |
+
+> 结论：探测把耗时从 **30.00s 降到 6.00s（-80%）**。
+
+> 复现：`python scripts/benchmark_probe.py`（需本机 Chrome 或 `playwright install chromium`）。
+> 说明：这是**本机单次**测量，不是分布统计；结论方向（探测显著降低失败等待）稳定，
+> 具体数值随机器、页面复杂度与并发度浮动。
+
+报告已写入 /tmp/pytest-of-runner/pytest-0/test_skip_run_uses_cache0/report.md

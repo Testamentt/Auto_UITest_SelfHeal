@@ -1,0 +1,1 @@
+DEBUG    selfheal.agent.strategies.semantic:semantic.py:247 L3 跳过：元素自身无语义字段或向量不可比较（不进入知识库检索）

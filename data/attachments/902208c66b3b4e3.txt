@@ -1,0 +1,1 @@
+WARNING  selfheal.llm.resilience:resilience.py:253 LLM 熔断器打开：连续 3 次瞬态故障（冷却 30s 后半开探测）

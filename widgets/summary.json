@@ -1,1 +1,1 @@
-{"reportName":"AutoAiSelfHeal 自愈报告","testRuns":[],"statistic":{"failed":0,"broken":0,"skipped":11,"passed":820,"unknown":0,"total":831},"time":{"start":1794896312368,"stop":1794896503097,"duration":190729,"minDuration":0,"maxDuration":32697,"sumDuration":150551}}
+{"reportName":"AutoAiSelfHeal 自愈报告","testRuns":[],"statistic":{"failed":0,"broken":0,"skipped":1,"passed":864,"unknown":0,"total":865},"time":{"start":1796696574777,"stop":1796696733830,"duration":159053,"minDuration":0,"maxDuration":30491,"sumDuration":98608}}
