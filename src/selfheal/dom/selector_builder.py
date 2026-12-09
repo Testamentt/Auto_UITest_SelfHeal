@@ -22,8 +22,20 @@ _SAFE_ID_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
 
 
 def _escape(value: str) -> str:
-    """转义选择器字面量中的引号与换行（双引号形式的选择器值）。"""
-    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ").replace("\r", " ")
+    """转义 CSS 属性选择器双引号字面量中的反斜杠、引号与换行（换行按 CSS 规范转义为 `\\a `）。"""
+    return (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\r\n", "\\a ")
+        .replace("\n", "\\a ")
+        .replace("\r", "\\d ")
+    )
+
+
+def _escape_text(value: str) -> str:
+    """规整并转义 Playwright `text="..."` 字面量：折叠连续空白并转义反斜杠与引号。"""
+    collapsed = " ".join(value.split())
+    return collapsed.replace("\\", "\\\\").replace('"', '\\"')
 
 
 def _split_chain_outside_quotes(selector: str) -> list[str]:
@@ -71,7 +83,7 @@ def is_xpath_selector(selector: str | None) -> bool:
         if not seg:
             continue
         low = seg.lower()
-        if seg.startswith(("//", "..", "(//", ".//")) or low.startswith("xpath="):
+        if seg.startswith(("//", "..", "(//", ".//", "(.//")) or low.startswith("xpath="):
             return True
     return False
 
@@ -84,7 +96,7 @@ def build_stable_selector(el: Element) -> str | None:
         # id 含 CSS 特殊字符（: . [ ] 空格等）时用属性选择器，避免生成非法 CSS
         return f'[id="{_escape(el_id)}"]' if not _SAFE_ID_RE.fullmatch(el_id) else f"#{el_id}"
     if text := el.field("text"):
-        return f'text="{_escape(text)}"'
+        return f'text="{_escape_text(text)}"'
     if aria := el.attr("aria-label"):
         return f'[aria-label="{_escape(aria)}"]'
     if getattr(el, "in_shadow", False):

@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import contextlib
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
+
+from selfheal.contracts import LocatorSpec, normalize_frame_chain, resolve_playwright_locator
 
 # live evaluate 提取失败时的 JS 兜底：取兄弟文本上限 / 标签路径深度
 # 用占位符 + .replace 注入常量（避免 %-format / f-string 与 JS 花括号冲突）
@@ -24,12 +27,31 @@ _TEXT_SELECTOR_RE = re.compile(
     r'|:has-text\(\s*["\']([^"\']+)["\']\s*\)'
 )
 _NON_VISUAL_TAGS = frozenset(
-    {"[document]", "head", "script", "style", "title", "meta", "link", "noscript"}
+    {"[document]", "head", "script", "style", "title", "meta", "link", "noscript", "template"}
 )
+_CONTROL_SUBTREE_TAGS = frozenset({"input", "select", "textarea", "button"})
 
 _LIVE_EL_JS = """(el) => {
   try {
     if (!el || !el.tagName) return null;
+    const norm = (s) => (s || "").replace(/\\s+/g, " ").trim();
+    const CTRL_TAGS = new Set(["INPUT", "SELECT", "TEXTAREA", "BUTTON"]);
+    const labelText = (rootNode) => {
+      const parts = [];
+      const walk = (n) => {
+        if (!n) return;
+        if (n.nodeType === 3) {
+          parts.push(n.nodeValue || "");
+          return;
+        }
+        if (n.nodeType === 1) {
+          if (CTRL_TAGS.has(n.tagName)) return;
+          for (const ch of n.childNodes) walk(ch);
+        }
+      };
+      walk(rootNode);
+      return norm(parts.join(""));
+    };
     const path = [];
     let node = el;
     while (node && node.tagName && path.length < _MAX_DEPTH) {
@@ -45,29 +67,67 @@ _LIVE_EL_JS = """(el) => {
       node = node.parentElement || (node.getRootNode && node.getRootNode().host) || null;
     }
     const siblings = [];
-    const parent = el.parentElement;
-    if (parent) {
-      let node = parent.firstElementChild;
-      while (node && siblings.length < _MAX_SIB) {
-        if (node !== el) {
-          const t = (node.innerText || node.textContent || "").trim();
+    // 兼顾 ShadowRoot 直接子节点（parentElement 为 null，需退回 parentNode）
+    const parent = el.parentElement || el.parentNode;
+    if (parent && parent.firstElementChild) {
+      let cur = parent.firstElementChild;
+      while (cur && siblings.length < _MAX_SIB) {
+        if (cur !== el) {
+          const t = (cur.innerText || cur.textContent || "").trim();
           if (t) siblings.push(t);
         }
-        node = node.nextElementSibling;
+        cur = cur.nextElementSibling;
       }
     }
     // 元素**自身**的可辨识属性（语义向量输入源，见 ElementContext.semantic_text）：
     // 不含兄弟文本与标签路径——那是结构信号，会把"同页不同元素"的余弦相似度抬到 0.9+。
+    const get = (n) => (el.getAttribute ? el.getAttribute(n) : null);
     const attrs = {};
     for (const n of ['aria-label', 'name', 'placeholder', 'id', 'data-testid', 'title']) {
-      const v = el.getAttribute ? el.getAttribute(n) : null;
+      const v = get(n);
       if (v !== null && v !== '') attrs[n] = v;
     }
+    // W3C AccName 核心优先级：aria-labelledby > aria-label > label[for] > 无 for 祖先 label > placeholder/alt/title
+    let acc = "";
+    const root = (el.getRootNode && el.getRootNode()) || document;
+    const lby = norm(get("aria-labelledby"));
+    if (lby) {
+      const chunks = [];
+      for (const refId of lby.split(/\\s+/)) {
+        const ref = (root.getElementById ? root.getElementById(refId) : null) || document.getElementById(refId);
+        if (ref) {
+          const t = norm(ref.textContent);
+          if (t) chunks.push(t);
+        }
+      }
+      acc = chunks.join(" ");
+    }
+    if (!acc) acc = norm(get("aria-label"));
+    if (!acc) {
+      const elId = get("id");
+      if (elId) {
+        const qRoot = root && root.querySelectorAll ? root : document;
+        const matched = [];
+        for (const lbl of qRoot.querySelectorAll("label[for]")) {
+          if (lbl.htmlFor === elId) {
+            const t = labelText(lbl);
+            if (t) matched.push(t);
+          }
+        }
+        acc = matched.join(" ");
+      }
+    }
+    if (!acc && el.closest) {
+      const anc = el.closest("label");
+      if (anc && !anc.htmlFor) acc = labelText(anc);
+    }
+    if (!acc) acc = norm(get("placeholder")) || norm(get("alt")) || norm(get("title"));
     return {
       text: (el.innerText || el.textContent || "").trim(),
       path: path.join(">"),
       siblings: siblings.slice(0, _MAX_SIB),
       attrs: attrs,
+      accessible_name: acc,
     };
   } catch (e) {
     return null;
@@ -149,32 +209,103 @@ class ElementContext:
         return " ".join(parts).strip()
 
 
-def _live_element_context(page, failed_selector: str, *, scope=None) -> dict | None:
-    """活体提取：优先在目标 scope（Frame / FrameLocator / Page）拿 {text, path, siblings}；失败返回 None。"""
+def _live_element_context(
+    page,
+    failed_selector: str,
+    *,
+    scope=None,
+    spec: LocatorSpec | None = None,
+    frame_chain: Sequence[str] | str = (),
+) -> dict | None:
+    """活体提取：优先经 resolve_playwright_locator 执行 _LIVE_EL_JS，失败回退 evaluate(_LIVE_JS)。"""
+    fc = normalize_frame_chain(frame_chain)
     target = scope if scope is not None else page
     if target is None:
         return None
-    evaluate = getattr(target, "evaluate", None)
-    if callable(evaluate):
+    resolve_fc = () if scope is not None else fc
+    if callable(getattr(target, "locator", None)):
         try:
-            res = evaluate(_LIVE_JS, failed_selector)
-            if res is not None:
-                return res
-        except Exception:  # noqa: BLE001 - 活体提取失败降级到 Playwright locator / 快照 / 静态
+            loc = resolve_playwright_locator(target, failed_selector, spec, frame_chain=resolve_fc)
+            count_fn = getattr(loc, "count", None)
+            if callable(count_fn) and count_fn() == 1:
+                first = getattr(loc, "first", loc)
+                eval_fn = getattr(first, "evaluate", None)
+                if callable(eval_fn):
+                    try:
+                        res = eval_fn(_LIVE_EL_JS, timeout=500)
+                    except TypeError:
+                        res = eval_fn(_LIVE_EL_JS)
+                    if res is not None:
+                        return res
+        except Exception:  # noqa: BLE001 - 活体定位提取失败回退 evaluate / 快照 / 静态
             pass
-    # 兼容 Playwright 非 CSS 选择器（如 text="..."、xpath=...、role=...）与 FrameLocator（无 evaluate）
-    try:
-        locator = getattr(target, "locator", None)
-        if callable(locator):
-            loc = locator(failed_selector)
-            if loc.count() == 1 and hasattr(loc, "first") and hasattr(loc.first, "evaluate"):
-                try:
-                    return loc.first.evaluate(_LIVE_EL_JS, timeout=500)
-                except TypeError:
-                    return loc.first.evaluate(_LIVE_EL_JS)
-    except Exception:  # noqa: BLE001 - 降级到快照/静态
-        return None
+    if spec is None or spec.kind == "css":
+        css_sel = str(spec.value) if spec is not None else failed_selector
+        evaluate = getattr(target, "evaluate", None)
+        if callable(evaluate) and not resolve_fc:
+            try:
+                res = evaluate(_LIVE_JS, css_sel)
+                if res is not None:
+                    return res
+            except Exception:  # noqa: BLE001 - 活体提取失败降级到快照/静态
+                pass
     return None
+
+
+def _bs4_label_text(label_tag, comment_cls) -> str:
+    """提取 <label> 内非控件/非不可见子树的文本，与 W3C AccName 及 DOMParser 对齐。"""
+    chunks: list[str] = []
+    for child in label_tag.children:
+        child_name = getattr(child, "name", None)
+        if child_name is None:
+            if not isinstance(child, comment_cls):
+                chunks.append(str(child))
+        else:
+            low = child_name.lower()
+            if low not in _CONTROL_SUBTREE_TAGS and low not in _NON_VISUAL_TAGS:
+                chunks.append(_bs4_label_text(child, comment_cls))
+    return " ".join("".join(chunks).split())
+
+
+def _extract_snapshot_accessible_name(soup, el, comment_cls) -> str:
+    """在 BeautifulSoup 快照中按 W3C AccName 核心优先级提取元素 accessible_name。"""
+    lby = el.get("aria-labelledby")
+    if isinstance(lby, str) and lby.strip():
+        ref_parts: list[str] = []
+        for ref_id in lby.split():
+            ref_el = soup.find(id=ref_id)
+            if ref_el is not None:
+                t = " ".join((ref_el.get_text(" ", strip=True) or "").split())
+                if t:
+                    ref_parts.append(t)
+        if ref_parts:
+            return " ".join(ref_parts)
+    aria_lbl = el.get("aria-label")
+    if aria_lbl:
+        norm = " ".join(str(aria_lbl).split())
+        if norm:
+            return norm
+    el_id = el.get("id")
+    if isinstance(el_id, str) and el_id.strip():
+        matched: list[str] = []
+        for lbl in soup.find_all("label", attrs={"for": el_id.strip()}):
+            t = _bs4_label_text(lbl, comment_cls)
+            if t:
+                matched.append(t)
+        if matched:
+            return " ".join(matched)
+    anc_label = el.find_parent("label")
+    if anc_label is not None and not anc_label.get("for"):
+        t = _bs4_label_text(anc_label, comment_cls)
+        if t:
+            return t
+    for attr_name in ("placeholder", "alt", "title"):
+        val = el.get(attr_name)
+        if val:
+            norm = " ".join(str(val).split())
+            if norm:
+                return norm
+    return ""
 
 
 def _snapshot_element_context(dom_snapshot: str, failed_selector: str) -> dict | None:
@@ -247,6 +378,7 @@ def _snapshot_element_context(dom_snapshot: str, failed_selector: str) -> dict |
         "path": ">".join(parts),
         "siblings": siblings[:_MAX_SIBLINGS],
         "attrs": attrs,
+        "accessible_name": _extract_snapshot_accessible_name(soup, el, Comment),
     }
 
 
@@ -257,14 +389,19 @@ def extract_element_context(
     description: str | None = None,
     *,
     scope=None,
+    spec: LocatorSpec | None = None,
+    frame_chain: Sequence[str] | str = (),
 ) -> ElementContext:
-    """三级回退提取元素上下文（L1/L3 查询输入源；支持传入目标 iframe scope）。
+    """三级回退提取元素上下文（L1/L3 查询输入源；支持 LocatorSpec 与目标 iframe frame_chain/scope）。
 
-    1. **live**：在目标 scope / page 上取「元素文本 + 附近5兄弟 + 标签路径 + 自身属性」；
+    1. **live**：优先经 `resolve_playwright_locator` 在活体页面执行 `_LIVE_EL_JS`
+       （取文本 + 附近 5 兄弟 + 标签路径 + 自身属性 + accessible_name）；
     2. **snapshot**：DOM 快照 + BeautifulSoup 离线解析（~20ms，页面不可交互时兜底）；
     3. **static**：静态属性/描述兜底（description 或失败 selector 末段），保证查询可进行。
     """
-    raw = _live_element_context(page, failed_selector, scope=scope)
+    raw = _live_element_context(
+        page, failed_selector, scope=scope, spec=spec, frame_chain=frame_chain
+    )
     source = "live"
     if raw is None:
         raw = _snapshot_element_context(dom_snapshot or "", failed_selector)
