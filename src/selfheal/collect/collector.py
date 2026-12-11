@@ -144,57 +144,104 @@ def resolve_real_frame(
     frame_chain: Sequence[str] | str,
     *,
     timeout_ms: int = 1000,
-) -> tuple[Any | None, Any | None]:
-    """沿 frame_chain 解析 `(target_frame_locator, real_frame)`（跨域/不可达安全降级）。
+    return_reachable: bool = False,
+) -> tuple[Any | None, Any | None] | tuple[Any | None, Any | None, tuple[Any, ...]]:
+    """沿 frame_chain 逐层探测解析 `(target_frame_locator, real_frame)`（跨域/不可达安全降级）。
 
     Playwright 的 `FrameLocator` 不提供 `content()`/`evaluate()`，而 `Locator.content_frame` 是返回
     `FrameLocator` 的属性；获取真实 `Frame` 必须走公开 API `fl.owner.element_handle().content_frame()`，
-    并在 `finally` 中释放 `ElementHandle`。任何异常或 `None` 均记 warning 并安全降级。
+    并在 `finally` 中释放 `ElementHandle`。任何一层异常或 `None` 均立即中止后续层探测、记 warning 并安全降级。
+
+    `return_reachable=True` 时额外返回第 3 元素 `reachable_scopes`（仅含已验证可达的连续前缀
+    FrameLocator），防止嵌套 iframe 中间帧不可达时把不可达帧送入 `screenshot(mask=...)`。
     """
     parts = normalize_frame_chain(frame_chain)
     if page is None or not parts:
-        return None, None
-    scope = page
-    try:
-        for sel in parts:
-            scope = scope.frame_locator(sel)
-    except Exception:  # noqa: BLE001 - 帧链构造失败安全降级
-        logger.warning("构建 iframe FrameLocator 失败（frame_chain=%s）", parts, exc_info=True)
-        return None, None
+        return (None, None, ()) if return_reachable else (None, None)
 
-    handle = None
-    try:
-        owner = getattr(scope, "owner", None)
-        element_handle = getattr(owner, "element_handle", None)
-        if not callable(element_handle):
-            return scope, None
+    scope = page
+    reachable_scopes: list[Any] = []
+    real_frame: Any | None = None
+    last_scope: Any | None = None
+
+    for idx, sel in enumerate(parts):
         try:
-            handle = element_handle(timeout=timeout_ms)
-        except TypeError:
-            handle = element_handle()
-        if handle is None:
-            logger.warning("目标 iframe 未命中元素句柄（frame_chain=%s），已安全降级", parts)
-            return scope, None
-        content_frame = getattr(handle, "content_frame", None)
-        real_frame = content_frame() if callable(content_frame) else None
-        if real_frame is None:
+            cur = scope.frame_locator(sel)
+        except Exception:  # noqa: BLE001 - 帧链构造失败安全降级
             logger.warning(
-                "目标 iframe content_frame 不可访问（frame_chain=%s），已安全降级", parts
+                "构建 iframe FrameLocator 失败（frame_chain=%s, layer=%d）",
+                parts,
+                idx,
+                exc_info=True,
             )
-        return scope, real_frame
-    except Exception:  # noqa: BLE001 - 跨域/detached/超时均安全降级，绝不阻断主流程
-        logger.warning(
-            "解析真实 iframe Frame 失败（跨域或不可达，frame_chain=%s），已安全降级",
-            parts,
-            exc_info=True,
-        )
-        return scope, None
-    finally:
-        if handle is not None:
-            dispose = getattr(handle, "dispose", None)
-            if callable(dispose):
-                with contextlib.suppress(Exception):
-                    dispose()
+            return (None, None, tuple(reachable_scopes)) if return_reachable else (None, None)
+
+        last_scope = cur
+        handle = None
+        layer_frame = None
+        try:
+            owner = getattr(cur, "owner", None)
+            element_handle = getattr(owner, "element_handle", None)
+            if not callable(element_handle):
+                return (
+                    (last_scope, None, tuple(reachable_scopes))
+                    if return_reachable
+                    else (last_scope, None)
+                )
+            try:
+                handle = element_handle(timeout=timeout_ms)
+            except TypeError:
+                handle = element_handle()
+            if handle is None:
+                logger.warning(
+                    "目标 iframe 未命中元素句柄（frame_chain=%s, layer=%d），已安全降级",
+                    parts,
+                    idx,
+                )
+                return (
+                    (last_scope, None, tuple(reachable_scopes))
+                    if return_reachable
+                    else (last_scope, None)
+                )
+            content_frame = getattr(handle, "content_frame", None)
+            layer_frame = content_frame() if callable(content_frame) else None
+            if layer_frame is None:
+                logger.warning(
+                    "目标 iframe content_frame 不可访问（frame_chain=%s, layer=%d），已安全降级",
+                    parts,
+                    idx,
+                )
+                return (
+                    (last_scope, None, tuple(reachable_scopes))
+                    if return_reachable
+                    else (last_scope, None)
+                )
+        except Exception:  # noqa: BLE001 - 跨域/detached/超时均安全降级，绝不阻断主流程
+            logger.warning(
+                "解析真实 iframe Frame 失败（跨域或不可达，frame_chain=%s, layer=%d），已安全降级",
+                parts,
+                idx,
+                exc_info=True,
+            )
+            return (
+                (last_scope, None, tuple(reachable_scopes))
+                if return_reachable
+                else (last_scope, None)
+            )
+        finally:
+            if handle is not None:
+                dispose = getattr(handle, "dispose", None)
+                if callable(dispose):
+                    with contextlib.suppress(Exception):
+                        dispose()
+
+        reachable_scopes.append(cur)
+        real_frame = layer_frame
+        scope = cur
+
+    if return_reachable:
+        return last_scope, real_frame, tuple(reachable_scopes)
+    return last_scope, real_frame
 
 
 def screenshot_with_safe_mask(
@@ -600,22 +647,24 @@ class SceneCollector:
         # 顶层页面 URL 始终保持宿主 URL，确保高风险页豁免（exclude_url_patterns）对页内支付 iframe 同样生效
         scene = Scene(url=self._safe_url(), frame_chain=fc_str)
         if fc:
-            target_fl, real_frame = resolve_real_frame(self._page, fc)
+            target_fl, real_frame, reachable_scopes = resolve_real_frame(
+                self._page, fc, return_reachable=True
+            )
             if real_frame is not None:
-                # 包含全部中间层与目标帧，避免嵌套 iframe 中间层密码框在全页截图中明文暴露
-                extra_scopes = _frame_locator_chain(self._page, fc) or (
-                    (target_fl,) if target_fl is not None else ()
-                )
+                # 包含全部已验证可达的中间层与目标帧，避免嵌套 iframe 中间层密码框在全页截图中明文暴露
+                extra_scopes = reachable_scopes or ((target_fl,) if target_fl is not None else ())
                 scene.screenshot = self._safe_screenshot(extra_mask_scopes=extra_scopes)
                 scene.dom_snapshot = self._safe_dom(real_frame)
                 self._try_native_cross_check(scene, scope=real_frame)
             else:
-                # 不可达 / 跨域 / detached iframe：绝不把不可达 target_fl 送入 mask，也绝不回退
-                # target_fl.locator(...).evaluate_all，避免白白卡满 Playwright 30s 默认超时。
-                parent_scopes = _frame_locator_chain(self._page, fc[:-1]) if len(fc) > 1 else ()
-                scene.screenshot = self._safe_screenshot(extra_mask_scopes=parent_scopes)
+                # 不可达 / 跨域 / detached iframe：仅遮罩已验证可达的连续前缀帧，绝不把不可达中间/目标帧
+                # 送入 mask，也绝不回退 target_fl.locator(...).evaluate_all，避免白白卡满默认超时。
+                scene.screenshot = self._safe_screenshot(extra_mask_scopes=reachable_scopes)
                 logger.warning(
-                    "跳过不可达 iframe 内部 DOM/候选采集（frame_chain=%s），保持优雅降级", fc_str
+                    "跳过不可达 iframe 内部 DOM/候选采集（frame_chain=%s，可达前缀=%d/%d），保持优雅降级",
+                    fc_str,
+                    len(reachable_scopes),
+                    len(fc),
                 )
         else:
             scene.screenshot = self._safe_screenshot()
@@ -646,7 +695,7 @@ class SceneCollector:
             return None
         if self._trace_active is None:
             logger.debug("未注入 trace_active：回退 tracing.stop 异常探测（Playwright 版本相关）")
-            return self._save_inline_trace()
+            return self._save_inline_trace(confirmed_recording=False)
         try:
             recording = bool(self._trace_active())
         except Exception:  # noqa: BLE001 - provider 故障按未录制处理（不触碰 tracing）
@@ -657,13 +706,17 @@ class SceneCollector:
         if not recording:
             logger.debug("trace_active 判定未在录制 → 不生成现场 trace（占位保持 None）")
             return None
-        return self._save_inline_trace()
+        return self._save_inline_trace(confirmed_recording=True)
 
-    def _save_inline_trace(self) -> str | None:
-        """停止当前 trace 片段导出为现场文件并恢复外层录制（失败返回 None，不抛异常）。"""
+    def _save_inline_trace(self, *, confirmed_recording: bool = False) -> str | None:
+        """停止当前 trace 片段导出为现场文件并恢复外层录制（失败返回 None，不抛异常）。
+
+        仅当已确认正在录制（`confirmed_recording=True`）时才预先 `mkdir`；未确认的异常探测路径
+        绝不预先创建空目录，避免未录制状态下在磁盘留下空 `reports/traces`。
+        """
         try:
             tracing = self._page.context.tracing
-            path = self._inline_trace_path()
+            path = self._inline_trace_path(create_dir=confirmed_recording)
             tracing.stop(path=str(path))  # 未录制/保存失败 → 走 except（返回 None）
         except Exception:  # noqa: BLE001 - 未录制/保存失败：不生成现场 trace
             logger.debug(
@@ -679,10 +732,11 @@ class SceneCollector:
             logger.warning("恢复整用例 trace 录制失败（现场 trace 已单独保存）", exc_info=True)
         return str(path)
 
-    def _inline_trace_path(self) -> Path:
-        """现场 trace 输出路径：trace_dir 目录（自动创建）+ 唯一文件名（uuid 前缀防并发冲突）。"""
+    def _inline_trace_path(self, *, create_dir: bool = False) -> Path:
+        """现场 trace 输出路径：trace_dir 目录（按需创建）+ 唯一文件名（uuid 前缀防并发冲突）。"""
         directory = Path(self._trace_dir)
-        directory.mkdir(parents=True, exist_ok=True)
+        if create_dir:
+            directory.mkdir(parents=True, exist_ok=True)
         return directory / f"inline-trace-{uuid4().hex[:8]}.zip"
 
     def _try_native_cross_check(self, scene: Scene, *, scope: Any = None) -> None:
