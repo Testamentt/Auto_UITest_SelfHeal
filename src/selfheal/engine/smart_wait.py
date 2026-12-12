@@ -39,7 +39,7 @@ def wait_until_stable(
     Args:
         locator: 目标元素定位器。
         timeout_ms: 总超时（毫秒），必须 > 0；超时抛 TimeoutError。
-        stable_ms: 需要保持不变的持续时长（毫秒），须 >= 0。
+        stable_ms: 需要保持不变的持续时长（毫秒），须 >= 0；若 >= timeout_ms 则可见等待退化为 1ms 并按总超时结束。
         poll_ms: 轮询间隔（毫秒），内部下限 20ms。
 
     Raises:
@@ -59,10 +59,18 @@ def wait_until_stable(
 
     last_box: Any = None
     stable_since: float | None = None
+    stability_buffered = False
     while True:
         remaining_ms = max(50, int((deadline - time.monotonic()) * 1000))
         box = _safe_box(locator, timeout_ms=min(1000, remaining_ms))
         now = time.monotonic()
+        # 临近 visible_timeout 返回（含 RPC 抖动或首轮 bounding_box 耗时）时，给稳定判定补齐
+        # 一次性最小缓冲窗口，避免已稳定元素因差几毫秒触发伪超时；不重复顺延，保证抖动元素按时超时。
+        if not stability_buffered and 0 < stable_ms < timeout_ms:
+            stability_buffered = True
+            min_stable_deadline = now + (stable_ms + min(poll, 50)) / 1000
+            if min_stable_deadline > deadline:
+                deadline = min_stable_deadline
         if box is None:  # 元素暂不可测（如重渲染瞬间），重置稳定计时
             last_box, stable_since = None, None
         elif stable_ms == 0:
@@ -80,11 +88,16 @@ def wait_until_stable(
 
 
 def _safe_box(locator: Locator, *, timeout_ms: int = 1000) -> Any:
-    """读取 bounding_box（带短超时防元素 detach 时卡满 30s 默认等待），失败返回 None。"""
+    """读取 bounding_box（带短超时防元素 detach 时卡满 30s 默认等待），失败返回 None。
+
+    strict mode violation 属于选择器过宽的编程错误，直接上抛而非吞掉重试。
+    """
     try:
         try:
             return locator.bounding_box(timeout=timeout_ms)
         except TypeError:
             return locator.bounding_box()
-    except Exception:  # noqa: BLE001 - 读取失败按暂不可测处理
+    except Exception as exc:  # noqa: BLE001 - 非 strict-mode 读取失败按暂不可测处理
+        if "strict mode violation" in str(exc).lower():
+            raise
         return None

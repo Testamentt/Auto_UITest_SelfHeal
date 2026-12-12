@@ -25,6 +25,7 @@ Playwright 为运行期可选依赖：TimeoutError 导入做了降级，保证�
 from __future__ import annotations
 
 import contextlib
+import fnmatch
 import logging
 import os
 import re
@@ -152,8 +153,43 @@ def _interactive() -> bool:
     """是否处于可交互终端（pause 模式仅在此生效，CI 中恒为 False）。"""
     try:
         return sys.stdin.isatty()
-    except Exception:
+    except Exception:  # noqa: BLE001 - stdin 被重定向或关闭时视为非交互终端
         return False
+
+
+def _normalize_description(description: Any) -> str | None:
+    """规整自愈意图描述为 str | None（兼容误传 re.Pattern 等非 str 对象，防下游 .strip() 崩溃）。"""
+    if description is None:
+        return None
+    if isinstance(description, re.Pattern):
+        text = description.pattern.strip()
+        return text or None
+    if isinstance(description, str):
+        return description
+    text = str(description).strip()
+    return text or None
+
+
+def _split_role_description_args(
+    description: Any,
+    aria_description: Any,
+    kwargs: dict[str, Any],
+) -> tuple[str | None, dict[str, Any]]:
+    """区分 get_by_role 的自愈意图描述与 Playwright 原生 ARIA description 参数。
+
+    - 显式传 `aria_description`：透传给 Playwright `description=`，同时保留自愈 `description`；
+    - 未传 `aria_description` 但把 `re.Pattern` 误传给 `description`：按 Playwright 原生 ARIA 正则透传，
+      避免下游启发式对 `re.Pattern` 调用 `.strip()` 崩溃；
+    - 其余情形（普通 str / None）：维持既有自愈描述语义。
+    """
+    pw_kwargs = dict(kwargs)
+    if aria_description is not None:
+        pw_kwargs["description"] = aria_description
+        return _normalize_description(description), pw_kwargs
+    if isinstance(description, re.Pattern):
+        pw_kwargs["description"] = description
+        return None, pw_kwargs
+    return _normalize_description(description), pw_kwargs
 
 
 # --- 链式定位：自愈目标的两档语义 ---
@@ -279,8 +315,11 @@ def _resolve_test_nodeid(explicit: str | None) -> str | None:
 def _build_chain_spec_op(name: str, args: tuple, kwargs: dict) -> dict[str, Any] | None:
     if name in ("first", "last"):
         return {"op": name}
-    if name == "nth" and args:
-        return {"op": "nth", "index": int(args[0])}
+    if name == "nth":
+        idx = args[0] if args else kwargs.get("index")
+        if idx is not None:
+            return {"op": "nth", "index": int(idx)}
+        return None
     if name == "locator" and args:
         safe_opts: dict[str, Any] = {}
         for k, v in kwargs.items():
@@ -323,6 +362,8 @@ def _build_chain_spec_op(name: str, args: tuple, kwargs: dict) -> dict[str, Any]
             safe_opts["has_text"] = encode_pattern_value(kwargs["has_text"])
         if "has_not_text" in kwargs and kwargs["has_not_text"] is not None:
             safe_opts["has_not_text"] = encode_pattern_value(kwargs["has_not_text"])
+        if "visible" in kwargs and kwargs["visible"] is not None:
+            safe_opts["visible"] = bool(kwargs["visible"])
         if "has" in kwargs and kwargs["has"] is not None:
             safe_opts["has"] = "*"
         if "has_not" in kwargs and kwargs["has_not"] is not None:
@@ -393,6 +434,7 @@ class HealingLocator:
         orchestrator: HealRunner | None,
         *,
         fallback: str | None = None,
+        leaf_fallback: str | None = None,
         description: str | None = None,
         enabled: bool = True,
         popup_guard: PopupGuard | None = None,
@@ -410,7 +452,9 @@ class HealingLocator:
         self._cfg = cfg
         self._orch = orchestrator
         self._fallback = fallback
-        self._description = description
+        # 叶子自身显式声明的 fallback：链式定位 Round 2 修叶仅消费本字段，隔离根容器 fallback
+        self._leaf_fallback = leaf_fallback
+        self._description = _normalize_description(description)
         self._enabled = enabled
         self._popup_guard = popup_guard
         # 链操作记录：不可变元组，_chain 派生时拼接（天然防共享链污染）
@@ -476,8 +520,10 @@ class HealingLocator:
         kwargs: dict,
         is_property: bool = False,
         *,
-        description_override: str | None = None,
+        description_override: Any = None,
         fallback_override: str | None = None,
+        leaf_selector_override: str | None = None,
+        spec_op_override: dict[str, Any] | None = None,
     ) -> Any:
         """执行链操作并递归包裹 Locator 返回值；FrameLocator/标量透传（跨 iframe 自愈不支持）。"""
         if is_property:
@@ -487,25 +533,42 @@ class HealingLocator:
         if not _is_locator_like(result):
             return result
         new_op = (name, args, kwargs, is_property)
-        if name in CHAIN_SELECTOR_METHODS:
+        if leaf_selector_override is not None:
+            child_leaf = leaf_selector_override or self._leaf_selector
+        elif name in CHAIN_SELECTOR_METHODS:
             child_leaf = _child_selector(name, args, kwargs) or self._leaf_selector
         else:
             child_leaf = self._leaf_selector  # 纯定位操作沿用父叶子目标
         next_spec = self._spec
         if next_spec is not None:
-            spec_op = _build_chain_spec_op(name, args, kwargs)
+            spec_op = (
+                spec_op_override
+                if spec_op_override is not None
+                else _build_chain_spec_op(name, args, kwargs)
+            )
             if spec_op is not None:
                 next_spec = next_spec.with_chain_op(spec_op)
+        # 根 fallback 与叶子 fallback 隔离：引入新叶子选择器时重置 _leaf_fallback，仅接收叶子显式声明值
+        if name in CHAIN_SELECTOR_METHODS:
+            next_leaf_fallback = fallback_override
+        else:
+            next_leaf_fallback = (
+                fallback_override if fallback_override is not None else self._leaf_fallback
+            )
+        norm_desc = (
+            _normalize_description(description_override)
+            if description_override is not None
+            else self._description
+        )
         return HealingLocator(
             result,
             self._page,
             self._selector,  # 根选择器不变：第一次自愈修根 + 重放链
             self._cfg,
             self._orch,
-            fallback=fallback_override if fallback_override is not None else self._fallback,
-            description=(
-                description_override if description_override is not None else self._description
-            ),
+            fallback=self._fallback,
+            leaf_fallback=next_leaf_fallback,
+            description=norm_desc,
             enabled=self._enabled,
             popup_guard=self._popup_guard,
             chain_ops=self._chain_ops + (new_op,),
@@ -519,38 +582,65 @@ class HealingLocator:
 
     def locator(
         self,
-        selector: str,
+        selector_or_locator: Any,
         *,
-        description: str | None = None,
+        description: Any = None,
         fallback: str | None = None,
         **kwargs: Any,
     ) -> Any:
-        """显式代理子定位器链（兼容 description/fallback 覆写，自动解包 has/has_not .native）。"""
+        """显式代理子定位器链（兼容 str/Locator 首参解包 .native、description/fallback 覆写与 has/has_not 解包）。"""
+        raw_target = getattr(selector_or_locator, "native", selector_or_locator)
         unwrapped = dict(kwargs)
         for key in ("has", "has_not"):
             if key in unwrapped and unwrapped[key] is not None:
                 unwrapped[key] = getattr(unwrapped[key], "native", unwrapped[key])
+        if isinstance(selector_or_locator, str):
+            leaf_override = None
+            spec_op_override = None
+        else:
+            leaf_override = (
+                selector_or_locator._leaf_selector
+                if isinstance(selector_or_locator, HealingLocator)
+                else self._leaf_selector
+            )
+            spec_opts: dict[str, Any] = {"has": "*"}
+            for k, v in unwrapped.items():
+                if v is None:
+                    continue
+                spec_opts[k] = "*" if k in ("has", "has_not") else encode_pattern_value(v)
+            spec_val = (
+                selector_or_locator._selector
+                if isinstance(selector_or_locator, HealingLocator)
+                else "*"
+            )
+            spec_op_override = {"op": "locator", "value": spec_val, "options": spec_opts}
         return self._chain(
             "locator",
-            (selector,),
+            (raw_target,),
             unwrapped,
             description_override=description,
             fallback_override=fallback,
+            leaf_selector_override=leaf_override,
+            spec_op_override=spec_op_override,
         )
 
     def get_by_role(
         self,
         role: Any,
         *,
-        description: str | None = None,
+        description: Any = None,
+        aria_description: Any = None,
         fallback: str | None = None,
         **kwargs: Any,
     ) -> Any:
+        desc_override, pw_kwargs = _split_role_description_args(
+            description, aria_description, kwargs
+        )
         return self._chain(
             "get_by_role",
             (role,),
-            kwargs,
-            description_override=description,
+            pw_kwargs,
+            description_override=desc_override,
             fallback_override=fallback,
         )
 
@@ -558,7 +648,7 @@ class HealingLocator:
         self,
         text: Any,
         *,
-        description: str | None = None,
+        description: Any = None,
         fallback: str | None = None,
         **kwargs: Any,
     ) -> Any:
@@ -574,7 +664,7 @@ class HealingLocator:
         self,
         text: Any,
         *,
-        description: str | None = None,
+        description: Any = None,
         fallback: str | None = None,
         **kwargs: Any,
     ) -> Any:
@@ -590,7 +680,7 @@ class HealingLocator:
         self,
         text: Any,
         *,
-        description: str | None = None,
+        description: Any = None,
         fallback: str | None = None,
         **kwargs: Any,
     ) -> Any:
@@ -602,11 +692,43 @@ class HealingLocator:
             fallback_override=fallback,
         )
 
+    def get_by_alt_text(
+        self,
+        text: Any,
+        *,
+        description: Any = None,
+        fallback: str | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        return self._chain(
+            "get_by_alt_text",
+            (text,),
+            kwargs,
+            description_override=description,
+            fallback_override=fallback,
+        )
+
+    def get_by_title(
+        self,
+        text: Any,
+        *,
+        description: Any = None,
+        fallback: str | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        return self._chain(
+            "get_by_title",
+            (text,),
+            kwargs,
+            description_override=description,
+            fallback_override=fallback,
+        )
+
     def get_by_test_id(
         self,
         test_id: Any,
         *,
-        description: str | None = None,
+        description: Any = None,
         fallback: str | None = None,
         **kwargs: Any,
     ) -> Any:
@@ -621,7 +743,7 @@ class HealingLocator:
     def filter(
         self,
         *,
-        description: str | None = None,
+        description: Any = None,
         fallback: str | None = None,
         **kwargs: Any,
     ) -> Any:
@@ -636,6 +758,44 @@ class HealingLocator:
             unwrapped,
             description_override=description,
             fallback_override=fallback,
+        )
+
+    def and_(
+        self,
+        other: Any,
+        *,
+        description: Any = None,
+        fallback: str | None = None,
+    ) -> Any:
+        """显式代理 Playwright and_()：自动解包 other.native 并重新包装为 HealingLocator。"""
+        raw_other = getattr(other, "native", other)
+        other_val = other._selector if isinstance(other, HealingLocator) else "*"
+        return self._chain(
+            "and_",
+            (raw_other,),
+            {},
+            description_override=description,
+            fallback_override=fallback,
+            spec_op_override={"op": "and_", "value": other_val, "options": {"has": "*"}},
+        )
+
+    def or_(
+        self,
+        other: Any,
+        *,
+        description: Any = None,
+        fallback: str | None = None,
+    ) -> Any:
+        """显式代理 Playwright or_()：自动解包 other.native 并重新包装为 HealingLocator。"""
+        raw_other = getattr(other, "native", other)
+        other_val = other._selector if isinstance(other, HealingLocator) else "*"
+        return self._chain(
+            "or_",
+            (raw_other,),
+            {},
+            description_override=description,
+            fallback_override=fallback,
+            spec_op_override={"op": "or_", "value": other_val, "options": {"has": "*"}},
         )
 
     def _replay_chain(self, root_locator: Any, action_name: str, args: tuple, kwargs: dict) -> Any:
@@ -792,6 +952,20 @@ class HealingLocator:
             logger.debug("快速探测跳过（非超时异常，回退原生等待）", exc_info=True)
             return None
 
+    def _is_popup_guard_blocked(self) -> bool:
+        """dry_run 或高风险页豁免命中时禁止执行任何清弹窗 DOM 交互（D1 风控铁律）。"""
+        if getattr(self._cfg, "dry_run", False):
+            return True
+        patterns = getattr(self._cfg, "exclude_url_patterns", None) or ()
+        if not patterns:
+            return False
+        url = ""
+        with contextlib.suppress(Exception):
+            url = str(getattr(self._page, "url", "") or "")
+        if not url:
+            return False
+        return any(fnmatch.fnmatch(url, pattern) for pattern in patterns)
+
     def _run_action_with_healing(
         self,
         name: str,
@@ -812,12 +986,31 @@ class HealingLocator:
                 if not _is_timeout_error(exc):
                     raise
                 trigger = exc
-        # 先尝试清除弹窗（"被遮挡"类失败的高频根因）；清掉则直接重试原动作
-        if self._popup_guard is not None and self._popup_guard.dismiss_if_present():
-            try:
-                return action(*args, **kwargs)
-            except Exception:  # noqa: BLE001 - 弹窗非根因，继续走自愈闭环
-                logger.debug("清弹窗后重试仍失败，继续走自愈闭环", exc_info=True)
+        # 先尝试清除弹窗（"被遮挡"类失败的高频根因）；dry_run / 高风险豁免页严禁清弹窗交互
+        if (
+            self._popup_guard is not None
+            and not self._is_popup_guard_blocked()
+            and self._popup_guard.dismiss_if_present()
+        ):
+            retry_probe_exc = self._probe_target(
+                name,
+                explicit_timeout=kwargs.get("timeout"),
+                force=bool(kwargs.get("force")),
+            )
+            if retry_probe_exc is None:
+                try:
+                    return action(*args, **kwargs)
+                except Exception as retry_exc:  # noqa: BLE001 - 非超时异常直接上抛，仅超时继续自愈
+                    if not _is_timeout_error(retry_exc):
+                        raise
+                    trigger = retry_exc
+                    logger.debug("清弹窗后重试仍超时，继续走自愈闭环", exc_info=True)
+            else:
+                trigger = retry_probe_exc
+                logger.debug(
+                    "清弹窗后快速探测仍未就绪，跳过二次默认超时继续走自愈闭环：%s",
+                    retry_probe_exc,
+                )
         # 第一次自愈：修根（self._selector）+ 重放整条链，覆盖"根选择器断裂"
         invoked_at = _capture_call_site()
         active_nodeid = _resolve_test_nodeid(self._test_nodeid)
@@ -1059,7 +1252,7 @@ class HealingLocator:
         if outcome.success and outcome.new_selector:
             scope = self._frame_locator if self._frame_locator is not None else self._page
             return scope.locator(outcome.new_selector)
-        return self._resolve_uncertain(outcome)
+        return self._resolve_uncertain(outcome, leaf=leaf)
 
     def _commit_success(self) -> None:
         """重试验证成功后触发知识沉淀 + 复用正向衰减：把 run() 暂存的修复落库 + 审计。"""
@@ -1078,30 +1271,38 @@ class HealingLocator:
                         "复用成功正向衰减回执异常（reuse_id=%s）", outcome.reuse_id, exc_info=True
                     )
 
-    def _resolve_uncertain(self, outcome: HealOutcome) -> Locator:
+    def _resolve_uncertain(self, outcome: HealOutcome, *, leaf: bool = False) -> Locator:
         """AI 不确定时的兜底分支（决策 D6；跨 iframe 时在目标帧内解析）。"""
+        if outcome.root_cause in ("high_risk_page_excluded", "dry_run"):
+            raise HealingFailedError(self._failure_report(outcome, leaf=leaf))
         mode = self._cfg.on_uncertain
-        if mode == "use_fallback" and self._fallback:
+        is_chain_leaf_round = bool(self._chain_ops) and (leaf or outcome.round >= 2)
+        active_fallback = self._leaf_fallback if is_chain_leaf_round else self._fallback
+        if mode == "use_fallback" and active_fallback:
             scope = self._frame_locator if self._frame_locator is not None else self._page
-            return scope.locator(self._fallback)
+            return scope.locator(active_fallback)
         if mode == "pause" and _interactive():
-            input(f"[自愈] 定位器 {self._selector!r} 失败且无法自动修复，请人工处理后回车继续…")
+            target_sel = self._leaf_selector if is_chain_leaf_round else self._selector
+            input(f"[自愈] 定位器 {target_sel!r} 失败且无法自动修复，请人工处理后回车继续…")
             self._last_resolved_complete = True
             return resolve_playwright_locator(
                 self._page, self._selector, self._spec, frame_chain=self._frame_chain
             )
-        raise HealingFailedError(self._failure_report(outcome))
+        raise HealingFailedError(self._failure_report(outcome, leaf=leaf))
 
-    def _failure_report(self, outcome: HealOutcome) -> str:
+    def _failure_report(self, outcome: HealOutcome, *, leaf: bool = False) -> str:
+        is_chain_leaf_round = bool(self._chain_ops) and (leaf or outcome.round >= 2)
+        target_sel = self._leaf_selector if is_chain_leaf_round else self._selector
+        active_fallback = self._leaf_fallback if is_chain_leaf_round else self._fallback
         proposed = (
             f", 建议定位器(dry-run)={outcome.proposed_selector!r}"
             if outcome.proposed_selector
             else ""
         )
         return (
-            f"自愈失败：原定位器={self._selector!r}, 描述={self._description!r}, "
+            f"自愈失败：原定位器={target_sel!r}, 描述={self._description!r}, "
             f"根因={outcome.root_cause!r}, 最高置信度={outcome.confidence}, "
-            f"备用定位器={self._fallback!r}, on_uncertain={self._cfg.on_uncertain!r}{proposed}"
+            f"备用定位器={active_fallback!r}, on_uncertain={self._cfg.on_uncertain!r}{proposed}"
         )
 
     def wait_until_stable(
@@ -1150,6 +1351,38 @@ class HealingFrameLocator:
         """当前 iframe 嵌套选择器链元组。"""
         return self._frame_chain
 
+    def _derive_frame_nth(self, raw_fl: Any, nth_index: int) -> HealingFrameLocator:
+        """按 Playwright FrameLocator 内部选择器约定追加 `>> nth=<index>`，保持帧链隔离。"""
+        if self._frame_chain:
+            updated_chain = (*self._frame_chain[:-1], f"{self._frame_chain[-1]} >> nth={nth_index}")
+        else:
+            updated_chain = ()
+        return HealingFrameLocator(
+            raw_fl,
+            self._page,
+            updated_chain,
+            self._cfg,
+            self._orch,
+            enabled=self._enabled,
+            popup_guard=self._popup_guard,
+            test_nodeid=self._test_nodeid,
+        )
+
+    @property
+    def first(self) -> HealingFrameLocator:
+        """选中匹配的首个 iframe，保留跨帧自愈代理与帧链隔离。"""
+        return self._derive_frame_nth(self._frame_locator.first, 0)
+
+    @property
+    def last(self) -> HealingFrameLocator:
+        """选中匹配的末尾 iframe，保留跨帧自愈代理与帧链隔离。"""
+        return self._derive_frame_nth(self._frame_locator.last, -1)
+
+    def nth(self, index: int) -> HealingFrameLocator:
+        """选中第 index 个匹配 iframe，保留跨帧自愈代理与帧链隔离。"""
+        idx = int(index)
+        return self._derive_frame_nth(self._frame_locator.nth(idx), idx)
+
     def frame_locator(self, selector: str) -> HealingFrameLocator:
         """嵌套进入下一层 iframe，累积 frame_chain。"""
         nested = self._frame_locator.frame_locator(selector)
@@ -1169,7 +1402,7 @@ class HealingFrameLocator:
         raw: Any,
         spec: LocatorSpec,
         *,
-        description: str | None = None,
+        description: Any = None,
         fallback: str | None = None,
         defined_at: CallSite | None = None,
     ) -> HealingLocator:
@@ -1180,7 +1413,7 @@ class HealingFrameLocator:
             self._cfg,
             self._orch,
             fallback=fallback,
-            description=description,
+            description=_normalize_description(description),
             enabled=self._enabled,
             popup_guard=self._popup_guard,
             spec=spec,
@@ -1196,7 +1429,7 @@ class HealingFrameLocator:
         value: Any,
         method_name: str,
         *,
-        description: str | None = None,
+        description: Any = None,
         fallback: str | None = None,
         options: dict[str, Any],
     ) -> HealingLocator:
@@ -1213,13 +1446,14 @@ class HealingFrameLocator:
 
     def locator(
         self,
-        selector: str,
+        selector_or_locator: Any,
         *,
-        description: str | None = None,
+        description: Any = None,
         fallback: str | None = None,
         **kwargs: Any,
     ) -> HealingLocator:
         defined_at = _capture_call_site()
+        raw_target = getattr(selector_or_locator, "native", selector_or_locator)
         unwrapped = dict(kwargs)
         spec_opts: dict[str, Any] = {}
         for key in ("has", "has_not"):
@@ -1229,13 +1463,26 @@ class HealingFrameLocator:
         for key in ("has_text", "has_not_text"):
             if key in unwrapped and unwrapped[key] is not None:
                 spec_opts[key] = unwrapped[key]
-        base_spec = LocatorSpec.from_selector(selector)
-        spec = (
-            LocatorSpec.create(base_spec.kind, base_spec.value, options=spec_opts)
-            if spec_opts
-            else base_spec
-        )
-        raw = self._frame_locator.locator(selector, **unwrapped)
+        if isinstance(selector_or_locator, str):
+            base_spec = LocatorSpec.from_selector(selector_or_locator)
+            spec = (
+                LocatorSpec.create(base_spec.kind, base_spec.value, options=spec_opts)
+                if spec_opts
+                else base_spec
+            )
+        elif isinstance(selector_or_locator, HealingLocator):
+            base_spec = (
+                selector_or_locator._spec
+                if selector_or_locator._spec is not None
+                else LocatorSpec.from_selector(selector_or_locator._selector)
+            )
+            merged_opts = {**base_spec.options, **spec_opts, "has": "*"}
+            spec = LocatorSpec.create(
+                base_spec.kind, base_spec.value, options=merged_opts, chain=base_spec.chain
+            )
+        else:
+            spec = LocatorSpec.create("css", "*", options={**spec_opts, "has": "*"})
+        raw = self._frame_locator.locator(raw_target, **unwrapped)
         return self._wrap_locator(
             raw,
             spec,
@@ -1248,24 +1495,28 @@ class HealingFrameLocator:
         self,
         role: Any,
         *,
-        description: str | None = None,
+        description: Any = None,
+        aria_description: Any = None,
         fallback: str | None = None,
         **kwargs: Any,
     ) -> HealingLocator:
+        desc_override, pw_kwargs = _split_role_description_args(
+            description, aria_description, kwargs
+        )
         return self._wrap_semantic(
             "role",
             role,
             "get_by_role",
-            description=description,
+            description=desc_override,
             fallback=fallback,
-            options=kwargs,
+            options=pw_kwargs,
         )
 
     def get_by_label(
         self,
         text: Any,
         *,
-        description: str | None = None,
+        description: Any = None,
         fallback: str | None = None,
         **kwargs: Any,
     ) -> HealingLocator:
@@ -1282,7 +1533,7 @@ class HealingFrameLocator:
         self,
         text: Any,
         *,
-        description: str | None = None,
+        description: Any = None,
         fallback: str | None = None,
         **kwargs: Any,
     ) -> HealingLocator:
@@ -1299,7 +1550,7 @@ class HealingFrameLocator:
         self,
         text: Any,
         *,
-        description: str | None = None,
+        description: Any = None,
         fallback: str | None = None,
         **kwargs: Any,
     ) -> HealingLocator:
@@ -1312,11 +1563,45 @@ class HealingFrameLocator:
             options=kwargs,
         )
 
+    def get_by_alt_text(
+        self,
+        text: Any,
+        *,
+        description: Any = None,
+        fallback: str | None = None,
+        **kwargs: Any,
+    ) -> HealingLocator:
+        return self._wrap_semantic(
+            "alt_text",
+            text,
+            "get_by_alt_text",
+            description=description,
+            fallback=fallback,
+            options=kwargs,
+        )
+
+    def get_by_title(
+        self,
+        text: Any,
+        *,
+        description: Any = None,
+        fallback: str | None = None,
+        **kwargs: Any,
+    ) -> HealingLocator:
+        return self._wrap_semantic(
+            "title",
+            text,
+            "get_by_title",
+            description=description,
+            fallback=fallback,
+            options=kwargs,
+        )
+
     def get_by_test_id(
         self,
         test_id: Any,
         *,
-        description: str | None = None,
+        description: Any = None,
         fallback: str | None = None,
         **kwargs: Any,
     ) -> HealingLocator:

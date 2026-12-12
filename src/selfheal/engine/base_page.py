@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 from typing import TYPE_CHECKING, Any
 
@@ -23,6 +24,17 @@ if TYPE_CHECKING:  # 仅类型检查时导入，避免运行期强依赖 playwri
     from playwright.sync_api import Page
 
 logger = logging.getLogger(__name__)
+
+
+def _accepts_healing_kwargs(method: Any) -> bool:
+    """探测目标方法是否真正接受 description/fallback（兼容尚未显式代理某方法的 Page 包装）。"""
+    try:
+        params = inspect.signature(method).parameters
+    except (TypeError, ValueError):
+        return True
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return True
+    return "description" in params and "fallback" in params
 
 
 class BasePage:
@@ -52,11 +64,15 @@ class BasePage:
     ):
         """统一分派页面定位入口：支持自愈则透传增强参数，否则安全剥离并首次告警。"""
         method = getattr(self.page, method_name)
-        if getattr(self.page, "supports_healing_kwargs", False):
+        if getattr(self.page, "supports_healing_kwargs", False) and _accepts_healing_kwargs(method):
             return method(target, description=description, fallback=fallback, **kwargs)
         if description is not None or fallback is not None:
             self._warn_healing_kwargs_ignored(str(target))
         return method(target, **kwargs)
+
+    def frame_locator(self, selector: str):
+        """返回 iframe 帧定位器（HealingPage 下返回 HealingFrameLocator，原生 Page 透传）。"""
+        return self.page.frame_locator(selector)
 
     def locator(
         self,
@@ -121,6 +137,32 @@ class BasePage:
         """按可见文本返回定位器（自愈开时透传 description/fallback）。"""
         return self._call_page_locator(
             "get_by_text", text, description=description, fallback=fallback, **kwargs
+        )
+
+    def get_by_alt_text(
+        self,
+        text: Any,
+        *,
+        description: str | None = None,
+        fallback: str | None = None,
+        **kwargs: Any,
+    ):
+        """按图片 alt 文本返回定位器（自愈开时透传 description/fallback）。"""
+        return self._call_page_locator(
+            "get_by_alt_text", text, description=description, fallback=fallback, **kwargs
+        )
+
+    def get_by_title(
+        self,
+        text: Any,
+        *,
+        description: str | None = None,
+        fallback: str | None = None,
+        **kwargs: Any,
+    ):
+        """按 title 属性返回定位器（自愈开时透传 description/fallback）。"""
+        return self._call_page_locator(
+            "get_by_title", text, description=description, fallback=fallback, **kwargs
         )
 
     def get_by_test_id(

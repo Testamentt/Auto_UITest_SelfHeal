@@ -33,6 +33,8 @@ class BrowserManager:
         self._contexts: list[BrowserContext] = []
 
     def __enter__(self) -> BrowserManager:
+        if self._pw is not None or self._browser is not None:
+            raise RuntimeError("BrowserManager 已处于启动状态，禁止重入上下文")
         self._pw = sync_playwright().start()
         try:
             cfg = self._settings.browser
@@ -47,10 +49,16 @@ class BrowserManager:
             raise
         return self
 
+    def _drop_context(self, context: BrowserContext) -> None:
+        """上下文关闭回调：及时移出跟踪列表，防止长会话内存泄漏。"""
+        with contextlib.suppress(ValueError):
+            self._contexts.remove(context)
+
     def new_context(self, **kwargs: Any) -> BrowserContext:
         """创建浏览器上下文（可传 record_video/trace 等 Playwright context 参数）。
 
-        本管理器记录创建的 context，`__exit__` 时统一关闭。
+        本管理器记录创建的 context，`__exit__` 时统一关闭；
+        同时监听 `close` 事件及时移除已关闭上下文，防止长会话内存泄漏。
         """
         if self._browser is None:
             raise RuntimeError("浏览器尚未启动，请先在 with BrowserManager(...) 上下文中使用")
@@ -58,6 +66,10 @@ class BrowserManager:
         opts.update(kwargs)
         context = self._browser.new_context(**opts)
         self._contexts.append(context)
+        once = getattr(context, "once", None)
+        if callable(once):
+            with contextlib.suppress(Exception):
+                once("close", lambda *_args: self._drop_context(context))
         return context
 
     def new_page(self) -> Page:
@@ -66,7 +78,7 @@ class BrowserManager:
 
     def _cleanup(self) -> None:
         """逆序释放：context → browser → driver；每步 best-effort，幂等（引用置 None）。"""
-        for context in self._contexts:
+        for context in list(self._contexts):
             with contextlib.suppress(Exception):
                 context.close()
         self._contexts.clear()
