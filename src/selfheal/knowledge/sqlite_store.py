@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import random
 import sqlite3
 import time
@@ -22,8 +23,8 @@ from pathlib import Path
 
 from selfheal.contracts import format_frame_chain
 from selfheal.knowledge.base import (
-    fail_decay_weight,
-    parse_utc_iso,
+    normalize_non_neg_int,
+    normalize_utc_iso,
     utc_now_iso,
     utc_now_iso_if_missing,
 )
@@ -42,7 +43,7 @@ _TABLE_DDL: tuple[str, ...] = (
     strategy TEXT,
     confidence REAL,
     page_url TEXT,
-    dom_fingerprint TEXT,
+    dom_fingerprint TEXT DEFAULT '',
     page_fingerprint TEXT,
     repair_key TEXT,
     semantic_text TEXT,
@@ -71,7 +72,7 @@ _SCHEMA = ";\n".join(_TABLE_DDL) + ";\n"
 _INDEX_DDL: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_repairs_selector ON repairs(original_selector)",
     "CREATE INDEX IF NOT EXISTS idx_repairs_key ON repairs(repair_key)",
-    "CREATE INDEX IF NOT EXISTS idx_repairs_semantic ON repairs(page_fingerprint, embedding_version)",
+    "CREATE INDEX IF NOT EXISTS idx_repairs_semantic ON repairs(page_fingerprint, embedding_version, frame_chain)",
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_repairs_unique ON repairs(original_selector, new_selector, dom_fingerprint, frame_chain)",
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_popups_signature ON popups(signature)",
 )
@@ -211,7 +212,7 @@ _DEDUPE_RULES: tuple[tuple[str, str, str], ...] = (
     (
         "repairs",
         "original_selector, new_selector, COALESCE(dom_fingerprint, ''), COALESCE(frame_chain, '')",
-        "is_verified DESC, COALESCE(hit_count, 0) DESC, rowid ASC",
+        "CASE WHEN is_verified THEN 1 ELSE 0 END DESC, COALESCE(hit_count, 0) DESC, rowid ASC",
     ),
     ("popups", "signature", "rowid ASC"),
 )
@@ -238,22 +239,8 @@ def _dedupe_legacy_rows(conn: sqlite3.Connection) -> int:
 
 
 def _normalize_utc_iso(raw: str | None, field: str) -> str | None:
-    """时间字段归一为 UTC ISO 串（last_hit_at 与 created_at 共用）。
-
-    新写入值已是 ``utc_now_iso()`` 的 UTC ISO 格式；旧库里的
-    SQLite ``CURRENT_TIMESTAMP`` / ``datetime('now')`` 值（``2026-10-08 12:00:00``，
-    空格分隔、无时区）由 ``base.parse_utc_iso`` 统一解析（它同时兼容 ``Z`` 后缀，
-    Python 3.10 的 ``fromisoformat`` 不认）。空值（``None`` / ``""``）归一为 ``None``；
-    无法解析时原样返回并记 warning（不静默丢数据）——``_is_fresh`` 对不可解析值按
-    "不新鲜"处理，不会误采纳。
-    """
-    if not raw:
-        return None
-    parsed = parse_utc_iso(raw)
-    if parsed is None:
-        logger.warning("%s 无法解析为时间，原样返回: %r", field, raw)
-        return raw
-    return parsed.isoformat(timespec="seconds")
+    """时间字段归一为 UTC ISO 串（委托 knowledge.base.normalize_utc_iso 保证双端一致）。"""
+    return normalize_utc_iso(raw, field, log=logger)
 
 
 def _normalize_legacy_null_fingerprints(conn: sqlite3.Connection) -> int:
@@ -293,8 +280,11 @@ def _enable_wal_mode(conn: sqlite3.Connection, path: str, *, max_attempts: int =
         try:
             row = conn.execute("PRAGMA journal_mode = WAL").fetchone()
             mode = str(row[0]).lower() if row else ""
-            if not _is_memory_path(path) and mode and mode != "wal":
-                logger.debug("SQLite journal_mode=%s（path=%s，非 wal）", mode, path)
+            if not _is_memory_path(path):
+                if mode == "wal":
+                    conn.execute("PRAGMA synchronous = NORMAL")
+                elif mode:
+                    logger.debug("SQLite journal_mode=%s（path=%s，非 wal）", mode, path)
             return mode
         except sqlite3.OperationalError as exc:
             msg = str(exc).lower()
@@ -320,11 +310,15 @@ class SqliteKnowledgeStore:
 
     def __init__(self, path: str):
         self._path = path
-        if not _is_memory_path(path) and not str(path).startswith("file:"):
+        stripped = str(path).strip()
+        is_uri = stripped.startswith("file:")
+        if not _is_memory_path(path) and not is_uri:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         # 显式事务控制（isolation_level=None）：消除 sqlite3 隐式 DDL 提交歧义，
-        # 全类写操作统一走 `_write_tx()`（显式 BEGIN IMMEDIATE / COMMIT / ROLLBACK）。
-        self._conn = sqlite3.connect(path, timeout=30, isolation_level=None)
+        # 全类写操作统一走 `_write_tx()`（显式 BEGIN IMMEDIATE / COMMIT / ROLLBACK）；
+        # 对 `file:...` 显式开启 uri=True，避免被当成字面文件名落盘。
+        connect_target = stripped if is_uri else path
+        self._conn = sqlite3.connect(connect_target, timeout=30, isolation_level=None, uri=is_uri)
         migration = MigrationReport(added=[], ignored=[])
         deduped = 0
         try:
@@ -332,6 +326,14 @@ class SqliteKnowledgeStore:
             _enable_wal_mode(self._conn, path)
             current_ver = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
             if current_ver >= SCHEMA_VERSION:
+                if current_ver > SCHEMA_VERSION:
+                    logger.warning(
+                        "知识库 schema 版本高于当前代码支持（db_version=%d > supported=%d, path=%s），"
+                        "跳过迁移按兼容快路径打开",
+                        current_ver,
+                        SCHEMA_VERSION,
+                        path,
+                    )
                 # 零写锁快路径：已升级到最新 schema 版本时直接返回
                 self.last_migration_report = migration
                 return
@@ -342,16 +344,19 @@ class SqliteKnowledgeStore:
                     for stmt in _TABLE_DDL:
                         self._conn.execute(stmt)
                     migration = _migrate_legacy_tables(self._conn)
+                    # 先删不合规的旧索引，再做去重与 NULL 归一，避免旧 3 列唯一索引在
+                    # dom_fingerprint NULL→'' 归一阶段触发 IntegrityError。
+                    self._ensure_unique_popup_index()
+                    self._ensure_unique_repair_index()
+                    self._ensure_semantic_index()
                     _normalize_legacy_null_frame_chains(self._conn)
                     deduped = _dedupe_legacy_rows(self._conn)
                     _normalize_legacy_null_fingerprints(self._conn)
-                    self._ensure_unique_popup_index()
-                    self._ensure_unique_repair_index()
                     for idx_stmt in _INDEX_DDL:
                         self._conn.execute(idx_stmt)
                     self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             self.last_migration_report = migration
-        except Exception:
+        except BaseException:
             self._conn.close()
             raise
         if migration.added or deduped:
@@ -376,7 +381,7 @@ class SqliteKnowledgeStore:
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             yield
-        except Exception:
+        except BaseException:
             if self._conn.in_transaction:
                 self._conn.execute("ROLLBACK")
             raise
@@ -384,41 +389,71 @@ class SqliteKnowledgeStore:
             if self._conn.in_transaction:
                 self._conn.execute("COMMIT")
 
-    def _ensure_unique_popup_index(self) -> None:
-        """仅在 `idx_popups_signature` **存在且非唯一**时才 DROP（随后由 `_INDEXES` 重建）。
-
-        新库 / 已迁移库上是 no-op：不拿写锁、不制造"DROP 与 CREATE 之间的竞态窗口"。
-        旧库（早期非唯一索引）才付一次重建成本——这正是该函数存在的唯一理由。
-        """
-        rows = self._conn.execute("PRAGMA index_list(popups)").fetchall()
+    def _index_meta(self, table: str, index_name: str) -> tuple[bool, list[str]] | None:
+        """读取表上指定索引的 `(is_unique, columns)`；索引不存在返回 None。"""
+        rows = self._conn.execute(f"PRAGMA index_list({table})").fetchall()
+        unique_flag: int | None = None
         for row in rows:
-            # PRAGMA index_list 的列：seq / name / unique / origin / partial；
-            # 列名在不同 SQLite 版本下可能不可用（row_factory 为 Row 时按名取，否则按序取）
             try:
                 name, unique = row["name"], row["unique"]
             except (IndexError, TypeError):
                 name, unique = row[1], row[2]
-            if name == "idx_popups_signature" and not unique:
-                self._conn.execute("DROP INDEX IF EXISTS idx_popups_signature")
-                logger.info("旧库 idx_popups_signature 非唯一，已删除待重建（path=%s）", self._path)
-                return
-
-    def _ensure_unique_repair_index(self) -> None:
-        """若旧库 `idx_repairs_unique` 缺少 `frame_chain` 列（3 列旧索引），删除待 `_INDEX_DDL` 重建为 4 列。"""
-        info_rows = self._conn.execute("PRAGMA index_info(idx_repairs_unique)").fetchall()
-        if not info_rows:
-            return
+            if name == index_name:
+                unique_flag = int(unique)
+                break
+        if unique_flag is None:
+            return None
+        info_rows = self._conn.execute(f"PRAGMA index_info({index_name})").fetchall()
         cols: list[str] = []
         for row in info_rows:
             try:
                 cols.append(str(row["name"]))
             except (IndexError, TypeError):
                 cols.append(str(row[2]))
+        return unique_flag == 1, cols
+
+    def _ensure_unique_popup_index(self) -> None:
+        """仅在 `idx_popups_signature` 存在且非唯一或列不匹配时 DROP（随后由 `_INDEX_DDL` 重建）。"""
+        meta = self._index_meta("popups", "idx_popups_signature")
+        if meta is None:
+            return
+        is_unique, cols = meta
+        if not is_unique or cols != ["signature"]:
+            self._conn.execute("DROP INDEX IF EXISTS idx_popups_signature")
+            logger.info(
+                "旧库 idx_popups_signature 不合规（unique=%s cols=%s），已删除待重建（path=%s）",
+                is_unique,
+                cols,
+                self._path,
+            )
+
+    def _ensure_unique_repair_index(self) -> None:
+        """若旧库 `idx_repairs_unique` 非唯一或列不匹配（如 3 列旧索引），删除待 `_INDEX_DDL` 重建。"""
+        meta = self._index_meta("repairs", "idx_repairs_unique")
+        if meta is None:
+            return
+        is_unique, cols = meta
         expected = ["original_selector", "new_selector", "dom_fingerprint", "frame_chain"]
-        if cols != expected:
+        if not is_unique or cols != expected:
             self._conn.execute("DROP INDEX IF EXISTS idx_repairs_unique")
             logger.info(
-                "旧库 idx_repairs_unique 仅含 %s，已删除待重建为 4 列（path=%s）",
+                "旧库 idx_repairs_unique 不合规（unique=%s cols=%s），已删除待重建为 4 列唯一索引（path=%s）",
+                is_unique,
+                cols,
+                self._path,
+            )
+
+    def _ensure_semantic_index(self) -> None:
+        """若旧库 `idx_repairs_semantic` 缺少 `frame_chain` 列，删除待 `_INDEX_DDL` 重建为 3 列索引。"""
+        meta = self._index_meta("repairs", "idx_repairs_semantic")
+        if meta is None:
+            return
+        _is_unique, cols = meta
+        expected = ["page_fingerprint", "embedding_version", "frame_chain"]
+        if cols != expected:
+            self._conn.execute("DROP INDEX IF EXISTS idx_repairs_semantic")
+            logger.info(
+                "旧库 idx_repairs_semantic 仅含 %s，已删除待重建为 3 列索引（path=%s）",
                 cols,
                 self._path,
             )
@@ -427,23 +462,34 @@ class SqliteKnowledgeStore:
         """沉淀一条修复案例（按 4 列键 (original_selector, new_selector, dom_fingerprint, frame_chain) upsert）。"""
         fp = case.dom_fingerprint or ""
         fc = format_frame_chain(case.frame_chain)
-        fail_count = max(0, int(case.fail_count or 0))
+        hit_count = normalize_non_neg_int(case.hit_count)
+        last_hit_at = normalize_utc_iso(case.last_hit_at, "last_hit_at", log=logger)
+        fail_count = normalize_non_neg_int(case.fail_count)
+        last_fail_at = normalize_utc_iso(case.last_fail_at, "last_fail_at", log=logger)
         locator_kind = case.locator_kind or "css"
         with self._write_tx():
             self._conn.execute(
                 "INSERT INTO repairs"
                 " (original_selector, new_selector, strategy, confidence, page_url, dom_fingerprint,"
                 "  page_fingerprint, repair_key, semantic_text, embedding, embedding_version,"
-                "  is_verified, created_at, fail_count, last_fail_at, locator_kind, frame_chain)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                "  hit_count, last_hit_at, is_verified, created_at, fail_count, last_fail_at,"
+                "  locator_kind, frame_chain)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 " ON CONFLICT(original_selector, new_selector, dom_fingerprint, frame_chain)"
                 # is_verified / hit_count / last_hit_at / created_at 刻意保留原值；
+                # page_fingerprint / repair_key / semantic_text / embedding / embedding_version 采用非空保留，
+                # 防止二次修复传 None 抹掉已有 L1/L3 索引；
                 # 经完整自愈闭环再次通过验证写回时清零 fail_count/last_fail_at，并更新 locator_kind。
                 " DO UPDATE SET strategy=excluded.strategy, confidence=excluded.confidence,"
-                "               page_url=excluded.page_url, page_fingerprint=excluded.page_fingerprint,"
-                "               repair_key=excluded.repair_key, semantic_text=excluded.semantic_text,"
-                "               embedding=excluded.embedding,"
-                "               embedding_version=excluded.embedding_version,"
+                "               page_url=excluded.page_url,"
+                "               page_fingerprint=COALESCE(NULLIF(excluded.page_fingerprint, ''), page_fingerprint),"
+                "               repair_key=COALESCE(NULLIF(excluded.repair_key, ''), repair_key),"
+                "               semantic_text=COALESCE(NULLIF(excluded.semantic_text, ''), semantic_text),"
+                "               embedding=CASE WHEN excluded.embedding IS NOT NULL AND length(excluded.embedding) > 0"
+                "                              THEN excluded.embedding ELSE embedding END,"
+                "               embedding_version=CASE WHEN excluded.embedding IS NOT NULL AND length(excluded.embedding) > 0"
+                "                                      THEN COALESCE(NULLIF(excluded.embedding_version, ''), embedding_version)"
+                "                                      ELSE COALESCE(embedding_version, NULLIF(excluded.embedding_version, '')) END,"
                 "               fail_count=0, last_fail_at=NULL,"
                 "               locator_kind=excluded.locator_kind",
                 (
@@ -458,10 +504,12 @@ class SqliteKnowledgeStore:
                     case.semantic_text,
                     case.embedding,
                     case.embedding_version,
-                    int(case.is_verified),
+                    hit_count,
+                    last_hit_at,
+                    int(bool(case.is_verified)),
                     utc_now_iso_if_missing(case.created_at),
                     fail_count,
-                    case.last_fail_at,
+                    last_fail_at,
                     locator_kind,
                     fc,
                 ),
@@ -507,11 +555,17 @@ class SqliteKnowledgeStore:
 
     def find_by_repair_key(self, repair_key: str, *, frame_chain: str = "") -> RepairCase | None:
         """L1：按确定性 repair_key + frame_chain 精确命中。"""
+        if not repair_key:
+            return None
         fc = format_frame_chain(frame_chain)
         row = self._conn.execute(
             "SELECT * FROM repairs WHERE repair_key = ? AND COALESCE(frame_chain, '') = ?"
-            " ORDER BY is_verified DESC, COALESCE(fail_count, 0) ASC,"
-            " COALESCE(hit_count, 0) DESC, rowid DESC LIMIT 1",
+            " ORDER BY CASE WHEN is_verified THEN 1 ELSE 0 END DESC,"
+            " CASE WHEN typeof(fail_count) IN ('integer', 'real')"
+            " THEN max(CAST(fail_count AS INTEGER), 0) ELSE 0 END ASC,"
+            " CASE WHEN typeof(hit_count) IN ('integer', 'real')"
+            " THEN max(CAST(hit_count AS INTEGER), 0) ELSE 0 END DESC,"
+            " rowid DESC LIMIT 1",
             (repair_key, fc),
         ).fetchone()
         return self._row_to_repair(row) if row else None
@@ -541,20 +595,25 @@ class SqliteKnowledgeStore:
         *,
         frame_chain: str = "",
     ) -> list[tuple[RepairCase, float]]:
-        """L3：按 (page_fingerprint, frame_chain, embedding_version) 分桶 → 桶内 numpy 余弦。"""
-        if not query_vec or len(query_vec) % 4 != 0 or k <= 0:
+        """L3：按 (page_fingerprint, embedding_version, frame_chain) 分桶 → 桶内 numpy 向量化余弦。"""
+        if not query_vec or len(query_vec) % 4 != 0 or k <= 0 or math.isnan(threshold):
             return []
         import numpy as np
+
+        dtype = np.dtype("<f4")
+        qv = np.frombuffer(query_vec, dtype=dtype)
+        if not (np.isfinite(qv).all() and np.any(qv != 0.0)):
+            return []
 
         fc = format_frame_chain(frame_chain)
         rows = self._conn.execute(
             "SELECT * FROM repairs WHERE page_fingerprint = ? AND embedding_version = ?"
-            " AND COALESCE(frame_chain, '') = ? AND embedding IS NOT NULL",
+            " AND frame_chain = ? AND embedding IS NOT NULL"
+            " ORDER BY rowid ASC",
             (page_fingerprint, embedding_version, fc),
         ).fetchall()
         if not rows:
             return []
-        qv = np.frombuffer(query_vec, dtype=np.float32)
         # 防御脏数据——长度与查询向量不符的行跳过（版本号已含 dim，
         # 此处兜底旧库 / 手改库残留的异维向量，避免 np.stack 直接 ValueError 崩溃）。
         valid = [
@@ -562,24 +621,22 @@ class SqliteKnowledgeStore:
         ]
         if not valid:
             return []
-        matrix = np.stack([np.frombuffer(r["embedding"], dtype=np.float32) for r in valid])
-        raw_sims = matrix @ qv  # 向量已归一化 → 余弦
-        eff_sims = np.array(
-            [
-                float(raw_sims[i]) * fail_decay_weight(valid[i]["fail_count"])
-                for i in range(len(valid))
-            ],
+        matrix = np.stack([np.frombuffer(r["embedding"], dtype=dtype) for r in valid])
+        with np.errstate(invalid="ignore", over="ignore"):
+            raw_sims = (matrix @ qv).astype(np.float64, copy=False)  # 向量已归一化 → 余弦
+        fail_counts = np.fromiter(
+            (normalize_non_neg_int(r["fail_count"]) for r in valid),
             dtype=np.float64,
+            count=len(valid),
         )
-        results: list[tuple[RepairCase, float]] = []
-        for idx in np.argsort(-eff_sims, kind="stable"):
-            sim = float(eff_sims[idx])
-            if sim < threshold:
-                break
-            results.append((self._row_to_repair(valid[idx]), sim))
-            if len(results) >= k:
-                break
-        return results
+        weights = np.power(0.7, fail_counts)
+        eff_sims = raw_sims * weights
+        mask = np.isfinite(eff_sims) & (eff_sims >= threshold)
+        valid_indices = np.flatnonzero(mask)
+        if valid_indices.size == 0:
+            return []
+        order = valid_indices[np.argsort(-eff_sims[valid_indices], kind="stable")][:k]
+        return [(self._row_to_repair(valid[int(idx)]), float(eff_sims[int(idx)])) for idx in order]
 
     def bump_hit(self, repair_key: str | None) -> None:
         """命中递增（热度 / 衰减用）。
@@ -623,12 +680,12 @@ class SqliteKnowledgeStore:
             row = self._conn.execute(
                 "SELECT * FROM repairs"
                 " WHERE original_selector = ? AND new_selector = ?"
-                "   AND COALESCE(dom_fingerprint, '') = ? AND COALESCE(frame_chain, '') = ? LIMIT 1",
+                "   AND dom_fingerprint = ? AND frame_chain = ? LIMIT 1",
                 (ref.original_selector, ref.new_selector, fp, fc),
             ).fetchone()
             if row is None:
                 return None
-            new_fail = max(0, int(row["fail_count"] or 0)) + 1
+            new_fail = normalize_non_neg_int(row["fail_count"]) + 1
             new_verified = 0 if new_fail >= 2 else int(bool(row["is_verified"]))
             self._conn.execute(
                 "UPDATE repairs SET fail_count = ?, last_fail_at = ?, is_verified = ? WHERE id = ?",
@@ -647,12 +704,12 @@ class SqliteKnowledgeStore:
             row = self._conn.execute(
                 "SELECT * FROM repairs"
                 " WHERE original_selector = ? AND new_selector = ?"
-                "   AND COALESCE(dom_fingerprint, '') = ? AND COALESCE(frame_chain, '') = ? LIMIT 1",
+                "   AND dom_fingerprint = ? AND frame_chain = ? LIMIT 1",
                 (ref.original_selector, ref.new_selector, fp, fc),
             ).fetchone()
             if row is None:
                 return None
-            new_fail = max(0, int(row["fail_count"] or 0) - 1)
+            new_fail = max(0, normalize_non_neg_int(row["fail_count"]) - 1)
             self._conn.execute(
                 "UPDATE repairs SET fail_count = ? WHERE id = ?",
                 (new_fail, row["id"]),
@@ -713,11 +770,11 @@ class SqliteKnowledgeStore:
             semantic_text=row["semantic_text"],
             embedding=bytes(row["embedding"]) if row["embedding"] is not None else None,
             embedding_version=row["embedding_version"],
-            hit_count=row["hit_count"] or 0,
+            hit_count=normalize_non_neg_int(row["hit_count"]),
             last_hit_at=_normalize_utc_iso(row["last_hit_at"], "last_hit_at"),
             is_verified=bool(row["is_verified"]),
             created_at=_normalize_utc_iso(row["created_at"], "created_at"),
-            fail_count=max(0, int(raw_fail or 0)),
+            fail_count=normalize_non_neg_int(raw_fail),
             last_fail_at=_normalize_utc_iso(raw_last_fail, "last_fail_at"),
             locator_kind=raw_kind or "css",
             frame_chain=raw_frame or "",

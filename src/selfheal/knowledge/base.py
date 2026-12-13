@@ -21,19 +21,30 @@ SQLite 实现（sqlite_store.SqliteKnowledgeStore）均遵循该接口，由 fac
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
 from typing import Protocol
 
 from selfheal.knowledge.schema import CaseRef, PopupFeature, RepairCase, RepairQuery
 
+logger = logging.getLogger(__name__)
+
+
+def normalize_non_neg_int(value: int | None) -> int:
+    """非负整数安全归一：None / 非数值 / 负值统一归 0（hit_count / fail_count 共用）。"""
+    if value is None:
+        return 0
+    if isinstance(value, bool):
+        return int(value)
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
+
 
 def fail_decay_weight(fail_count: int | None) -> float:
     """复用失败衰减权重：0.7 ** max(0, fail_count)（L1 采纳门槛与 L3 余弦检索共用）。"""
-    try:
-        count = max(0, int(fail_count or 0))
-    except (TypeError, ValueError):
-        count = 0
-    return 0.7**count
+    return 0.7 ** normalize_non_neg_int(fail_count)
 
 
 def utc_now_iso() -> str:
@@ -61,11 +72,14 @@ def utc_now_iso_if_missing(raw: str | None) -> str:
     内存端却原样保留 ``""`` —— 两端读出不一致，违反本文件的格式契约）。空串没有任何
     可解析的时间语义，补一个真实时刻比保留一个"看似有时间"的空值更诚实。
     """
-    return raw if raw and raw.strip() else utc_now_iso()
+    if not raw or not raw.strip():
+        return utc_now_iso()
+    normalized = normalize_utc_iso(raw, "created_at")
+    return normalized if normalized is not None else utc_now_iso()
 
 
 def parse_utc_iso(raw: str | None) -> datetime | None:
-    """把知识库时间字段解析为 tz-aware ``datetime``；不可解析返回 ``None``。
+    """把知识库时间字段解析为 tz-aware ``datetime``（统一转 UTC）；不可解析返回 ``None``。
 
     **单一实现**：此前同一段逻辑在 ``sqlite_store._normalize_utc_iso``、
     ``semantic._is_fresh``、``knowledge_admin._parse_created_at`` 各写一份，已出现漂移
@@ -89,7 +103,29 @@ def parse_utc_iso(raw: str | None) -> datetime | None:
         parsed = datetime.fromisoformat(text.replace(" ", "T"))
     except ValueError:
         return None
-    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def normalize_utc_iso(
+    raw: str | None,
+    field: str = "",
+    *,
+    log: logging.Logger | None = None,
+) -> str | None:
+    """时间字段统一归一为 UTC ISO 8601 秒精度串（带 ``+00:00``，Python 3.10+ 兼容）。
+
+    供 Memory 与 SQLite 双后端共享，保证 ``created_at`` / ``last_hit_at`` / ``last_fail_at``
+    在两端读出格式逐字一致；空值或纯空白返回 ``None``；无法解析时记 warning 并原样返回。
+    """
+    if not raw or not str(raw).strip():
+        return None
+    parsed = parse_utc_iso(raw)
+    if parsed is None:
+        (log or logger).warning("%s 无法解析为时间，原样返回: %r", field or "timestamp", raw)
+        return raw
+    return parsed.isoformat(timespec="seconds")
 
 
 class KnowledgeBackend(Protocol):

@@ -30,8 +30,8 @@ def build_knowledge_store(settings: Settings) -> KnowledgeStore | SqliteKnowledg
     if cfg.backend == "sqlite":
         try:
             return SqliteKnowledgeStore(cfg.path)
-        except sqlite3.Error as exc:
-            logger.error(
+        except (sqlite3.Error, OSError) as exc:
+            logger.exception(
                 "sqlite 知识库构建失败（path=%s）：已降级 memory 后端，跨重启持久化不可用: %s",
                 cfg.path,
                 exc,

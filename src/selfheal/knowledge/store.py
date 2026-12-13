@@ -19,11 +19,20 @@ fail-closed 拒绝），脏值不会让两端排序结论相反。
 
 from __future__ import annotations
 
+import logging
+import math
 from dataclasses import replace
 
 from selfheal.contracts import format_frame_chain
-from selfheal.knowledge.base import fail_decay_weight, utc_now_iso, utc_now_iso_if_missing
+from selfheal.knowledge.base import (
+    normalize_non_neg_int,
+    normalize_utc_iso,
+    utc_now_iso,
+    utc_now_iso_if_missing,
+)
 from selfheal.knowledge.schema import CaseRef, PopupFeature, RepairCase, RepairQuery
+
+logger = logging.getLogger(__name__)
 
 
 def _normalize_confidence(value: float | None) -> float:
@@ -49,16 +58,13 @@ def _normalize_confidence(value: float | None) -> float:
 
 
 def _normalize_fail_count(value: int | None) -> int:
-    try:
-        return max(0, int(value or 0))
-    except (TypeError, ValueError):
-        return 0
+    return normalize_non_neg_int(value)
 
 
 def _normalized_case(case: RepairCase) -> RepairCase:
-    """读出归一：confidence 的 ``NULL``/负值归零、fail_count 非负、locator_kind 补默认。
+    """读出归一：confidence / hit_count / fail_count / 时间字段 / locator_kind / frame_chain。
 
-    与 SQLite 端 ``_row_to_repair`` 的读侧归一对称——两端"读出的 confidence 同值域"这一
+    与 SQLite 端 ``_row_to_repair`` 的读侧归一对称——两端"读出的字段同值域、同时间格式"这一
     契约不能只靠写入侧保证（内存对象可被测试/调试直接改，见
     ``test_dirty_confidence_ordering_parity`` 的直插脏值场景）。``> 1.0`` 值原样透出，交给
     消费者 fail-closed 门槛（不在此静默洗白）。
@@ -66,7 +72,12 @@ def _normalized_case(case: RepairCase) -> RepairCase:
     return replace(
         case,
         confidence=_normalize_confidence(case.confidence),
-        fail_count=_normalize_fail_count(case.fail_count),
+        hit_count=normalize_non_neg_int(case.hit_count),
+        last_hit_at=normalize_utc_iso(case.last_hit_at, "last_hit_at", log=logger),
+        is_verified=bool(case.is_verified),
+        created_at=normalize_utc_iso(case.created_at, "created_at", log=logger),
+        fail_count=normalize_non_neg_int(case.fail_count),
+        last_fail_at=normalize_utc_iso(case.last_fail_at, "last_fail_at", log=logger),
         locator_kind=case.locator_kind or "css",
         frame_chain=format_frame_chain(case.frame_chain),
     )
@@ -91,12 +102,16 @@ class KnowledgeStore:
         """沉淀一条修复案例：按 4 列键 upsert，已存在则更新（对齐 SQLite 的 ON CONFLICT）。"""
         # 写侧归一化与 SQLite 一致：空指纹统一按 None 存储，读回也是 None（SQLite 端存 "" 但读侧还原）
         stored = case if case.dom_fingerprint else replace(case, dom_fingerprint=None)
-        # 时间字段同样在写侧补齐并归一，保证"读出的 created_at 永远可解析"这一契约两端一致
+        # 时间字段与整数字段在写侧补齐并归一，保证两端落库/读出契约逐字一致
         stored = replace(
             stored,
             created_at=utc_now_iso_if_missing(stored.created_at),
+            hit_count=normalize_non_neg_int(stored.hit_count),
+            last_hit_at=normalize_utc_iso(stored.last_hit_at, "last_hit_at", log=logger),
+            is_verified=bool(stored.is_verified),
             confidence=_normalize_confidence(stored.confidence),
-            fail_count=_normalize_fail_count(stored.fail_count),
+            fail_count=normalize_non_neg_int(stored.fail_count),
+            last_fail_at=normalize_utc_iso(stored.last_fail_at, "last_fail_at", log=logger),
             locator_kind=stored.locator_kind or "css",
             frame_chain=format_frame_chain(stored.frame_chain),
         )
@@ -104,9 +119,21 @@ class KnowledgeStore:
         for idx, existing in enumerate(self._repairs):
             if self._upsert_key(existing) == key:
                 # 经完整自愈闭环再次通过验证写回：清零 fail_count/last_fail_at（区分单次复用 -1 衰减），
-                # 同时保留 hit_count / last_hit_at / is_verified / created_at（不越权恢复人审标记）。
+                # 保留 hit_count / last_hit_at / is_verified / created_at（不越权恢复人审标记），
+                # 并对索引字段（page_fingerprint / repair_key / semantic_text / embedding / embedding_version）
+                # 采取非空保留，防止二次修复传 None 抹掉已有语义索引（与 SQLite 端完全对齐）。
+                has_new_emb = bool(stored.embedding)
                 self._repairs[idx] = replace(
                     stored,
+                    page_fingerprint=stored.page_fingerprint or existing.page_fingerprint,
+                    repair_key=stored.repair_key or existing.repair_key,
+                    semantic_text=stored.semantic_text or existing.semantic_text,
+                    embedding=stored.embedding if has_new_emb else existing.embedding,
+                    embedding_version=(
+                        (stored.embedding_version or existing.embedding_version)
+                        if has_new_emb
+                        else (existing.embedding_version or stored.embedding_version)
+                    ),
                     hit_count=existing.hit_count,
                     last_hit_at=existing.last_hit_at,
                     is_verified=existing.is_verified,
@@ -152,6 +179,8 @@ class KnowledgeStore:
 
     def find_by_repair_key(self, repair_key: str, *, frame_chain: str = "") -> RepairCase | None:
         """L1：按确定性 repair_key + frame_chain 精确命中（与 SQLite 端对称）。"""
+        if not repair_key:
+            return None
         fc = format_frame_chain(frame_chain)
         matches = [
             c
@@ -164,8 +193,8 @@ class KnowledgeStore:
             enumerate(matches),
             key=lambda pair: (
                 bool(pair[1].is_verified),
-                -_normalize_fail_count(pair[1].fail_count),
-                pair[1].hit_count or 0,
+                -normalize_non_neg_int(pair[1].fail_count),
+                normalize_non_neg_int(pair[1].hit_count),
                 pair[0],
             ),
         )
@@ -196,10 +225,15 @@ class KnowledgeStore:
         *,
         frame_chain: str = "",
     ) -> list[tuple[RepairCase, float]]:
-        """L3：按 (page_fingerprint, frame_chain, embedding_version) 分桶 → 桶内 numpy 余弦。"""
-        if not query_vec or len(query_vec) % 4 != 0 or k <= 0:
+        """L3：按 (page_fingerprint, frame_chain, embedding_version) 分桶 → 桶内 numpy 向量化余弦。"""
+        if not query_vec or len(query_vec) % 4 != 0 or k <= 0 or math.isnan(threshold):
             return []
         import numpy as np
+
+        dtype = np.dtype("<f4")
+        qv = np.frombuffer(query_vec, dtype=dtype)
+        if not (np.isfinite(qv).all() and np.any(qv != 0.0)):
+            return []
 
         fc = format_frame_chain(frame_chain)
         bucket = [
@@ -214,25 +248,22 @@ class KnowledgeStore:
         ]
         if not bucket:
             return []
-        qv = np.frombuffer(query_vec, dtype=np.float32)
-        matrix = np.stack([np.frombuffer(c.embedding, dtype=np.float32) for c in bucket])
-        raw_sims = matrix @ qv
-        eff_sims = np.array(
-            [
-                float(raw_sims[i]) * fail_decay_weight(bucket[i].fail_count)
-                for i in range(len(bucket))
-            ],
+        matrix = np.stack([np.frombuffer(c.embedding, dtype=dtype) for c in bucket])
+        with np.errstate(invalid="ignore", over="ignore"):
+            raw_sims = (matrix @ qv).astype(np.float64, copy=False)
+        fail_counts = np.fromiter(
+            (normalize_non_neg_int(c.fail_count) for c in bucket),
             dtype=np.float64,
+            count=len(bucket),
         )
-        results: list[tuple[RepairCase, float]] = []
-        for idx in np.argsort(-eff_sims, kind="stable"):
-            sim = float(eff_sims[idx])
-            if sim < threshold:
-                break
-            results.append((_normalized_case(bucket[idx]), sim))
-            if len(results) >= k:
-                break
-        return results
+        weights = np.power(0.7, fail_counts)
+        eff_sims = raw_sims * weights
+        mask = np.isfinite(eff_sims) & (eff_sims >= threshold)
+        valid_indices = np.flatnonzero(mask)
+        if valid_indices.size == 0:
+            return []
+        order = valid_indices[np.argsort(-eff_sims[valid_indices], kind="stable")][:k]
+        return [(_normalized_case(bucket[int(idx)]), float(eff_sims[int(idx)])) for idx in order]
 
     def bump_hit(self, repair_key: str | None) -> None:
         """命中递增（热度 / 衰减用）。
@@ -248,18 +279,22 @@ class KnowledgeStore:
         if not repair_key:
             return
         now = utc_now_iso()
-        for case in self._repairs:
+        for idx, case in enumerate(self._repairs):
             if case.repair_key == repair_key:
-                case.hit_count += 1
-                case.last_hit_at = now
+                self._repairs[idx] = replace(
+                    case,
+                    hit_count=normalize_non_neg_int(case.hit_count) + 1,
+                    last_hit_at=now,
+                )
 
     def set_verified(self, repair_key: str | None, verified: bool) -> None:
         """人工审核标记（键为空同 `bump_hit`：不匹配任何行；同键全部更新与 SQLite 对齐）。"""
         if not repair_key:
             return
-        for case in self._repairs:
+        flag = bool(verified)
+        for idx, case in enumerate(self._repairs):
             if case.repair_key == repair_key:
-                case.is_verified = verified
+                self._repairs[idx] = replace(case, is_verified=flag)
 
     def record_reuse_failure(self, ref: CaseRef) -> RepairCase | None:
         """记录一次复用失败：fail_count + 1、更新 last_fail_at；>= 2 自动撤销 is_verified。"""
