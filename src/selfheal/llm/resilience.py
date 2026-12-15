@@ -32,7 +32,9 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import math
 import random
+import re
 import threading
 import time
 from collections.abc import Callable, MutableMapping
@@ -80,8 +82,12 @@ class RetryPolicy:
     rng: random.Random = field(default_factory=random.Random, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        if self.max_retries < 0:
-            raise ValueError(f"max_retries 不能为负: {self.max_retries}")
+        if isinstance(self.max_retries, bool) or self.max_retries < 0:
+            raise ValueError(f"max_retries 不能为负或布尔值: {self.max_retries!r}")
+        if isinstance(self.base_delay_s, bool) or not math.isfinite(self.base_delay_s):
+            raise ValueError(f"base_delay_s 必须为有限数值: {self.base_delay_s!r}")
+        if isinstance(self.max_delay_s, bool) or not math.isfinite(self.max_delay_s):
+            raise ValueError(f"max_delay_s 必须为有限数值: {self.max_delay_s!r}")
         if self.base_delay_s < 0:
             raise ValueError(f"base_delay_s 不能为负: {self.base_delay_s}")
         if self.max_delay_s < self.base_delay_s:
@@ -91,7 +97,11 @@ class RetryPolicy:
 
     def delay_for(self, attempt: int) -> float:
         """第 `attempt` 次重试前的等待秒数（attempt 从 0 起，即第 1 次重试）。"""
-        raw = self.base_delay_s * (2 ** max(0, attempt))
+        if self.base_delay_s <= 0 or self.max_delay_s <= 0:
+            return 0.0
+        # 封顶指数避免大 attempt 时 2**attempt 转浮点触发 OverflowError
+        exp = min(max(0, attempt), 60)
+        raw = self.base_delay_s * (2**exp)
         delay = min(self.max_delay_s, raw)
         if self.jitter and delay > 0:
             delay = self.rng.uniform(0.0, delay)
@@ -156,10 +166,10 @@ class CircuitBreaker:
         clock: Callable[[], float] = time.monotonic,
         name: str = "LLM",
     ):
-        if failure_threshold < 1:
-            raise ValueError(f"failure_threshold 必须 >= 1: {failure_threshold}")
-        if cooldown_s <= 0:
-            raise ValueError(f"cooldown_s 必须 > 0: {cooldown_s}")
+        if isinstance(failure_threshold, bool) or failure_threshold < 1:
+            raise ValueError(f"failure_threshold 必须为 >= 1 的整数: {failure_threshold!r}")
+        if isinstance(cooldown_s, bool) or not math.isfinite(cooldown_s) or cooldown_s <= 0:
+            raise ValueError(f"cooldown_s 必须为有限正数: {cooldown_s!r}")
         self._failure_threshold = failure_threshold
         self._cooldown_s = cooldown_s
         self._clock = clock
@@ -207,9 +217,16 @@ class CircuitBreaker:
                 return True
             return False
 
-    def record_success(self) -> None:
-        """记录一次逻辑调用成功：清零失败计数并回到 CLOSED。"""
+    def record_success(self, *, is_probe: bool | None = None) -> None:
+        """记录一次逻辑调用成功：清零失败计数并回到 CLOSED。
+
+        并发守卫：当调用方显式声明 ``is_probe=False``（说明该请求在 CLOSED 期发起）且当前
+        状态已切为 ``OPEN`` 或 ``HALF_OPEN`` 时直接忽略，避免迟到的旧请求破坏另一线程在飞
+        半开探针或误关闭已打开的熔断器。默认 ``is_probe=None`` 兼容单测直接调用。
+        """
         with self._lock:
+            if is_probe is False and self._state is not CircuitState.CLOSED:
+                return
             recovered = self._state is not CircuitState.CLOSED
             self._state = CircuitState.CLOSED
             self._failures = 0
@@ -218,9 +235,15 @@ class CircuitBreaker:
             if recovered:
                 logger.info("%s 熔断器恢复正常（CLOSED）", self._name)
 
-    def record_failure(self) -> None:
-        """记录一次逻辑调用失败（仅瞬态）：累计达阈值即打开；半开探针失败立即回 OPEN。"""
+    def record_failure(self, *, is_probe: bool | None = None) -> None:
+        """记录一次逻辑调用失败（仅瞬态）：累计达阈值即打开；半开探针失败立即回 OPEN。
+
+        并发守卫：当 ``is_probe=False`` 且当前状态已为 ``OPEN`` 或 ``HALF_OPEN`` 时忽略，
+        防止 CLOSED 期的旧请求把另一线程正在执行的半开探针打回 OPEN。
+        """
         with self._lock:
+            if is_probe is False and self._state is not CircuitState.CLOSED:
+                return
             if self._state is CircuitState.HALF_OPEN:
                 self._open_locked()
                 return
@@ -280,6 +303,7 @@ class _Resilience:
         self.policy = policy
         self.breaker = breaker
         self._stats = stats
+        self._stats_lock = threading.Lock()
         self._sleep = sleep
 
     def run(self, fn: Callable[[], T]) -> T:
@@ -316,7 +340,7 @@ class _Resilience:
             )
         except TransientUnavailableError:
             if self.breaker is not None:
-                self.breaker.record_failure()
+                self.breaker.record_failure(is_probe=is_probe)
             raise
         except UnavailableError:
             # Fatal / 未归类：不重试、不计入 CLOSED 的失败次数；仅当前调用确为半开探针时
@@ -331,7 +355,7 @@ class _Resilience:
             raise
         else:
             if self.breaker is not None:
-                self.breaker.record_success()
+                self.breaker.record_success(is_probe=is_probe)
             return result
         finally:
             if attempts:
@@ -342,7 +366,8 @@ class _Resilience:
     def _bump(self, key: str, amount: int = 1) -> None:
         if self._stats is None:
             return
-        self._stats[key] = int(self._stats.get(key, 0)) + amount
+        with self._stats_lock:
+            self._stats[key] = int(self._stats.get(key, 0)) + amount
 
 
 class ResilientLLMClient(LLMClient):
@@ -463,17 +488,25 @@ _BREAKERS_LOCK = threading.Lock()
 
 
 def _sanitize_base_url(base_url: str | None) -> str:
-    """剥掉 URL 内嵌 userinfo 并归一尾斜杠，避免进程级熔断注册表驻留密钥或重复分桶。"""
+    """剥掉 URL 内嵌 userinfo / query / fragment 并归一尾斜杠，避免泄漏密钥或重复分桶。"""
     if not base_url:
         return ""
+    text = base_url.strip()
     with contextlib.suppress(ValueError):
-        parts = urlsplit(base_url.strip())
+        parts = urlsplit(text)
         if parts.hostname:
             host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
             netloc = f"{host}:{parts.port}" if parts.port else host
             path = parts.path.rstrip("/")
             return urlunsplit((parts.scheme, netloc, path, "", ""))
-    return base_url.strip().rstrip("/")
+    # 异常回退（如非法端口导致 parts.port 抛 ValueError）：强制剥离 userinfo 与 ?/#
+    cleaned = text.split("#", 1)[0].split("?", 1)[0]
+    if "://" in cleaned:
+        cleaned = re.sub(r"(://)[^/]*@", r"\1", cleaned, count=1)
+    elif "@" in cleaned.split("/", 1)[0]:
+        head, sep, tail = cleaned.partition("/")
+        cleaned = f"{head.rsplit('@', 1)[-1]}{sep}{tail}"
+    return cleaned.rstrip("/")
 
 
 def _breaker_key(kind: str, provider: str, base_url: str | None, model: str, cfg) -> tuple:

@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import contextlib
+from typing import Literal
 from urllib.parse import urlsplit
 
 
@@ -120,6 +121,23 @@ def _endpoint_label(base_url: str) -> str:
     return f"{host}:{port}" if port else host
 
 
+def _classify_level(exc: BaseException) -> Literal["fatal", "transient", "unknown"]:
+    """单个异常的可恢复性分级：严格先按 status_code，再按内置连接/超时类型与类名。"""
+    status = _status_code(exc)
+    if status is not None:
+        if status in _STATUS_FATAL:
+            return "fatal"
+        if status in _STATUS_TRANSIENT or status >= 500:
+            return "transient"
+
+    name = type(exc).__name__
+    if name in _FATAL_NAMES:
+        return "fatal"
+    if isinstance(exc, (TimeoutError, ConnectionError)) or name in _TRANSIENT_NAMES:
+        return "transient"
+    return "unknown"
+
+
 def classify_sdk_error(
     exc: BaseException,
     *,
@@ -132,6 +150,10 @@ def classify_sdk_error(
     错误信息带上 provider / model / 端点主机（**不含路径与密钥**）：实测表明
     "key 与端点不属于同一平台"这种高频配置故障此前只表现为一句
     `模型调用失败: AuthenticationError`，无法定位——补上归属信息即可自查。
+
+    分级优先级：先严格按 `status_code` 分级，再按 `isinstance(..., (TimeoutError, ConnectionError))`
+    与异常类名分级；若外层未归类，再向下一层探测 `exc.__cause__`（如 SDK 包装底层的
+    `ConnectionResetError` / `ConnectionRefusedError` / `BrokenPipeError`）。
 
     Args:
         exc: SDK 抛出的原始异常。
@@ -150,15 +172,13 @@ def classify_sdk_error(
             if endpoint:
                 where = f"{where} endpoint={endpoint!r}"
 
-    status = _status_code(exc)
+    level = _classify_level(exc)
+    if level == "unknown" and exc.__cause__ is not None:
+        level = _classify_level(exc.__cause__)
 
-    if status in _STATUS_FATAL or name in _FATAL_NAMES:
+    if level == "fatal":
         hint = "（配置或密钥类故障，重试无用：请核对 api_key_env 的密钥与 base_url/model 是否属同一平台）"
         return FatalUnavailableError(f"模型调用失败: {name} {where}{hint}")
-    if (
-        status in _STATUS_TRANSIENT
-        or (status is not None and status >= 500)
-        or name in _TRANSIENT_NAMES
-    ):
+    if level == "transient":
         return TransientUnavailableError(f"模型调用失败: {name} {where}（瞬态故障，可重试）")
     return UnavailableError(f"模型调用失败: {name} {where}")

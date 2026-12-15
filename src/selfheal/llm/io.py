@@ -21,8 +21,10 @@ import re
 
 # 扫描 JSON 对象起始位置用的锚点（真正的解析交给 json.JSONDecoder().raw_decode）。
 _OBJECT_START = "{"
-# 剥 markdown ```json ... ``` 围栏
-_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.S)
+# 剥 markdown ```json ... ``` 围栏（大小写不敏感，兼容 ```JSON）
+_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.S | re.IGNORECASE)
+# raw_decode 最大扫描尝试次数：防退化文本（如海量未闭合 `{`）引发二次方扫描耗时
+_MAX_DECODE_ATTEMPTS = 256
 
 
 def _decoder() -> json.JSONDecoder:
@@ -30,21 +32,24 @@ def _decoder() -> json.JSONDecoder:
     return json.JSONDecoder(strict=False)
 
 
-def _yield_json_objects(text: str):
+def _yield_json_objects(text: str, *, max_attempts: int = _MAX_DECODE_ATTEMPTS):
     """按出现顺序逐个吐出文本中的 JSON **对象**（dict）；不可解析位置静默跳过。
 
     用 `raw_decode` 从每个 `{` 处**就地在原串上解码**，而不是正则截取 `{.*}` 片段——
     正则版本对"多个对象 / 嵌套对象 / 串内花括号"只能给出一个贪婪候选，解析失败就直接
     返回 None，丢弃本可用的候选（静默丢候选）。`raw_decode` 还顺带给出结束位置，
-    便于从下一个位置继续扫描（不重复解析同一对象）。
+    便于从下一个位置继续扫描（不重复解析同一对象），同时以 `max_attempts` 封顶防止
+    退化输入（如数万个 `{`）导致 CPU 退化。
     """
     decoder = _decoder()
     pos = 0
     length = len(text)
-    while pos < length:
+    attempts = 0
+    while pos < length and attempts < max_attempts:
         start = text.find(_OBJECT_START, pos)
         if start < 0:
             return
+        attempts += 1
         try:
             parsed, end = decoder.raw_decode(text, start)
         except ValueError:  # 该位置不是合法 JSON 起点（如 "{{" / "{a:1}"）→ 继续向后扫

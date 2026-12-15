@@ -9,10 +9,15 @@
 
 from __future__ import annotations
 
+import logging
+import threading
 from collections.abc import Callable
 
 from selfheal.llm.base import LLMClient, VisionClient
 
+logger = logging.getLogger(__name__)
+
+_REGISTRY_LOCK = threading.Lock()
 _LLM_FACTORIES: dict[str, Callable[..., LLMClient]] = {}
 _VISION_FACTORIES: dict[str, Callable[..., VisionClient]] = {}
 
@@ -21,7 +26,10 @@ def register_llm(name: str):
     """装饰器：注册一个 LLM client 工厂。用法：@register_llm("openai")"""
 
     def deco(factory: Callable[..., LLMClient]):
-        _LLM_FACTORIES[name] = factory
+        with _REGISTRY_LOCK:
+            if name in _LLM_FACTORIES and _LLM_FACTORIES[name] is not factory:
+                logger.warning("LLM provider %r 已注册，将被新工厂覆盖", name)
+            _LLM_FACTORIES[name] = factory
         return factory
 
     return deco
@@ -29,29 +37,40 @@ def register_llm(name: str):
 
 def register_vision(name: str):
     def deco(factory: Callable[..., VisionClient]):
-        _VISION_FACTORIES[name] = factory
+        with _REGISTRY_LOCK:
+            if name in _VISION_FACTORIES and _VISION_FACTORIES[name] is not factory:
+                logger.warning("Vision provider %r 已注册，将被新工厂覆盖", name)
+            _VISION_FACTORIES[name] = factory
         return factory
 
     return deco
 
 
 def get_llm(name: str, **kwargs) -> LLMClient:
-    if name not in _LLM_FACTORIES:
-        raise KeyError(f"未注册的 LLM provider: {name}（可用: {list(_LLM_FACTORIES)}）")
-    return _LLM_FACTORIES[name](**kwargs)
+    with _REGISTRY_LOCK:
+        factory = _LLM_FACTORIES.get(name)
+        available = list(_LLM_FACTORIES)
+    if factory is None:
+        raise KeyError(f"未注册的 LLM provider: {name}（可用: {available}）")
+    return factory(**kwargs)
 
 
 def get_vision(name: str, **kwargs) -> VisionClient:
-    if name not in _VISION_FACTORIES:
-        raise KeyError(f"未注册的 Vision provider: {name}（可用: {list(_VISION_FACTORIES)}）")
-    return _VISION_FACTORIES[name](**kwargs)
+    with _REGISTRY_LOCK:
+        factory = _VISION_FACTORIES.get(name)
+        available = list(_VISION_FACTORIES)
+    if factory is None:
+        raise KeyError(f"未注册的 Vision provider: {name}（可用: {available}）")
+    return factory(**kwargs)
 
 
 def llm_provider_names() -> list[str]:
     """已注册的 LLM provider 名（供工厂做"配置笔误"预检，避免用 KeyError 做控制流）。"""
-    return list(_LLM_FACTORIES)
+    with _REGISTRY_LOCK:
+        return list(_LLM_FACTORIES)
 
 
 def vision_provider_names() -> list[str]:
     """已注册的 VLM provider 名。"""
-    return list(_VISION_FACTORIES)
+    with _REGISTRY_LOCK:
+        return list(_VISION_FACTORIES)
