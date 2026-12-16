@@ -26,6 +26,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import threading
 from typing import Any, Literal
 
 from selfheal.llm._exceptions import TransientUnavailableError, UnavailableError, classify_sdk_error
@@ -130,24 +131,27 @@ class OpenAICompatibleLLM(LLMClient):
         self._max_retries = max_retries
         self._provider = provider
         self._client: Any | None = None
+        self._client_lock = threading.Lock()
         self._temperature_ignored_warned = False
 
     def _ensure_client(self) -> Any:
-        """惰性创建底层 OpenAI client；SDK 缺失时抛 UnavailableError。"""
+        """惰性创建底层 OpenAI client（双检锁线程安全）；SDK 缺失时抛 UnavailableError。"""
         if self._client is None:
-            try:
-                from openai import OpenAI  # 惰性导入：避免顶层强依赖
-            except ImportError as exc:
-                raise UnavailableError("未安装 openai 包，无法使用 LLM 能力") from exc
-            kwargs: dict[str, Any] = {
-                "api_key": self._api_key,
-                "timeout": self._timeout_s,
-                # 显式重试策略：不依赖 SDK 默认值（默认重试不可见也不可控）
-                "max_retries": self._max_retries,
-            }
-            if self._base_url:
-                kwargs["base_url"] = self._base_url
-            self._client = OpenAI(**kwargs)
+            with self._client_lock:
+                if self._client is None:
+                    try:
+                        from openai import OpenAI  # 惰性导入：避免顶层强依赖
+                    except ImportError as exc:
+                        raise UnavailableError("未安装 openai 包，无法使用 LLM 能力") from exc
+                    kwargs: dict[str, Any] = {
+                        "api_key": self._api_key,
+                        "timeout": self._timeout_s,
+                        # 显式重试策略：不依赖 SDK 默认值（默认重试不可见也不可控）
+                        "max_retries": self._max_retries,
+                    }
+                    if self._base_url:
+                        kwargs["base_url"] = self._base_url
+                    self._client = OpenAI(**kwargs)
         return self._client
 
     def _request_payload(self, messages: list[ChatMessage]) -> dict[str, Any]:
@@ -194,22 +198,30 @@ class OpenAICompatibleLLM(LLMClient):
             raise classify_sdk_error(
                 exc, provider=self._provider, model=self._model, base_url=self._base_url
             ) from exc
-        if not resp.choices:
+        choices = getattr(resp, "choices", None) if resp is not None else None
+        if not choices:
             raise UnavailableError("模型返回了空 choices")
-        choice = resp.choices[0]
+        choice = choices[0]
+        if choice is None:
+            raise UnavailableError("模型返回了空 choice")
         _check_truncation(choice, provider=self._provider, model=self._model)
-        content = choice.message.content
+        message = getattr(choice, "message", None)
+        if message is None:
+            raise UnavailableError("模型返回了空 message")
+        content = getattr(message, "content", None)
         if content is None:
             raise UnavailableError("模型返回了空内容")
         return _normalize_content(content)
 
     def close(self) -> None:
-        """幂等释放底层 client（生命周期管理用，非必须）。"""
-        if self._client is not None:
+        """幂等释放底层 client（生命周期管理用，线程安全）。"""
+        with self._client_lock:
+            client = self._client
+            self._client = None
+        if client is not None:
             # 释放失败不掩盖业务异常（suppress 等价于 try-except-pass）
             with contextlib.suppress(Exception):
-                self._client.close()
-            self._client = None
+                client.close()
 
 
 @register_llm("openai")

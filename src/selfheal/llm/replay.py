@@ -33,6 +33,7 @@ from uuid import uuid4
 from selfheal.config import DEFAULT_REPLAY_REDACT_PATTERNS, PROJECT_ROOT, ReplayConfig
 from selfheal.llm._exceptions import UnavailableError
 from selfheal.llm.base import ChatMessage, LLMClient, VisionClient
+from selfheal.llm.openai_client import reject_unsupported_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -41,12 +42,13 @@ REPLAY_DISCLAIMER = "回放仅保证模型调用输出的可复现性，不代�
 _VALID_MODES = frozenset({"off", "record", "replay"})
 _VALID_KEY_MODES = frozenset({"snapshot", "scenario"})
 
-# 4 条内置默认脱敏正则对应的稳定占位符；自定义正则统一用 [REDACTED]
+# 5 条内置默认脱敏正则对应的稳定占位符；自定义正则统一用 [REDACTED]
 _DEFAULT_PLACEHOLDERS: dict[str, str] = {
     DEFAULT_REPLAY_REDACT_PATTERNS[0]: "[REDACTED_PHONE]",
     DEFAULT_REPLAY_REDACT_PATTERNS[1]: "[REDACTED_EMAIL]",
     DEFAULT_REPLAY_REDACT_PATTERNS[2]: "[REDACTED_ORDER]",
     DEFAULT_REPLAY_REDACT_PATTERNS[3]: "[REDACTED_TOKEN]",
+    DEFAULT_REPLAY_REDACT_PATTERNS[4]: "[REDACTED_JWT]",
 }
 
 _SCENARIO_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
@@ -99,8 +101,13 @@ def resolve_replay_config(cfg: ReplayConfig) -> ReplayConfig:
     return cfg.model_copy(update=updates)
 
 
-def _normalize_repo_paths(text: str, repo_root: PurePath) -> str:
-    """把仓库根路径（file:// URI、POSIX/Windows 绝对路径）统一归一为 <REPO_ROOT>。"""
+# 路径边界前瞻：确保 `/app` 仅匹配完整路径前缀（后接分隔符、空白、定界标点或行尾），
+# 避免把 `/application/json` 等含同前缀的普通路径片段误替换为 `<REPO_ROOT>lication/json`。
+_PATH_BOUNDARY_LOOKAHEAD = r"(?=$|[/\\\s\"'<>`,;:)\]}])"
+
+
+def _compile_repo_path_patterns(repo_root: PurePath) -> tuple[re.Pattern[str], ...]:
+    """预编译仓库根路径归一正则（按长度降序，含路径边界前瞻）。"""
     resolved = repo_root.resolve() if isinstance(repo_root, Path) else repo_root
     candidates = sorted(
         {
@@ -111,11 +118,53 @@ def _normalize_repo_paths(text: str, repo_root: PurePath) -> str:
         key=len,
         reverse=True,
     )
+    return tuple(
+        re.compile(re.escape(prefix) + _PATH_BOUNDARY_LOOKAHEAD, flags=re.IGNORECASE)
+        for prefix in candidates
+        if prefix
+    )
+
+
+def _compile_redact_patterns(
+    redact_patterns: Sequence[str],
+) -> tuple[tuple[re.Pattern[str], str], ...]:
+    """预编译脱敏正则及其对应占位符。"""
+    return tuple(
+        (re.compile(pattern), _DEFAULT_PLACEHOLDERS.get(pattern, "[REDACTED]"))
+        for pattern in redact_patterns
+    )
+
+
+def _normalize_repo_paths(
+    text: str,
+    repo_root: PurePath,
+    *,
+    compiled_patterns: Sequence[re.Pattern[str]] | None = None,
+) -> str:
+    """把仓库根路径（file:// URI、POSIX/Windows 绝对路径）统一归一为 <REPO_ROOT>。"""
+    patterns = (
+        compiled_patterns
+        if compiled_patterns is not None
+        else _compile_repo_path_patterns(repo_root)
+    )
     out = text
-    for prefix in candidates:
-        if prefix:
-            out = re.sub(re.escape(prefix), "<REPO_ROOT>", out, flags=re.IGNORECASE)
+    for pat in patterns:
+        out = pat.sub("<REPO_ROOT>", out)
     return _REPO_REL_PATH_RE.sub(lambda m: "<REPO_ROOT>" + m.group(1).replace("\\", "/"), out)
+
+
+def _sanitize_text_compiled(
+    text: str,
+    compiled_repo_patterns: Sequence[re.Pattern[str]],
+    compiled_redacts: Sequence[tuple[re.Pattern[str], str]],
+) -> str:
+    out = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    for pat in compiled_repo_patterns:
+        out = pat.sub("<REPO_ROOT>", out)
+    out = _REPO_REL_PATH_RE.sub(lambda m: "<REPO_ROOT>" + m.group(1).replace("\\", "/"), out)
+    for pat, placeholder in compiled_redacts:
+        out = pat.sub(placeholder, out)
+    return out
 
 
 def sanitize_text(
@@ -125,25 +174,30 @@ def sanitize_text(
     repo_root: PurePath | None = None,
 ) -> str:
     """跨平台路径归一 + 行尾归一 + 正则 PII 脱敏（确定性纯函数）。"""
-    out = (text or "").replace("\r\n", "\n").replace("\r", "\n")
-    out = _normalize_repo_paths(out, repo_root or PROJECT_ROOT)
-    for pattern in redact_patterns:
-        placeholder = _DEFAULT_PLACEHOLDERS.get(pattern, "[REDACTED]")
-        out = re.sub(pattern, placeholder, out)
-    return out
+    return _sanitize_text_compiled(
+        text,
+        _compile_repo_path_patterns(repo_root or PROJECT_ROOT),
+        _compile_redact_patterns(redact_patterns),
+    )
+
+
+def _scan_response_pii_compiled(
+    response: str, compiled_redacts: Sequence[tuple[re.Pattern[str], str]]
+) -> list[int]:
+    if not response:
+        return []
+    hits: list[int] = []
+    for idx, (pat, _placeholder) in enumerate(compiled_redacts):
+        if pat.search(response) is not None:
+            hits.append(idx)
+    return hits
 
 
 def scan_response_pii(
     response: str, redact_patterns: Sequence[str] = DEFAULT_REPLAY_REDACT_PATTERNS
 ) -> list[int]:
     """扫描模型响应正文是否命中敏感正则，返回命中的规则索引列表（只检不改）。"""
-    if not response:
-        return []
-    hits: list[int] = []
-    for idx, pattern in enumerate(redact_patterns):
-        if re.search(pattern, response) is not None:
-            hits.append(idx)
-    return hits
+    return _scan_response_pii_compiled(response, _compile_redact_patterns(redact_patterns))
 
 
 def canonicalize_messages(
@@ -231,34 +285,47 @@ class ReplayStore:
         *,
         overwrite: bool = False,
     ) -> bool:
-        """原子写盘；`overwrite=False` 通过 O_CREAT|O_EXCL 消除 TOCTOU 覆写，临时文件带随机后缀防线程碰撞。"""
+        """原子写盘：先写同目录临时文件并关闭，再发布目标路径。
+
+        - `overwrite=True`：用 `os.replace(tmp, target)` 原子替换；
+        - `overwrite=False`：优先 `os.link(tmp, target)` 原子发布（兼顾并发读者绝不看到半写
+          JSON 与零 TOCTOU 覆盖）；文件系统不支持硬链接时回退 `O_CREAT | O_EXCL` 写盘。
+        """
         target = self.entry_path(kind, key)
         if not overwrite and target.exists():
             return False
         target.parent.mkdir(parents=True, exist_ok=True)
         serialized = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-        if not overwrite:
-            try:
-                fd = os.open(str(target), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-            except FileExistsError:
-                return False
-            try:
-                with os.fdopen(fd, "wb") as f:
-                    f.write(serialized)
-                return True
-            except Exception:
-                with contextlib.suppress(OSError):
-                    target.unlink(missing_ok=True)
-                raise
         tmp = target.with_name(f"{key}.{os.getpid()}.{uuid4().hex[:8]}.tmp")
         try:
             tmp.write_bytes(serialized)
-            os.replace(tmp, target)
-            return True
-        except Exception:
+            if overwrite:
+                os.replace(tmp, target)
+                return True
+            try:
+                os.link(tmp, target)
+                return True
+            except FileExistsError:
+                return False
+            except (OSError, AttributeError):
+                # 部分文件系统（如 FAT32 / 特殊网络挂载）不支持硬链接：安全回退 O_CREAT|O_EXCL
+                if target.exists():
+                    return False
+                try:
+                    fd = os.open(str(target), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+                except FileExistsError:
+                    return False
+                try:
+                    with os.fdopen(fd, "wb") as f:
+                        f.write(serialized)
+                    return True
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        target.unlink(missing_ok=True)
+                    raise
+        finally:
             with contextlib.suppress(OSError):
                 tmp.unlink(missing_ok=True)
-            raise
 
 
 class ReplayLLMClient(LLMClient):
@@ -277,6 +344,8 @@ class ReplayLLMClient(LLMClient):
         overwrite: bool = False,
         repo_root: Path | None = None,
     ):
+        if mode == "record" and inner is None:
+            raise ValueError("ReplayLLMClient 在 mode='record' 时必须提供底层真实客户端")
         self._inner = inner
         self._mode = mode
         self._store = store
@@ -286,11 +355,21 @@ class ReplayLLMClient(LLMClient):
         self._redact_patterns = tuple(redact_patterns)
         self._overwrite = overwrite
         self._repo_root = repo_root
+        self._compiled_repo_patterns = _compile_repo_path_patterns(repo_root or PROJECT_ROOT)
+        self._compiled_redacts = _compile_redact_patterns(self._redact_patterns)
 
     def chat(self, messages: list[ChatMessage], **kwargs: Any) -> str:
-        canonical = canonicalize_messages(
-            messages, self._redact_patterns, repo_root=self._repo_root
-        )
+        if self._mode == "replay":
+            reject_unsupported_kwargs("ReplayLLMClient.chat", kwargs)
+        canonical = [
+            {
+                "role": m.role,
+                "content": _sanitize_text_compiled(
+                    m.content, self._compiled_repo_patterns, self._compiled_redacts
+                ),
+            }
+            for m in messages
+        ]
         scenario_id = current_replay_scenario() if self._key_mode == "scenario" else None
         key, _ = build_replay_key(
             "llm",
@@ -313,10 +392,9 @@ class ReplayLLMClient(LLMClient):
             cached = self._store.load("llm", key)
             if cached is not None and isinstance(cached.get("response"), str):
                 return cached["response"]
-        if self._inner is None:
-            raise UnavailableError("LLM record 模式缺少底层真实客户端")
+        assert self._inner is not None
         response = self._inner.chat(messages, **kwargs)
-        pii_hits = scan_response_pii(response, self._redact_patterns)
+        pii_hits = _scan_response_pii_compiled(response, self._compiled_redacts)
         if pii_hits:
             logger.warning(
                 "LLM 录制响应命中敏感正则索引 %s（key=%s，已保留原响应以免破坏回放语义，请注意脱敏检查）",
@@ -361,6 +439,8 @@ class ReplayVisionClient(VisionClient):
         overwrite: bool = False,
         repo_root: Path | None = None,
     ):
+        if mode == "record" and inner is None:
+            raise ValueError("ReplayVisionClient 在 mode='record' 时必须提供底层真实客户端")
         self._inner = inner
         self._mode = mode
         self._store = store
@@ -370,13 +450,20 @@ class ReplayVisionClient(VisionClient):
         self._redact_patterns = tuple(redact_patterns)
         self._overwrite = overwrite
         self._repo_root = repo_root
+        self._compiled_repo_patterns = _compile_repo_path_patterns(repo_root or PROJECT_ROOT)
+        self._compiled_redacts = _compile_redact_patterns(self._redact_patterns)
 
     def analyze_image(self, image: bytes, prompt: str, **kwargs: Any) -> str:
-        canonical = canonicalize_messages(
-            [ChatMessage("user", prompt)],
-            self._redact_patterns,
-            repo_root=self._repo_root,
-        )
+        if self._mode == "replay":
+            reject_unsupported_kwargs("ReplayVisionClient.analyze_image", kwargs)
+        canonical = [
+            {
+                "role": "user",
+                "content": _sanitize_text_compiled(
+                    prompt, self._compiled_repo_patterns, self._compiled_redacts
+                ),
+            }
+        ]
         scenario_id = current_replay_scenario() if self._key_mode == "scenario" else None
         key, image_sha = build_replay_key(
             "vlm",
@@ -400,10 +487,9 @@ class ReplayVisionClient(VisionClient):
             cached = self._store.load("vlm", key)
             if cached is not None and isinstance(cached.get("response"), str):
                 return cached["response"]
-        if self._inner is None:
-            raise UnavailableError("VLM record 模式缺少底层真实客户端")
+        assert self._inner is not None
         response = self._inner.analyze_image(image, prompt, **kwargs)
-        pii_hits = scan_response_pii(response, self._redact_patterns)
+        pii_hits = _scan_response_pii_compiled(response, self._compiled_redacts)
         if pii_hits:
             logger.warning(
                 "VLM 录制响应命中敏感正则索引 %s（key=%s，已保留原响应以免破坏回放语义，请注意脱敏检查）",

@@ -16,6 +16,7 @@ get_llm_for_settings / get_vision_for_settings 集中做四级检查
 from __future__ import annotations
 
 import logging
+import re
 
 from selfheal.config import Settings
 from selfheal.llm._exceptions import UnavailableError
@@ -28,9 +29,16 @@ from selfheal.llm.registry import (
     vision_provider_names,
 )
 from selfheal.llm.replay import resolve_replay_config, wrap_replay_llm, wrap_replay_vision
-from selfheal.llm.resilience import wrap_llm_client, wrap_vision_client
+from selfheal.llm.resilience import _sanitize_base_url, wrap_llm_client, wrap_vision_client
 
 logger = logging.getLogger(__name__)
+
+_URL_IN_TEXT_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"<>]+")
+
+
+def _redact_urls_in_text(text: str) -> str:
+    """脱敏异常文本中出现的 URL（剥离 userinfo / query / fragment），避免密钥随日志泄漏。"""
+    return _URL_IN_TEXT_RE.sub(lambda m: _sanitize_base_url(m.group(0)), text)
 
 
 def get_llm_for_settings(settings: Settings, *, stats: dict | None = None) -> LLMClient | None:
@@ -94,7 +102,7 @@ def get_llm_for_settings(settings: Settings, *, stats: dict | None = None) -> LL
             "%s: %s",
             llm_cfg.provider,
             type(exc).__name__,
-            exc,
+            _redact_urls_in_text(str(exc)),
         )
         return None
 
@@ -156,6 +164,6 @@ def get_vision_for_settings(
             "%s: %s",
             vcfg.provider,
             type(exc).__name__,
-            exc,
+            _redact_urls_in_text(str(exc)),
         )
         return None

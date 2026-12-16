@@ -35,7 +35,10 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import re
+import threading
+from collections import Counter
 from collections.abc import Sequence
 from typing import Any
 
@@ -51,9 +54,21 @@ logger = logging.getLogger(__name__)
 # 调整任一处分词时需评估另一处（两处重复定义，改动需同步）。
 _TOKEN_RE = re.compile(r"[A-Za-z0-9]+|[一-鿿]")
 
-# 向量存储契约：float32 小端、一维（BLOB 直存，numpy 零拷贝还原）。
-VECTOR_DTYPE = np.float32
-ITEM_SIZE = np.dtype(VECTOR_DTYPE).itemsize  # 单个分量的字节数（float32 为 4 字节）
+# 向量存储契约：float32 小端（<f4）、一维（BLOB 直存，numpy 零拷贝还原，跨端字节序一致）。
+VECTOR_DTYPE = np.dtype("<f4")
+ITEM_SIZE = VECTOR_DTYPE.itemsize  # 单个分量的字节数（float32 为 4 字节）
+
+# 进程级 FastEmbed 模型缓存：(TextEmbedding 类, model_name, cache_dir) -> (model, dim)
+# 避免每个用例重复冷加载百 MB ONNX 模型；包含 TextEmbedding 类对象可天然隔离单测 monkeypatch。
+_FASTEMBED_MODELS: dict[tuple[Any, str, str], tuple[Any, int]] = {}
+_FASTEMBED_LOCK = threading.Lock()
+
+
+def reset_embedding_cache() -> None:
+    """清空进程级 FastEmbed 模型缓存（供单测隔离或运维手动释放内存）。"""
+    with _FASTEMBED_LOCK:
+        _FASTEMBED_MODELS.clear()
+
 
 # "不可比较"标记：长度 0 的 bytes（见模块 docstring 的"不可比较契约"）。
 # 用空 bytes 而非全零向量：① 零向量仍会被误算余弦（nan）；② 空值天然被知识库的长度校验过滤。
@@ -105,7 +120,7 @@ class EmbeddingClient:
             raise ValueError(
                 f"文本无有效词元，向量不可比较（无 n-gram 特征，余弦无定义）: {text!r}"
             )
-        return self.to_vector(data)
+        return self.to_vector(data).copy()
 
     def is_comparable(self, data: bytes | None) -> bool:
         """判定存储的向量能否参与余弦比较：非空、float32 对齐、维度匹配（若已知）且非全零/非有限。
@@ -155,6 +170,10 @@ class NgramEmbedding(EmbeddingClient):
     SEMANTIC_TEXT_EPOCH = "sem2"
 
     def __init__(self, dim: int = 512, ngram_max: int = 2):
+        if isinstance(dim, bool) or not isinstance(dim, int) or dim < 1:
+            raise ValueError(f"NgramEmbedding.dim 必须为正整数: {dim!r}")
+        if isinstance(ngram_max, bool) or not isinstance(ngram_max, int) or ngram_max < 1:
+            raise ValueError(f"NgramEmbedding.ngram_max 必须为正整数: {ngram_max!r}")
         self._dim = dim
         self._ngram_max = ngram_max
         # 版本号含 dim：库中向量按 (page_fingerprint, embedding_version) 分桶，
@@ -169,7 +188,7 @@ class NgramEmbedding(EmbeddingClient):
         return self._dim
 
     def embed(self, text: str) -> bytes:
-        """n-gram 哈希 TF 向量（L2 范数归一化）；无有效词元时返回 `UNCOMPARABLE` 空标记。
+        """n-gram 哈希 TF 向量（L2 范数归一化）；无有效词元或范数非法时返回 `UNCOMPARABLE` 空标记。
 
         不可比较标记而非零向量：`""` / `"   "` / `"！！"` 这类文本零 n-gram，
         返回零向量会让下游余弦得到 ``nan``（见模块 docstring 的"不可比较契约"）。
@@ -177,19 +196,27 @@ class NgramEmbedding(EmbeddingClient):
         tokens = _TOKEN_RE.findall(text or "")
         if not tokens:
             return UNCOMPARABLE
+        # 用 Counter 聚合重复 gram，避免长文本对相同特征重复计算 md5
+        counts: Counter[str] = Counter()
+        token_len = len(tokens)
+        for n in range(1, min(self._ngram_max, token_len) + 1):
+            for i in range(token_len - n + 1):
+                counts["".join(tokens[i : i + n])] += 1
+        if not counts:
+            return UNCOMPARABLE
         vec = np.zeros(self._dim, dtype=VECTOR_DTYPE)
-        for n in range(1, self._ngram_max + 1):
-            for i in range(len(tokens) - n + 1):
-                gram = "".join(tokens[i : i + n])
-                idx = (
-                    int.from_bytes(hashlib.md5(gram.encode("utf-8")).digest()[:4], "little")
-                    % self._dim
-                )
-                vec[idx] += 1.0
-        norm = np.linalg.norm(vec)
-        if norm > 0:
-            vec = vec / norm
-        return vec.astype(VECTOR_DTYPE).tobytes()
+        for gram, freq in counts.items():
+            idx = (
+                int.from_bytes(hashlib.md5(gram.encode("utf-8")).digest()[:4], "little") % self._dim
+            )
+            vec[idx] += float(freq)
+        norm = float(np.linalg.norm(vec))
+        if not math.isfinite(norm) or norm <= 0.0:
+            return UNCOMPARABLE
+        normalized = (vec / norm).astype(VECTOR_DTYPE, copy=False)
+        if not np.isfinite(normalized).all():
+            return UNCOMPARABLE
+        return normalized.tobytes()
 
 
 def _model_slug(model_name: str) -> str:
@@ -228,31 +255,39 @@ class FastEmbedClient(EmbeddingClient):
         self._model_name = model_name
         self._cache_dir = cache_dir
         self._local_files_only = bool(local_files_only)
-        base_kwargs: dict[str, Any] = {"model_name": model_name}
-        if cache_dir:
-            base_kwargs["cache_dir"] = cache_dir
+        cache_key = (TextEmbedding, model_name, cache_dir or "")
 
-        try:
-            self._model = TextEmbedding(**base_kwargs, local_files_only=True)
-        except Exception as local_exc:  # noqa: BLE001 - 本地未缓存时按配置决定是否联网下载
-            if self._local_files_only:
-                raise RuntimeError(
-                    f"fastembed 本地缓存未命中且 local_files_only=True（model={model_name!r}）: {local_exc}"
-                ) from local_exc
-            try:
-                self._model = TextEmbedding(**base_kwargs, local_files_only=False)
-            except Exception as download_exc:  # noqa: BLE001
-                raise RuntimeError(
-                    f"fastembed 模型加载/下载失败（model={model_name!r}）: {download_exc}"
-                ) from download_exc
+        with _FASTEMBED_LOCK:
+            cached = _FASTEMBED_MODELS.get(cache_key)
+            if cached is None:
+                base_kwargs: dict[str, Any] = {"model_name": model_name}
+                if cache_dir:
+                    base_kwargs["cache_dir"] = cache_dir
 
-        probe = list(self._model.embed(["probe"]))
-        if not probe:
-            raise RuntimeError(f"fastembed 模型探针未返回向量（model={model_name!r}）")
-        probe_arr = np.asarray(probe[0], dtype=VECTOR_DTYPE).reshape(-1)
-        if probe_arr.size == 0:
-            raise RuntimeError(f"fastembed 模型返回空维度向量（model={model_name!r}）")
-        self._dim = int(probe_arr.size)
+                try:
+                    model = TextEmbedding(**base_kwargs, local_files_only=True)
+                except Exception as local_exc:  # noqa: BLE001 - 本地未缓存时按配置决定是否联网下载
+                    if self._local_files_only:
+                        raise RuntimeError(
+                            f"fastembed 本地缓存未命中且 local_files_only=True（model={model_name!r}）: {local_exc}"
+                        ) from local_exc
+                    try:
+                        model = TextEmbedding(**base_kwargs, local_files_only=False)
+                    except Exception as download_exc:  # noqa: BLE001
+                        raise RuntimeError(
+                            f"fastembed 模型加载/下载失败（model={model_name!r}）: {download_exc}"
+                        ) from download_exc
+
+                probe = list(model.embed(["probe"]))
+                if not probe:
+                    raise RuntimeError(f"fastembed 模型探针未返回向量（model={model_name!r}）")
+                probe_arr = np.asarray(probe[0], dtype=VECTOR_DTYPE).reshape(-1)
+                if probe_arr.size == 0:
+                    raise RuntimeError(f"fastembed 模型返回空维度向量（model={model_name!r}）")
+                cached = (model, int(probe_arr.size))
+                _FASTEMBED_MODELS[cache_key] = cached
+
+        self._model, self._dim = cached
         self.embedding_version = (
             f"v2-fastembed-{_model_slug(model_name)}-{NgramEmbedding.SEMANTIC_TEXT_EPOCH}"
         )
@@ -275,16 +310,25 @@ class FastEmbedClient(EmbeddingClient):
             return results
 
         vectors = list(self._model.embed(non_empty_texts))
-        for idx, raw_vec in zip(non_empty_indices, vectors, strict=False):
+        if len(vectors) != len(non_empty_texts):
+            raise RuntimeError(
+                f"fastembed 返回向量数量与输入不一致: expected={len(non_empty_texts)}, "
+                f"actual={len(vectors)}"
+            )
+        for idx, raw_vec in zip(non_empty_indices, vectors, strict=True):
             vec = np.asarray(raw_vec, dtype=VECTOR_DTYPE).reshape(-1)
             if vec.size != self._dim or not np.isfinite(vec).all():
                 results[idx] = UNCOMPARABLE
                 continue
             norm = float(np.linalg.norm(vec))
-            if norm <= 0.0:
+            if not math.isfinite(norm) or norm <= 0.0:
                 results[idx] = UNCOMPARABLE
                 continue
-            results[idx] = (vec / norm).astype(VECTOR_DTYPE).tobytes()
+            normalized = (vec / norm).astype(VECTOR_DTYPE, copy=False)
+            if not np.isfinite(normalized).all():
+                results[idx] = UNCOMPARABLE
+                continue
+            results[idx] = normalized.tobytes()
         return results
 
     def embed(self, text: str) -> bytes:
@@ -308,7 +352,10 @@ def comparable_embedding(
             (log or logger).debug(
                 "is_comparable() 签名不符（期望 is_comparable(bytes)->bool），退化本地判据"
             )
-    return data if any(data) else None
+    if len(data) % ITEM_SIZE != 0:
+        return None
+    vec = np.frombuffer(data, dtype=VECTOR_DTYPE)
+    return data if bool(np.isfinite(vec).all() and np.any(vec != 0.0)) else None
 
 
 def get_embedding_for_settings(

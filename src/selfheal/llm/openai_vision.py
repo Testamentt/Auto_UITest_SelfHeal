@@ -22,6 +22,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import logging
+import threading
 from typing import Any
 
 from selfheal.llm._exceptions import UnavailableError, classify_sdk_error
@@ -82,27 +83,35 @@ def shrink_image(image: bytes, max_bytes: int) -> tuple[bytes, str] | None:
     except ImportError:
         return None
     try:
-        with Image.open(BytesIO(image)) as img:
+        with contextlib.ExitStack() as stack:
+            img = stack.enter_context(Image.open(BytesIO(image)))
             if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
-                rgba = img.convert("RGBA")
-                bg = Image.new("RGB", rgba.size, (255, 255, 255))
-                bg.paste(rgba, mask=rgba.split()[3])
-                source = bg
+                with img.convert("RGBA") as rgba:
+                    bg = stack.enter_context(Image.new("RGB", rgba.size, (255, 255, 255)))
+                    bg.paste(rgba, mask=rgba.split()[3])
+                    source = bg
+            elif img.mode not in ("RGB", "L"):
+                source = stack.enter_context(img.convert("RGB"))
             else:
-                source = img.convert("RGB") if img.mode not in ("RGB", "L") else img
+                source = img
             smallest = len(image)
             for scale in _SCALE_LADDER:
-                target = source
-                if scale != 1.0:
-                    size = (max(1, int(source.width * scale)), max(1, int(source.height * scale)))
-                    target = source.resize(size)
-                for quality in _QUALITY_LADDER:
-                    buffer = BytesIO()
-                    target.save(buffer, format="JPEG", quality=quality, optimize=True)
-                    data = buffer.getvalue()
-                    if len(data) <= max_bytes:
-                        return data, "image/jpeg"
-                    smallest = min(smallest, len(data))
+                with contextlib.ExitStack() as step_stack:
+                    if scale != 1.0:
+                        size = (
+                            max(1, int(source.width * scale)),
+                            max(1, int(source.height * scale)),
+                        )
+                        target = step_stack.enter_context(source.resize(size))
+                    else:
+                        target = source
+                    for quality in _QUALITY_LADDER:
+                        buffer = BytesIO()
+                        target.save(buffer, format="JPEG", quality=quality, optimize=True)
+                        data = buffer.getvalue()
+                        if len(data) <= max_bytes:
+                            return data, "image/jpeg"
+                        smallest = min(smallest, len(data))
             # 阶梯穷举后仍超限：返回 None 让调用方走"原图 + 一次性 warning"的既有兜底。
             # 早期实现返回"最小但仍超限"的字节且不打日志，调用方误以为压缩成功，
             # 服务端按请求体上限 400 → 视觉策略永久"永不生效"（正是护栏要消灭的故障模式）。
@@ -146,28 +155,33 @@ class OpenAICompatibleVLM(VisionClient):
         self._max_image_bytes = max_image_bytes
         self._provider = provider
         self._client: Any | None = None
+        self._client_lock = threading.Lock()
         self._oversize_warned = False
         self._temperature_ignored_warned = False
 
     def _ensure_client(self) -> Any:
-        """惰性创建底层 OpenAI client；SDK 缺失时抛 UnavailableError。"""
+        """惰性创建底层 OpenAI client（双检锁线程安全）；SDK 缺失时抛 UnavailableError。"""
         if self._client is None:
-            try:
-                from openai import OpenAI  # 惰性导入：避免顶层强依赖
-            except ImportError as exc:
-                raise UnavailableError("未安装 openai 包，无法使用 VLM 能力") from exc
-            kwargs: dict[str, Any] = {
-                "api_key": self._api_key,
-                "timeout": self._timeout_s,
-                "max_retries": self._max_retries,  # 显式重试，不继承 SDK 默认值
-            }
-            if self._base_url:
-                kwargs["base_url"] = self._base_url
-            self._client = OpenAI(**kwargs)
+            with self._client_lock:
+                if self._client is None:
+                    try:
+                        from openai import OpenAI  # 惰性导入：避免顶层强依赖
+                    except ImportError as exc:
+                        raise UnavailableError("未安装 openai 包，无法使用 VLM 能力") from exc
+                    kwargs: dict[str, Any] = {
+                        "api_key": self._api_key,
+                        "timeout": self._timeout_s,
+                        "max_retries": self._max_retries,  # 显式重试，不继承 SDK 默认值
+                    }
+                    if self._base_url:
+                        kwargs["base_url"] = self._base_url
+                    self._client = OpenAI(**kwargs)
         return self._client
 
     def _prepare_image(self, image: bytes) -> tuple[bytes, str]:
-        """按护栏压缩截图；无法压缩且超限时记一次 warning 后原样返回。"""
+        """校验非空并按护栏压缩截图；无法压缩且超限时记一次 warning 后原样返回。"""
+        if not image:
+            raise ValueError("截图字节为空，无法进行视觉分析")
         if len(image) <= self._max_image_bytes:
             return image, detect_media_type(image)
         shrunk = shrink_image(image, self._max_image_bytes)
@@ -192,8 +206,8 @@ class OpenAICompatibleVLM(VisionClient):
         未支持的调用期参数显式抛 ``TypeError``（与文本侧同一约定）。
         """
         reject_unsupported_kwargs("OpenAICompatibleVLM.analyze_image", kwargs)
-        client = self._ensure_client()
         prepared, media_type = self._prepare_image(image)
+        client = self._ensure_client()
         b64 = base64.b64encode(prepared).decode("utf-8")
         payload: dict[str, Any] = {
             "model": self._model,
@@ -229,23 +243,30 @@ class OpenAICompatibleVLM(VisionClient):
             raise classify_sdk_error(
                 exc, provider=self._provider, model=self._model, base_url=self._base_url
             ) from exc
-        if not resp.choices:
+        choices = getattr(resp, "choices", None) if resp is not None else None
+        if not choices:
             raise UnavailableError("模型返回了空 choices")
-        choice = resp.choices[0]
+        choice = choices[0]
+        if choice is None:
+            raise UnavailableError("模型返回了空 choice")
         _check_truncation(choice, provider=self._provider, model=self._model)
-        content = choice.message.content
+        message = getattr(choice, "message", None)
+        if message is None:
+            raise UnavailableError("模型返回了空 message")
+        content = getattr(message, "content", None)
         if content is None:
             raise UnavailableError("模型返回了空内容")
         return _normalize_content(content)
 
     def close(self) -> None:
-        """幂等释放底层 client（与 OpenAICompatibleLLM 对齐——orchestrator.close()
-        的 _safe_close 对 VLM 不再是静默 no-op，httpx/openai 连接池随自愈收口释放）。"""
-        if self._client is not None:
+        """幂等释放底层 client（线程安全，与 OpenAICompatibleLLM 对齐）。"""
+        with self._client_lock:
+            client = self._client
+            self._client = None
+        if client is not None:
             # 释放失败不掩盖业务异常（suppress 等价于 try-except-pass）
             with contextlib.suppress(Exception):
-                self._client.close()
-            self._client = None
+                client.close()
 
 
 @register_vision("openai")
