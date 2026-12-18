@@ -17,7 +17,13 @@ from datetime import datetime, timezone
 from typing import Any
 
 from selfheal.agent.confidence import VECTOR_CALIBRATION_KEYS
-from selfheal.agent.context import FixProposal, HealingContext, HealOutcome, selector_exists
+from selfheal.agent.context import (
+    FixProposal,
+    HealingContext,
+    HealOutcome,
+    _supports_kwarg,
+    selector_exists,
+)
 from selfheal.agent.diagnose import Diagnoser
 from selfheal.collect.collector import (
     ElementClip,
@@ -87,6 +93,27 @@ def _is_strict_mode_failure(failure: FailureContext | None) -> bool:
 def _comparable_embedding(embedding, text: str) -> bytes | None:
     """把文本向量化为「可比较」的 bytes；不可比较 → None（委托 embedding.comparable_embedding）。"""
     return comparable_embedding(embedding, text, log=logger)
+
+
+def _same_case_identity(
+    context: HealingContext,
+    outcome: HealOutcome,
+    reused_case: CaseRef | None,
+) -> bool:
+    """判定本次修复与 L3 复用的知识库条目是否指向同一 4 元组唯一键。"""
+    if reused_case is None:
+        return False
+    return (
+        context.original_selector,
+        outcome.new_selector or "",
+        context.dom_fingerprint or None,
+        getattr(context, "frame_chain_key", "") or "",
+    ) == (
+        reused_case.original_selector,
+        reused_case.new_selector,
+        reused_case.dom_fingerprint or None,
+        reused_case.frame_chain or "",
+    )
 
 
 class PersistenceHandler:
@@ -253,7 +280,14 @@ class PersistenceHandler:
             pending_l1_after_clip=pending_l1_after_clip,
         )
         while len(self._reuse_refs) > self._REUSE_LIMIT:
-            self._reuse_refs.popitem(last=False)
+            evicted_id, evicted_entry = self._reuse_refs.popitem(last=False)
+            logger.warning(
+                "复用追踪队列超过上限 %d，已淘汰最旧记录（reuse_id=%s, source=%s, selector=%s）",
+                self._REUSE_LIMIT,
+                evicted_id,
+                evicted_entry.source,
+                evicted_entry.ref.new_selector,
+            )
         return reuse_id
 
     def _embedding_version_for(self, cal_key: str | None) -> str | None:
@@ -365,13 +399,16 @@ class PersistenceHandler:
                 raw_confidence=raw_score,
                 embedding_version=emb_ver,
             )
-            self.stage(context, outcome)  # 暂存，验证后由引擎 commit
-            if isinstance(proposal.reused_case, CaseRef) and proposal.reused_source:
+            reused_case = (
+                proposal.reused_case if isinstance(proposal.reused_case, CaseRef) else None
+            )
+            self.stage(context, outcome, reused_case=reused_case)  # 暂存，验证后由引擎 commit
+            if reused_case is not None and proposal.reused_source:
                 outcome.reuse_id = self._register_reuse(
                     context,
-                    proposal.reused_case,
+                    reused_case,
                     proposal.reused_source,
-                    bump_repair_key=proposal.reused_case.repair_key,
+                    bump_repair_key=reused_case.repair_key,
                 )
             return outcome
         # 策略链失败：候选不达标 / 定位器不可用 → 写人审建议（fix-proposals）
@@ -523,14 +560,22 @@ class PersistenceHandler:
             verified_revoked=revoked,
         )
 
-    def stage(self, context: HealingContext, outcome: HealOutcome) -> None:
+    def stage(
+        self,
+        context: HealingContext,
+        outcome: HealOutcome,
+        reused_case: CaseRef | None = None,
+    ) -> None:
         """暂存待验证的修复：动作前内存采集 After 局部图，设置 attempt_id 并入 pending（零写盘）。"""
         self._attempt_counter += 1
         outcome.attempt_id = f"heal-{self._attempt_counter}"
         after_clip = self._capture_after_clip(
             outcome.new_selector, frame_chain=getattr(context, "frame_chain_key", "")
         )
-        self._pending[outcome.attempt_id] = (outcome, context, after_clip)
+        if reused_case is not None:
+            self._pending[outcome.attempt_id] = (outcome, context, after_clip, reused_case)
+        else:
+            self._pending[outcome.attempt_id] = (outcome, context, after_clip)
         if len(self._pending) > self._PENDING_LIMIT:
             # 上限防膨胀（引擎失败不 commit 时丢弃最旧暂存）——丢弃要可见，不能静默
             dropped, *_ = self._pending.pop(next(iter(self._pending)))
@@ -557,15 +602,23 @@ class PersistenceHandler:
         payload = self._pending.get(attempt_id)
         if payload is None:
             return
-        if len(payload) == 3:
+        reused_case: CaseRef | None = None
+        if len(payload) == 4:
+            outcome, context, after_clip, reused_case = payload
+        elif len(payload) == 3:
             outcome, context, after_clip = payload
         else:
             outcome, context = payload
             after_clip = None
+        persist_kwargs: dict[str, Any] = {}
         if after_clip is not None:
-            self._persist(context, outcome, after_clip=after_clip)  # 内部不抛异常（失败记日志）
+            persist_kwargs["after_clip"] = after_clip
+        if reused_case is not None:
+            persist_kwargs["reused_case"] = reused_case
+        if persist_kwargs:
+            self._persist(context, outcome, **persist_kwargs)  # 内部不抛异常（失败记日志）
         else:
-            self._persist(context, outcome)  # 无 After 暂存图时保持 2 参数调用兼容外部替身
+            self._persist(context, outcome)  # 无附加参数时保持 2 参数调用兼容外部替身
         self._committed[attempt_id] = None
         # 幂等窗口有界，防长会话/长跑用例无界增长（只影响极旧的重复提交判定）
         while len(self._committed) > self._COMMITTED_LIMIT:
@@ -578,6 +631,7 @@ class PersistenceHandler:
         outcome: HealOutcome,
         *,
         after_clip: ElementClip | None = None,
+        reused_case: CaseRef | None = None,
     ) -> None:
         """修复成功后：写入知识库（供后续命中复用）+ 落盘取证 + 可选人审建议 + 审计。"""
         # 沉淀失败不影响已成功的自愈结果；但不能静默吞错，记 warning。
@@ -593,81 +647,97 @@ class PersistenceHandler:
             context.scene.screenshot, after_clip, context.scene.trace_path
         )
         try:
-            repair_key: str | None = None
-            embedding: bytes | None = None
-            embedding_version: str | None = None
-            element_context = context.element_context
-            if element_context is not None and not element_context.is_empty:
-                # L1 键写入不依赖 embedding；仅当有结构上下文（tag_path）时写键，
-                # 静态上下文（tag_path 为空）不产生键，防同页碰撞（与查询侧门控对称）。
-                if element_context.tag_path:
-                    repair_key = compute_repair_key(
-                        context.page_fingerprint, element_context.tag_path, frame_chain=fc_key
-                    )
-                if self._embedding is not None:
-                    # 文本为空 / 向量不可比较 → 不写 embedding（embedding=None +
-                    # embedding_version=None），避免零长/全零 BLOB 进库污染 L3 分桶。
-                    # **只用元素自身的语义字段**（semantic_text）：把兄弟文本/标签路径写进向量
-                    # 会让同页不同元素的余弦相似度逼近 1.0，L3 必然误命中（见 ElementContext）。
-                    embedding = _comparable_embedding(
-                        self._embedding, element_context.semantic_text
-                    )
-                    if embedding is None:
-                        logger.debug(
-                            "跳过 embedding 写入：查询文本为空或向量不可比较（repair_key=%s）",
-                            repair_key,
-                        )
-                    else:
-                        embedding_version = self._embedding.embedding_version
             locator_kind = (
                 context.locator_spec.kind
                 if context.locator_spec is not None
                 else outcome.locator_kind
             )
-            stored_conf = (
-                outcome.raw_confidence if outcome.raw_confidence is not None else outcome.confidence
-            )
-            self._knowledge.add_repair(
-                RepairCase(
-                    original_selector=context.original_selector,
-                    new_selector=outcome.new_selector or "",
-                    strategy=outcome.strategy or "",
-                    confidence=stored_conf,
-                    page_url=context.scene.url,
-                    dom_fingerprint=context.dom_fingerprint,
-                    page_fingerprint=context.page_fingerprint,
-                    repair_key=repair_key,
-                    # 元素自身的语义字段：L3 采纳前的身份护栏据此判断"是不是同一个控件"
-                    semantic_text=(element_context.semantic_text if element_context else None)
-                    or None,
-                    embedding=embedding,
-                    embedding_version=embedding_version,
-                    created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                    locator_kind=locator_kind,
-                    frame_chain=fc_key,
+            if _same_case_identity(context, outcome, reused_case):
+                # L3 复用命中同一 4 元组记录：跳过 add_repair() 防止覆写 repair_key 与清零 fail_count，
+                # 交由 confirm_reuse_success() 完成 bump_hit 与 -1 渐进衰减恢复。
+                logger.debug(
+                    "L3 复用命中同一知识库记录（selector=%s -> %s），跳过 add_repair 避免覆写状态",
+                    context.original_selector,
+                    outcome.new_selector,
                 )
-            )
+            else:
+                repair_key: str | None = None
+                embedding: bytes | None = None
+                embedding_version: str | None = None
+                element_context = context.element_context
+                if element_context is not None and not element_context.is_empty:
+                    # L1 键写入不依赖 embedding；仅当有结构上下文（tag_path）时写键，
+                    # 静态上下文（tag_path 为空）不产生键，防同页碰撞（与查询侧门控对称）。
+                    if element_context.tag_path:
+                        repair_key = compute_repair_key(
+                            context.page_fingerprint,
+                            element_context.tag_path,
+                            frame_chain=fc_key,
+                        )
+                    if self._embedding is not None:
+                        # 文本为空 / 向量不可比较 → 不写 embedding（embedding=None +
+                        # embedding_version=None），避免零长/全零 BLOB 进库污染 L3 分桶。
+                        # **只用元素自身的语义字段**（semantic_text）：把兄弟文本/标签路径写进向量
+                        # 会让同页不同元素的余弦相似度逼近 1.0，L3 必然误命中（见 ElementContext）。
+                        embedding = _comparable_embedding(
+                            self._embedding, element_context.semantic_text
+                        )
+                        if embedding is None:
+                            logger.debug(
+                                "跳过 embedding 写入：查询文本为空或向量不可比较（repair_key=%s）",
+                                repair_key,
+                            )
+                        else:
+                            embedding_version = self._embedding.embedding_version
+                stored_conf = (
+                    outcome.raw_confidence
+                    if outcome.raw_confidence is not None
+                    else outcome.confidence
+                )
+                self._knowledge.add_repair(
+                    RepairCase(
+                        original_selector=context.original_selector,
+                        new_selector=outcome.new_selector or "",
+                        strategy=outcome.strategy or "",
+                        confidence=stored_conf,
+                        page_url=context.scene.url,
+                        dom_fingerprint=context.dom_fingerprint,
+                        page_fingerprint=context.page_fingerprint,
+                        repair_key=repair_key,
+                        # 元素自身的语义字段：L3 采纳前的身份护栏据此判断"是不是同一个控件"
+                        semantic_text=(element_context.semantic_text if element_context else None)
+                        or None,
+                        embedding=embedding,
+                        embedding_version=embedding_version,
+                        created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                        locator_kind=locator_kind,
+                        frame_chain=fc_key,
+                    )
+                )
             # 修复写回代码的人审清单——生成「原→新」PR 化建议（不自动改库），供人确认后合入；
             # 显式从 context.locator_spec 透传定位规格，不写图片路径且严禁写 trace_path。
             if self._settings.healing.fix_proposals:
                 try:
                     from selfheal.reporting.fix_proposals import write_fix_proposal
 
-                    write_fix_proposal(
-                        original_selector=context.original_selector,
-                        new_selector=outcome.new_selector or "",
-                        strategy=outcome.strategy or "",
-                        confidence=outcome.confidence,
-                        page_url=context.scene.url,
-                        root_cause=outcome.root_cause,
-                        verified=verified,
-                        defined_at=context.defined_at,
-                        invoked_at=context.invoked_at,
-                        test_nodeid=context.test_nodeid,
-                        locator_kind=locator_kind,
-                        locator_spec=context.locator_spec,
-                        calibration_key=outcome.calibration_key,
-                    )
+                    proposal_kwargs: dict[str, Any] = {
+                        "original_selector": context.original_selector,
+                        "new_selector": outcome.new_selector or "",
+                        "strategy": outcome.strategy or "",
+                        "confidence": outcome.confidence,
+                        "page_url": context.scene.url,
+                        "root_cause": outcome.root_cause,
+                        "verified": verified,
+                        "defined_at": context.defined_at,
+                        "invoked_at": context.invoked_at,
+                        "test_nodeid": context.test_nodeid,
+                        "locator_kind": locator_kind,
+                        "locator_spec": context.locator_spec,
+                        "calibration_key": outcome.calibration_key,
+                    }
+                    if _supports_kwarg(write_fix_proposal, "frame_chain"):
+                        proposal_kwargs["frame_chain"] = fc_key
+                    write_fix_proposal(**proposal_kwargs)
                 except Exception:  # noqa: BLE001 - 建议写出失败不影响已成功的自愈
                     logger.warning("修复建议写出失败", exc_info=True)
         except Exception:  # noqa: BLE001 - 沉淀失败不影响已成功的自愈
@@ -788,20 +858,23 @@ class PersistenceHandler:
             from selfheal.reporting.fix_proposals import write_fix_proposal
 
             locator_kind = context.locator_spec.kind if context.locator_spec is not None else "css"
-            write_fix_proposal(
-                original_selector=context.original_selector,
-                new_selector=best.selector,
-                strategy=best.strategy,
-                confidence=best.confidence,
-                page_url=context.scene.url,
-                root_cause=root_cause,
-                verified=False,
-                defined_at=context.defined_at,
-                invoked_at=context.invoked_at,
-                test_nodeid=context.test_nodeid,
-                locator_kind=locator_kind,
-                locator_spec=context.locator_spec,
-                calibration_key=getattr(best, "calibration_key", None) or best.strategy,
-            )
+            proposal_kwargs: dict[str, Any] = {
+                "original_selector": context.original_selector,
+                "new_selector": best.selector,
+                "strategy": best.strategy,
+                "confidence": best.confidence,
+                "page_url": context.scene.url,
+                "root_cause": root_cause,
+                "verified": False,
+                "defined_at": context.defined_at,
+                "invoked_at": context.invoked_at,
+                "test_nodeid": context.test_nodeid,
+                "locator_kind": locator_kind,
+                "locator_spec": context.locator_spec,
+                "calibration_key": getattr(best, "calibration_key", None) or best.strategy,
+            }
+            if _supports_kwarg(write_fix_proposal, "frame_chain"):
+                proposal_kwargs["frame_chain"] = getattr(context, "frame_chain_key", "")
+            write_fix_proposal(**proposal_kwargs)
         except Exception:  # noqa: BLE001 - 建议写出失败不阻塞
             logger.warning("fix-proposal 建议写出失败", exc_info=True)

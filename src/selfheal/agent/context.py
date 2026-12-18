@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 from collections import OrderedDict
 from collections.abc import Collection, Sequence
@@ -121,16 +122,34 @@ def action_requires_actionability(action: str | None) -> bool:
     return action is not None and action not in _ACTIONS_WITHOUT_ACTIONABILITY
 
 
-def _probe_bool(probe: Any) -> bool:
+def _supports_kwarg(fn: Any, name: str) -> bool:
+    """检查目标可调用对象是否接受指定关键字参数（或 **kwargs），用于跨模块向后兼容演进。"""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    if name in sig.parameters:
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+
+
+def _probe_bool(probe: Any, *, timeout: int | None = None) -> bool:
     """调用可选的页面探测方法：方法不存在 → 视为通过；存在但抛异常/返回假 → 不通过。
 
     Playwright 的 `Locator` 一定实现 `is_visible` / `is_enabled`；无浏览器单测里的简易替身
     可能只实现 `count()`，此时按"可交互"处理（否则替身无法表达既有契约）。生产路径
     永远走真实探测——替身缺探测能力不等于生产缺。
+    当调用方传入 `timeout`（如 `is_enabled(timeout=500)`）时优先带短超时探测防 30s 挂起，
+    捕获 `TypeError` 后回退无参调用以兼容单测替身。
     """
     if not callable(probe):
         return True
     try:
+        if timeout is not None:
+            try:
+                return bool(probe(timeout=timeout))
+            except TypeError:
+                return bool(probe())
         return bool(probe())
     except Exception:  # noqa: BLE001 - 探测失败按"不可交互"处理（不阻断自愈主流程）
         return False
@@ -171,7 +190,7 @@ def selector_actionable(
         target = getattr(locator, "first", locator)
         if not _probe_bool(getattr(target, "is_visible", None)):
             return False
-        return _probe_bool(getattr(target, "is_enabled", None))
+        return _probe_bool(getattr(target, "is_enabled", None), timeout=500)
     except Exception:  # noqa: BLE001 - 探测失败按"不可交互"处理
         return False
 
@@ -202,11 +221,11 @@ class ContextAssembler:
             freeze_animations=replay_active,
         )
         # 失败上下文缓存（一次提取，知识库检索 / 沉淀复用，避免全量 DOM 解析多次）。
-        # 键 = (url, selector, dom_fingerprint, description)：同 URL 的 SPA 视图切换与不同描述均不串用；
+        # 键 = (url, frame_chain, selector, dom_fingerprint, description, spec_key)：同 URL 的 SPA 视图切换与不同规格均不串用；
         # OrderedDict 做 LRU 上限 _CONTEXT_CACHE_LIMIT，防长流程内存膨胀。
-        self._failure_context_cache: OrderedDict[tuple[str, str, str, str, str], ElementContext] = (
-            OrderedDict()
-        )
+        self._failure_context_cache: OrderedDict[
+            tuple[str, str, str, str, str, str], ElementContext
+        ] = OrderedDict()
         self._context_cache_limit = 256
 
     def close(self) -> None:
@@ -303,10 +322,15 @@ class ContextAssembler:
             if has_shadow
             else dom_fingerprint(scene.dom_snapshot)
         )
+        page_fp_kwargs: dict[str, Any] = {
+            "elements": scene.native_elements if has_shadow else None,
+        }
+        if _supports_kwarg(compute_page_fingerprint, "dom_fp"):
+            page_fp_kwargs["dom_fp"] = dom_fp or ""
         page_fp = compute_page_fingerprint(
             scene.url,
             scene.dom_snapshot,
-            elements=scene.native_elements if has_shadow else None,
+            **page_fp_kwargs,
         )
         return HealingContext(
             scene=scene,
@@ -316,7 +340,12 @@ class ContextAssembler:
             dom_fingerprint=dom_fp,
             page_fingerprint=page_fp,
             element_context=self._element_context(
-                scene, selector, description, dom_fp=dom_fp, frame_chain=fc
+                scene,
+                selector,
+                description,
+                dom_fp=dom_fp,
+                frame_chain=fc,
+                locator_spec=locator_spec,
             ),
             defined_at=defined_at,
             invoked_at=invoked_at,
@@ -343,6 +372,7 @@ class ContextAssembler:
         *,
         dom_fp: str | None = None,
         frame_chain: tuple[str, ...] = (),
+        locator_spec: LocatorSpec | None = None,
     ) -> ElementContext:
         """提取失败元素上下文；命中缓存直接复用并刷新 LRU（一次提取原则，避免重复 DOM 解析）。"""
         fp = (
@@ -350,32 +380,41 @@ class ContextAssembler:
             if dom_fp is not None
             else (dom_fingerprint(scene.dom_snapshot) if scene else None)
         )
-        fc_key = format_frame_chain(frame_chain)
-        key = (scene.url if scene else "", fc_key, selector, fp or "", description or "")
+        effective_fc = frame_chain or normalize_frame_chain(
+            getattr(scene, "frame_chain", "") if scene is not None else ""
+        )
+        fc_key = format_frame_chain(effective_fc)
+        spec_key = locator_spec.canonical_selector() if locator_spec is not None else ""
+        key = (scene.url if scene else "", fc_key, selector, fp or "", description or "", spec_key)
         cached = self._failure_context_cache.get(key)
         if cached is not None:
             self._failure_context_cache.move_to_end(key)
             return cached
         live_page = self._page
         scope = None
-        if frame_chain:
+        if effective_fc:
             if scene is not None and scene.dom_snapshot is None and scene.native_elements is None:
                 # 不可达 / 跨域 iframe：不触碰活体定位，直接落入 static 描述提取
                 live_page = None
             elif self._page is not None:
                 try:
                     sc = self._page
-                    for frame_sel in frame_chain:
+                    for frame_sel in effective_fc:
                         sc = sc.frame_locator(frame_sel)
                     scope = sc
                 except Exception:  # noqa: BLE001
                     live_page = None
+        extract_kwargs: dict[str, Any] = {"scope": scope}
+        if _supports_kwarg(extract_element_context, "spec"):
+            extract_kwargs["spec"] = locator_spec
+        if _supports_kwarg(extract_element_context, "frame_chain"):
+            extract_kwargs["frame_chain"] = effective_fc
         ctx = extract_element_context(
             live_page,
             scene.dom_snapshot if scene else None,
             selector,
             description,
-            scope=scope,
+            **extract_kwargs,
         )
         self._failure_context_cache[key] = ctx
         self._failure_context_cache.move_to_end(key)  # LRU：最近使用排到尾部

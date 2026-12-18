@@ -35,6 +35,7 @@ from selfheal.knowledge.base import KnowledgeBackend
 from selfheal.knowledge.factory import build_knowledge_store
 from selfheal.llm import get_embedding_for_settings
 from selfheal.llm.base import LLMClient, VisionClient
+from selfheal.llm.embedding import EmbeddingClient
 from selfheal.llm.factory import get_llm_for_settings, get_vision_for_settings
 from selfheal.reporting.hooks import HealingRecord, HealingReporter
 
@@ -82,6 +83,7 @@ class SelfHealOrchestrator:
         llm_client: LLMClient | None = None,
         vision_client: VisionClient | None = None,
         trace_active: TraceActiveProvider | None = None,
+        embedding: EmbeddingClient | None = None,
     ):
         self._page = page
         self._settings = settings
@@ -112,8 +114,10 @@ class SelfHealOrchestrator:
                 else get_vision_for_settings(settings, stats=self._reporter.stats)
             )
             self._owns_vision = vision_client is None
-            # Embedding 可用才构建；不可用则 None（L1/L3 语义检索被跳过，零回归）
-            self._embedding = get_embedding_for_settings(settings)
+            # Embedding 可用才构建；支持外部注入（便于单测与自定义向量后端），未注入时按配置构建
+            self._embedding = (
+                embedding if embedding is not None else get_embedding_for_settings(settings)
+            )
             # 规则式诊断：零成本恒跑，为成功路径提供根因归因（不触发 LLM，省 Token）
             rule_diagnoser = Diagnoser()
             # LLM 诊断：仅失败/低置信路径触发；client 包计数代理（诊断调用计入成本统计）
@@ -223,7 +227,9 @@ class SelfHealOrchestrator:
                 )
             proposal = self._fix_gen.generate(context, failure, use_knowledge, action=action)
             outcome = self._persister.resolve(context, proposal)
-            if not outcome.success and outcome.root_cause != "dry_run":
+            # 非豁免且非 dry_run 的任意轮次均缓存失败现场，供末轮重试超时后 record_escalation 补齐 Before 截图与 Trace；
+            # 若后续重试成功，commit_pending / confirm_reuse_success 会立即清零，绝不串图。
+            if not context.excluded and outcome.root_cause != "dry_run":
                 self._last_failure_evidence = (context.scene.screenshot, context.scene.trace_path)
             return outcome
         except Exception:
@@ -232,6 +238,7 @@ class SelfHealOrchestrator:
 
     def commit_pending(self, attempt_id: str) -> None:
         """验证成功后沉淀知识 + 审计（委托 PersistenceHandler；幂等防重复提交）。"""
+        self._last_failure_evidence = None
         self._persister.commit_pending(attempt_id)
 
     def record_escalation(
@@ -282,6 +289,7 @@ class SelfHealOrchestrator:
 
     def confirm_reuse_success(self, reuse_id: str | None) -> None:
         """复用重试成功回执：正向衰减 fail_count（委托 PersistenceHandler；幂等）。"""
+        self._last_failure_evidence = None
         self._persister.confirm_reuse_success(reuse_id)
 
     def report_reuse_failure(

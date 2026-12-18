@@ -12,13 +12,19 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from dataclasses import replace
 
 from selfheal.agent.confidence import (
     KEY_KNOWLEDGE_L1,
     KEY_KNOWLEDGE_LEGACY,
+    KEY_SEMANTIC_L3,
+    KEY_SEMANTIC_L25,
+    KEY_SEMANTIC_LLM,
+    KEY_VISUAL,
+    STRATEGY_TO_CAL_KEYS,
     apply_bucket_calibration,
-    strategy_has_calibrated_bucket,
+    is_bucket_calibrated,
 )
 from selfheal.agent.context import (
     FixProposal,
@@ -28,7 +34,7 @@ from selfheal.agent.context import (
     selector_actionable,
     selector_exists,
 )
-from selfheal.agent.strategies import SemanticStrategy, VisualStrategy
+from selfheal.agent.strategies import HeuristicStrategy, SemanticStrategy, VisualStrategy
 from selfheal.agent.strategies.base import RepairCandidate
 from selfheal.agent.strategies.semantic import L3Thresholds
 from selfheal.config import Settings
@@ -81,33 +87,26 @@ def counting_proxy(client, key: str, stats: dict):
     if client is None:
         return None
 
-    def _bump() -> None:
-        stats[key] = stats.get(key, 0) + 1
+    def _call(fn, *args, **kwargs):
+        circuit_open = False
+        try:
+            return fn(*args, **kwargs)
+        except CircuitOpenError:
+            circuit_open = True
+            raise  # 熔断短路：无真实请求发出，不计数
+        finally:
+            if not circuit_open:
+                stats[key] = stats.get(key, 0) + 1
 
     class _CountingProxy:
         def chat(self, messages, **kwargs):
-            try:
-                result = client.chat(messages, **kwargs)
-            except CircuitOpenError:
-                raise  # 熔断短路：无真实请求发出，不计数
-            _bump()
-            return result
+            return _call(client.chat, messages, **kwargs)
 
         def analyze_image(self, image, prompt, **kwargs):
-            try:
-                result = client.analyze_image(image, prompt, **kwargs)
-            except CircuitOpenError:
-                raise
-            _bump()
-            return result
+            return _call(client.analyze_image, image, prompt, **kwargs)
 
         def complete(self, prompt, **kwargs):
-            try:
-                result = client.complete(prompt, **kwargs)
-            except CircuitOpenError:
-                raise
-            _bump()
-            return result
+            return _call(client.complete, prompt, **kwargs)
 
     return _CountingProxy()
 
@@ -171,9 +170,19 @@ class FixGenerator:
             assert best is not None
             # 低置信度成功（[threshold, llm_diagnose_threshold)）也补 LLM 归因，
             # 丰富审计与人审清单；高置信成功直接用规则归因，省一次 LLM 调用。
+            # 未校准候选按 raw_confidence 比较，避免因 uncalibrated_prob_cap 封顶而白触发 LLMDiagnoser。
+            diag_score = (
+                best.confidence
+                if getattr(best, "is_calibrated", False)
+                else (
+                    best.raw_confidence
+                    if getattr(best, "raw_confidence", None) is not None
+                    else best.confidence
+                )
+            )
             if (
                 self._llm_diagnoser is not None
-                and best.confidence < self._settings.healing.llm_diagnose_threshold
+                and diag_score < self._settings.healing.llm_diagnose_threshold
             ):
                 root_cause = self._llm_diagnoser.diagnose(
                     context.scene, context.original_selector, failure
@@ -363,14 +372,27 @@ class FixGenerator:
                     list(self._strategy_registry),
                 )
                 continue
+            strategy = None
             candidate = None
             try:
-                candidate = self._build_strategy(
-                    strategy_cls, context, use_knowledge=use_knowledge
-                ).repair(context.scene, context.original_selector, context.description)
+                strategy = self._build_strategy(strategy_cls, context, use_knowledge=use_knowledge)
+                candidate = strategy.repair(
+                    context.scene, context.original_selector, context.description
+                )
             except Exception:  # noqa: BLE001 - 单个策略内部异常（数据/embedding 等）不中断策略链
                 logger.warning("策略 %s 执行异常，已跳过（继续后续策略）", name, exc_info=True)
             if candidate is None:
+                strat_rejected = getattr(strategy, "last_rejected", None)
+                if isinstance(strat_rejected, RepairCandidate):
+                    if strat_rejected.strategy != name:
+                        strat_rejected = replace(
+                            strat_rejected,
+                            strategy=name,
+                            calibration_key=strat_rejected.calibration_key or name,
+                        )
+                    elif strat_rejected.calibration_key is None:
+                        strat_rejected = replace(strat_rejected, calibration_key=name)
+                    rejected = _better_rejected(rejected, strat_rejected)
                 continue
             # 候选来源策略以**调度键**为准：阈值过滤与后续路由都按同一个键算，
             # 避免插件策略注册名与自报 strategy 不一致时"过滤用 A 阈值、路由按 B 判"的自相矛盾。
@@ -525,9 +547,11 @@ class FixGenerator:
                     uncal_best, uncal_best_actionable = uncal_cand, actionable
                 elif raw_conf == uncal_best_raw and actionable and not uncal_best_actionable:
                     uncal_best, uncal_best_actionable = uncal_cand, True
-                downstream_has_calibrated = any(
-                    strategy_has_calibrated_bucket(nxt, cal_cfg, embedding_version=emb_ver)
-                    for nxt in strategy_order[idx + 1 :]
+                downstream_has_calibrated = self._downstream_has_calibrated(
+                    strategy_order[idx + 1 :],
+                    context,
+                    use_knowledge=use_knowledge,
+                    emb_ver=emb_ver,
                 )
                 if (
                     best is None
@@ -563,6 +587,63 @@ class FixGenerator:
             )
         return best, rejected
 
+    def _runnable_cal_keys(
+        self,
+        strategy_name: str,
+        context: HealingContext,
+        *,
+        use_knowledge: bool,
+    ) -> tuple[str, ...]:
+        """返回策略在当前运行上下文中实际可执行的校准子键（跳过缺客户端/缺向量/禁用子段）。"""
+        strategy_cls = self._strategy_registry.get(strategy_name)
+        if strategy_cls is None:
+            return ()
+        if isinstance(strategy_cls, type) and issubclass(strategy_cls, VisualStrategy):
+            if (
+                self._vision_client is None
+                or not context.description
+                or not context.scene.screenshot
+            ):
+                return ()
+            return (KEY_VISUAL,)
+        if isinstance(strategy_cls, type) and issubclass(strategy_cls, SemanticStrategy):
+            keys: list[str] = []
+            if (
+                use_knowledge
+                and self._knowledge is not None
+                and self._embedding is not None
+                and context.element_context is not None
+                and not context.element_context.is_empty
+            ):
+                keys.append(KEY_SEMANTIC_L3)
+            if (
+                self._settings.healing.zero_shot_semantic.enabled
+                and self._embedding is not None
+                and getattr(self._embedding, "is_semantic", False)
+                and bool((context.description or "").strip())
+            ):
+                keys.append(KEY_SEMANTIC_L25)
+            if self._llm_client is not None and bool(context.description):
+                keys.append(KEY_SEMANTIC_LLM)
+            return tuple(keys)
+        return STRATEGY_TO_CAL_KEYS.get(strategy_name, (strategy_name,))
+
+    def _downstream_has_calibrated(
+        self,
+        remaining_strategies: Sequence[str],
+        context: HealingContext,
+        *,
+        use_knowledge: bool,
+        emb_ver: str,
+    ) -> bool:
+        """判定下游**实际可运行**的策略子段是否持有有效已校准桶，避免不可运行策略抑制上游早接受。"""
+        cal_cfg = self._settings.healing.calibration
+        for nxt in remaining_strategies:
+            for key in self._runnable_cal_keys(nxt, context, use_knowledge=use_knowledge):
+                if is_bucket_calibrated(key, cal_cfg, embedding_version=emb_ver):
+                    return True
+        return False
+
     def _build_strategy(self, strategy_cls, context: HealingContext, *, use_knowledge: bool = True):
         """实例化策略；语义/视觉策略透传（计数代理包裹的）LLM/VLM client。
 
@@ -570,6 +651,20 @@ class FixGenerator:
         L3 阈值由 `settings.knowledge.semantic` 注入（可按被测系统标定，不必发版）。
         client 包一层计数代理，真实 LLM/VLM 调用计入 reporter.stats。
         """
+        fc_chain = getattr(context, "frame_chain", ())
+        live_validator = (
+            (lambda sel: selector_exists(self._page, sel, frame_chain=fc_chain))
+            if self._page is not None
+            else None
+        )
+        if isinstance(strategy_cls, type) and issubclass(strategy_cls, HeuristicStrategy):
+            try:
+                return strategy_cls(
+                    excluded_selectors=context.excluded_selectors,
+                    selector_validator=live_validator,
+                )
+            except TypeError:
+                return strategy_cls(excluded_selectors=context.excluded_selectors)
         if isinstance(strategy_cls, type) and issubclass(strategy_cls, SemanticStrategy):
             # use_knowledge=False 时同步跳过 L3；dry_run=True 下 L3 仍可只读提案（零 bump_hit、
             # 零 _reuse_refs、零 review_writer 落盘，由 PersistenceHandler 截断为 root_cause="dry_run"）。
@@ -587,13 +682,14 @@ class FixGenerator:
                 zero_shot_cfg=self._settings.healing.zero_shot_semantic,  # L2.5 零样本配置
                 excluded_selectors=context.excluded_selectors,  # 跨轮去重
                 selector_validator=lambda sel: selector_exists(
-                    self._page, sel, frame_chain=getattr(context, "frame_chain", ())
+                    self._page, sel, frame_chain=fc_chain
                 ),  # 显式唯一性校验注入（含帧链）
             )
         if isinstance(strategy_cls, type) and issubclass(strategy_cls, VisualStrategy):
             return strategy_cls(
                 client=self._counting_client(self._vision_client, "vlm_calls"),
                 excluded_selectors=context.excluded_selectors,
+                selector_validator=live_validator,
             )
         try:
             return strategy_cls(excluded_selectors=context.excluded_selectors)
@@ -612,13 +708,6 @@ class FixGenerator:
     def _counting_client(self, client, key: str):
         """计数代理（委托模块级 counting_proxy，与 orchestrator 共享同一实现）。"""
         return counting_proxy(client, key, self._reporter.stats)
-
-    def _bump_hit(self, case) -> None:
-        """L1 命中递增（热度 / 衰减用）；失败不阻塞硬短路。"""
-        try:
-            self._knowledge.bump_hit(case.repair_key)
-        except Exception:  # noqa: BLE001 - 命中计数失败不阻塞
-            logger.warning("知识命中计数失败", exc_info=True)
 
     def _bump_diag_count(self) -> None:
         """验证计数器：记录 LLM 诊断触发次数（事后核对触发频率与降频效果）。"""

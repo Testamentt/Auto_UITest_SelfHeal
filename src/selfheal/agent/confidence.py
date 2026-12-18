@@ -55,9 +55,6 @@ CALIBRATION_KEYS: frozenset[str] = frozenset(
     }
 )
 
-# 自报型策略键集合：LLM/VLM 自报置信度系统性偏高，收缩仅作用于这些键（L3 相似度非自报，不收缩）
-_SELF_REPORTED = frozenset({KEY_SEMANTIC_LLM})
-
 # 阶段 5：强依赖向量分布的策略键，校准分桶必须绑定非空 embedding_version
 VECTOR_CALIBRATION_KEYS: frozenset[str] = frozenset({KEY_SEMANTIC_L25, KEY_SEMANTIC_L3})
 
@@ -205,6 +202,8 @@ def apply_bucket_calibration(
       返回 `(min(raw, uncalibrated_prob_cap), False)`；
     - 匹配有效已校准桶：按 `temperature` / `platt` / `isotonic` / `identity` 映射并返回 `True`。
     """
+    if isinstance(raw, bool):
+        return 0.0, False
     try:
         numeric = float(raw)
     except (TypeError, ValueError):
