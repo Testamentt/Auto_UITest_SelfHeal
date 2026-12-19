@@ -18,19 +18,30 @@ from __future__ import annotations
 
 import logging
 from collections import OrderedDict
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from selfheal.agent.strategies.base import RepairCandidate
-from selfheal.collect.collector import Scene, SceneCollector
+from selfheal.collect.collector import ElementClip, Scene, SceneCollector, capture_element_clip
 from selfheal.config import Settings
-from selfheal.contracts import HealOutcome, TraceActiveProvider
+from selfheal.contracts import (
+    CallSite,
+    HealOutcome,
+    LocatorSpec,
+    TraceActiveProvider,
+    format_frame_chain,
+    normalize_frame_chain,
+    resolve_playwright_locator,
+)
 from selfheal.dom import (
     ElementContext,
     compute_page_fingerprint,
     dom_fingerprint,
+    dom_fingerprint_from_elements,
     extract_element_context,
 )
+from selfheal.llm.replay import resolve_replay_config
 
 if TYPE_CHECKING:  # 仅类型检查时导入，避免运行期强依赖 playwright
     from playwright.sync_api import Page
@@ -63,6 +74,19 @@ class HealingContext:
     page_fingerprint: str
     excluded: bool = False  # 高风险页豁免命中
     element_context: ElementContext | None = None
+    defined_at: CallSite | None = None
+    invoked_at: CallSite | None = None
+    test_nodeid: str | None = None
+    locator_spec: LocatorSpec | None = None
+    # 阶段 3：单次动作跨轮已失败的定位器集合（防首轮复用失败后次轮重复撞同一条记录）
+    excluded_selectors: frozenset[str] = frozenset()
+    # 阶段 5：跨 iframe 帧链元组（主 frame 为 ()；与同帧 LocatorSpec.chain 正交）
+    frame_chain: tuple[str, ...] = ()
+
+    @property
+    def frame_chain_key(self) -> str:
+        """规范化帧链键（主 frame 为 ""；非空为 "frame:<sel1> >> frame:<sel2>"）。"""
+        return format_frame_chain(self.frame_chain)
 
 
 @dataclass
@@ -77,6 +101,9 @@ class FixProposal:
     best: RepairCandidate | None = None
     root_cause: str | None = None
     rejected: RepairCandidate | None = None
+    # 阶段 3：L1/legacy 或 L3 知识复用来源（透传给 PersistenceHandler 登记 reuse_id）
+    reused_case: Any = None
+    reused_source: str | None = None
 
 
 # 少数动作在 Playwright 里**不要求元素可见**：标准上传写法就是隐藏 `<input type=file>`，
@@ -109,38 +136,35 @@ def _probe_bool(probe: Any) -> bool:
         return False
 
 
-def selector_exists(page: Any, selector: str) -> bool:
-    """校验选择器是否**唯一命中**（`count() == 1`）——候选可用性的硬底线（strict mode 安全）。
-
-    只判 `count() > 0` 不够：两个同名按钮时启发式产出的 `text="提交"` 会被
-    当成"可用的修复"采纳，重试 `click()` 抛 Playwright strict-mode violation（**非 TimeoutError**，
-    不触发自愈，直接冒泡成另一个异常），脏案例还会经 stage → commit 落库供后续复用——能骗过
-    存在性检查的假修复就是知识库污染源。
-
-    可交互性**不在这里判**：它取决于动作（`set_input_files` 对隐藏 input 同样可用）且
-    Playwright 会自动等待，硬拒会把"暂不可见但稍后可见"的元素与隐藏上传框一起误杀；
-    需要时用 `selector_actionable()`（作早接受门槛与同分 tie-break 信号，见 fix_generator）。
-    - 无 page → 视为唯一可用（纯逻辑单测与知识查询不持有页面的既有契约）。
-    - 页面变化 / 定位器解析失败 → 按不可用处理（失败安全，不阻断自愈主流程）。
-    """
+def selector_exists(
+    page: Any,
+    selector: str,
+    *,
+    spec: LocatorSpec | None = None,
+    frame_chain: Sequence[str] | str = (),
+) -> bool:
+    """校验选择器是否**唯一命中**（`count() == 1`）——候选可用性的硬底线（strict mode 安全，支持跨 iframe）。"""
     if page is None:
         return True
     try:
-        return page.locator(selector).count() == 1
+        return (
+            resolve_playwright_locator(page, selector, spec, frame_chain=frame_chain).count() == 1
+        )
     except Exception:  # noqa: BLE001 - 页面/定位器不可用按"不可用"处理
         return False
 
 
-def selector_actionable(page: Any, selector: str) -> bool:
-    """命中元素**当前是否可交互**（visible 且 enabled）——早接受门槛 / 同分 tie-break 信号，不淘汰候选。
-
-    - 先判唯一命中：多命中时 `is_visible()` 自身也会抛 strict-mode violation；
-    - 无 page / 简易替身缺探测方法 → 视为可交互（见 `_probe_bool` 契约）。
-    """
+def selector_actionable(
+    page: Any,
+    selector: str,
+    *,
+    frame_chain: Sequence[str] | str = (),
+) -> bool:
+    """命中元素**当前是否可交互**（visible 且 enabled）——早接受门槛 / 同分 tie-break 信号，支持跨 iframe。"""
     if page is None:
         return True
     try:
-        locator = page.locator(selector)
+        locator = resolve_playwright_locator(page, selector, frame_chain=frame_chain)
         if locator.count() != 1:
             return False
         # `.first` 取唯一命中元素；简易替身没有该属性时用 locator 自身（此时语义已足够）
@@ -169,13 +193,20 @@ class ContextAssembler:
         self._settings = settings
         # 现场内联 trace：录制状态由外层显式注入（provider 读取 CLI 覆盖 / 配置），
         # 未注入（None）时才由采集器回退 tracing.stop() 异常探测（Playwright 版本相关的旧行为）。
+        replay_active = resolve_replay_config(settings.replay).mode != "off"
         self._collector = SceneCollector(
-            page, settings.browser.trace_dir, trace_active=trace_active
+            page,
+            settings.browser.trace_dir,
+            trace_active=trace_active,
+            screenshot_mask_selectors=settings.browser.screenshot_mask_selectors,
+            freeze_animations=replay_active,
         )
         # 失败上下文缓存（一次提取，知识库检索 / 沉淀复用，避免全量 DOM 解析多次）。
-        # 键 = (url, selector)：SPA 多页面流程同 selector 不同元素不误用；
+        # 键 = (url, selector, dom_fingerprint, description)：同 URL 的 SPA 视图切换与不同描述均不串用；
         # OrderedDict 做 LRU 上限 _CONTEXT_CACHE_LIMIT，防长流程内存膨胀。
-        self._failure_context_cache: OrderedDict[tuple[str, str], ElementContext] = OrderedDict()
+        self._failure_context_cache: OrderedDict[tuple[str, str, str, str, str], ElementContext] = (
+            OrderedDict()
+        )
         self._context_cache_limit = 256
 
     def close(self) -> None:
@@ -187,17 +218,87 @@ class ContextAssembler:
         """
         self._collector.detach()
 
-    def assemble(self, selector: str, description: str | None = None) -> HealingContext:
+    def network_error_cursor(self) -> int:
+        """委托采集器返回独立网络错误流游标（供重试失败窗口增量判定）。"""
+        return self._collector.network_error_cursor()
+
+    def network_errors_since(self, cursor: int) -> list[dict]:
+        """委托采集器返回游标之后新增的网络错误条目。"""
+        return self._collector.network_errors_since(cursor)
+
+    def capture_dom(self, frame_chain: Sequence[str] | str = ()) -> str | None:
+        """轻量采集当前页面或目标 iframe DOM（不触发截图与 inline trace）。"""
+        if frame_chain:
+            return self._collector.capture_dom(frame_chain=frame_chain)
+        return self._collector.capture_dom()
+
+    def capture_url(self) -> str:
+        """轻量采集当前页面 URL。"""
+        return self._collector.capture_url()
+
+    def capture_after_clip(
+        self,
+        selector: str,
+        *,
+        spec: LocatorSpec | None = None,
+        frame_chain: Sequence[str] | str = (),
+    ) -> ElementClip | None:
+        """动作前采集命中目标的干净局部图（零 DOM 副作用，复用 browser.screenshot_mask_selectors，支持跨 iframe）。"""
+        if not self._settings.browser.evidence_screenshots:
+            return None
+        return capture_element_clip(
+            self._page,
+            selector,
+            spec=spec,
+            frame_chain=frame_chain,
+            mask_selectors=self._settings.browser.screenshot_mask_selectors,
+        )
+
+    def assemble(
+        self,
+        selector: str,
+        description: str | None = None,
+        *,
+        defined_at: CallSite | None = None,
+        invoked_at: CallSite | None = None,
+        test_nodeid: str | None = None,
+        locator_spec: LocatorSpec | None = None,
+        excluded_selectors: Collection[str] | None = None,
+        frame_chain: Sequence[str] | str = (),
+    ) -> HealingContext:
         """采集当前现场并组装上下文；excluded 标记高风险页豁免命中。"""
-        scene = self._collector.capture()
+        fc = normalize_frame_chain(frame_chain)
+        scene = self._collector.capture(frame_chain=fc) if fc else self._collector.capture()
+        has_shadow = bool(
+            scene.native_elements
+            and any(getattr(el, "in_shadow", False) for el in scene.native_elements)
+        )
+        dom_fp = (
+            dom_fingerprint_from_elements(scene.native_elements)
+            if has_shadow
+            else dom_fingerprint(scene.dom_snapshot)
+        )
+        page_fp = compute_page_fingerprint(
+            scene.url,
+            scene.dom_snapshot,
+            elements=scene.native_elements if has_shadow else None,
+        )
         return HealingContext(
             scene=scene,
             original_selector=selector,
             description=description,
             excluded=self._is_excluded(scene.url),
-            dom_fingerprint=dom_fingerprint(scene.dom_snapshot),
-            page_fingerprint=compute_page_fingerprint(scene.url, scene.dom_snapshot),
-            element_context=self._element_context(scene, selector, description),
+            dom_fingerprint=dom_fp,
+            page_fingerprint=page_fp,
+            element_context=self._element_context(
+                scene, selector, description, dom_fp=dom_fp, frame_chain=fc
+            ),
+            defined_at=defined_at,
+            invoked_at=invoked_at,
+            test_nodeid=test_nodeid,
+            locator_spec=locator_spec,
+            excluded_selectors=frozenset(s for s in (excluded_selectors or ()) if s),
+            frame_chain=fc,
         )
 
     def _is_excluded(self, url: str) -> bool:
@@ -210,18 +311,46 @@ class ContextAssembler:
         return any(fnmatch.fnmatch(url, p) for p in patterns)
 
     def _element_context(
-        self, scene: Scene, selector: str, description: str | None
+        self,
+        scene: Scene,
+        selector: str,
+        description: str | None,
+        *,
+        dom_fp: str | None = None,
+        frame_chain: tuple[str, ...] = (),
     ) -> ElementContext:
-        """提取失败元素上下文；命中缓存直接复用（一次提取原则，避免重复 DOM 解析）。
-
-        键含 URL：同 selector 在不同页面（SPA 多流程）不误用旧上下文。
-        """
-        key = (scene.url, selector)
+        """提取失败元素上下文；命中缓存直接复用并刷新 LRU（一次提取原则，避免重复 DOM 解析）。"""
+        fp = (
+            dom_fp
+            if dom_fp is not None
+            else (dom_fingerprint(scene.dom_snapshot) if scene else None)
+        )
+        fc_key = format_frame_chain(frame_chain)
+        key = (scene.url if scene else "", fc_key, selector, fp or "", description or "")
         cached = self._failure_context_cache.get(key)
         if cached is not None:
+            self._failure_context_cache.move_to_end(key)
             return cached
+        live_page = self._page
+        scope = None
+        if frame_chain:
+            if scene is not None and scene.dom_snapshot is None and scene.native_elements is None:
+                # 不可达 / 跨域 iframe：不触碰活体定位，直接落入 static 描述提取
+                live_page = None
+            elif self._page is not None:
+                try:
+                    sc = self._page
+                    for frame_sel in frame_chain:
+                        sc = sc.frame_locator(frame_sel)
+                    scope = sc
+                except Exception:  # noqa: BLE001
+                    live_page = None
         ctx = extract_element_context(
-            self._page, scene.dom_snapshot if scene else None, selector, description
+            live_page,
+            scene.dom_snapshot if scene else None,
+            selector,
+            description,
+            scope=scope,
         )
         self._failure_context_cache[key] = ctx
         self._failure_context_cache.move_to_end(key)  # LRU：最近使用排到尾部

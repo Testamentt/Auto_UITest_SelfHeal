@@ -132,7 +132,8 @@ def _demo(db_path: str) -> None:
             page_url=DEMO_URL,
             page_fingerprint=page_fp,
             repair_key=compute_repair_key(page_fp, "html>body>div>button"),
-            embedding=NgramEmbedding().embed(seed_ctx.query_text),
+            semantic_text=seed_ctx.semantic_text,
+            embedding=NgramEmbedding().embed(seed_ctx.semantic_text),
             embedding_version=NgramEmbedding().embedding_version,  # 动态取版本（含 dim）
             created_at=datetime.now(timezone.utc).isoformat(),  # 新鲜窗口 → sim>0.80 自动采纳
         )
@@ -151,7 +152,7 @@ def _demo(db_path: str) -> None:
         print(
             f"  → L3 命中：新定位器 = {cand.selector}  策略 = {cand.strategy}  置信度(sim) = {cand.confidence:.3f}"
         )
-        print("  （L3 依据文本+兄弟+标签路径的语义相似复用历史修复，无需启发式/LLM 重新定位）")
+        print("  （L3 依据元素自身语义字段的相似性复用历史修复，无需启发式/LLM 重新定位）")
     finally:
         # 关闭 SQLite 连接（Windows 下不关会锁文件，导致临时库无法清理）
         orch1._knowledge.close()

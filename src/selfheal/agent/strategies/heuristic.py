@@ -25,6 +25,7 @@ from selfheal.dom import (
     Element,
     build_stable_selector,
     interactive_candidates,
+    is_native_control,
     parse_interactive_elements,  # score_selector（视觉段静态交叉校验）专用
 )
 
@@ -34,10 +35,11 @@ from selfheal.dom import (
 # 调整任一处分词时需评估另一处（两处重复定义，勿漂移）。
 _TOKEN_RE = re.compile(r"[A-Za-z0-9]+|[一-鿿]+")
 # 参与打分的字段（仅用于可读性，实际计分见 _score）
-_FIELDS = ("data-testid", "id", "aria-label", "text", "name", "placeholder")
+_FIELDS = ("data-testid", "id", "aria-label", "accessible_name", "text", "name", "placeholder")
 
 _CONTAIN_BASE = 0.85  # 描述与文本互为子串的基础置信度
 _TOKEN_CAP = 0.80  # 纯词元匹配的置信度上限
+_MIN_CONTAIN_LEN = 2  # 单字符非全等子串（如 "x" 落在 "next page"）不构成强信号
 
 
 def _tokenize(text: str | None) -> set[str]:
@@ -52,6 +54,8 @@ def score_selector(
     selector: str,
     original_selector: str,
     description: str | None,
+    *,
+    elements: list[Element] | None = None,
 ) -> float:
     """跨策略一致性校验：给一个已生成的稳定定位器算一次 L2 启发式分数（0~1）。
 
@@ -59,25 +63,44 @@ def score_selector(
     「原选择器 + 描述」的意图严重偏离，应降权/拒绝（防静默误修、置信度自报虚高）。
     反查不到该 selector → 返回 0.0（保守拒绝）。
     """
-    if not dom_snapshot:
+    candidates = elements if elements is not None else parse_interactive_elements(dom_snapshot)
+    if not candidates:
         return 0.0
     intent_tokens = _tokenize(original_selector) | _tokenize(description)
     best = 0.0
-    for el in parse_interactive_elements(dom_snapshot):
+    for el in candidates:
         if build_stable_selector(el) == selector:
             best = max(best, _score(el, intent_tokens, description))
     return best
 
 
+def _strong_contain(val_norm: str, desc_norm: str) -> bool:
+    """判断候选取值与意图描述是否存在强包含关系（单字仅整串相等，ASCII 短词按词边界匹配）。"""
+    if val_norm == desc_norm:
+        return True
+    for needle, haystack in ((val_norm, desc_norm), (desc_norm, val_norm)):
+        if len(needle) < _MIN_CONTAIN_LEN:
+            continue
+        if needle.isascii():
+            if re.search(rf"(?<![a-z0-9]){re.escape(needle)}(?![a-z0-9])", haystack) is not None:
+                return True
+        elif needle in haystack:
+            return True
+    return False
+
+
 def _score(el: Element, intent_tokens: set[str], description: str | None) -> float:
     """计算候选元素与意图的相似度，归一化到 [0, 1]。"""
-    # 1) 强信号：描述与候选文本/aria-label 互为子串
+    # 1) 强信号：描述与候选文本/aria-label/accessible_name 互为强包含（大小写不敏感；ASCII 按词边界）
     contained = False
     if description:
-        for value in (el.field("text"), el.attr("aria-label")):
-            if value and (description in value or value in description):
-                contained = True
-                break
+        desc_norm = description.strip().lower()
+        if desc_norm:
+            for value in (el.field("text"), el.attr("aria-label"), el.field("accessible_name")):
+                val_norm = (value or "").strip().lower()
+                if val_norm and _strong_contain(val_norm, desc_norm):
+                    contained = True
+                    break
     # 2) 词元重叠：取所有字段中的最佳重叠比例
     ratio = 0.0
     if intent_tokens:
@@ -94,15 +117,20 @@ class HeuristicStrategy(RepairStrategy):
     name = "heuristic"
 
     def repair(self, scene: Scene, original_selector: str, description: str | None = None):
-        if not scene.dom_snapshot:
+        candidates = interactive_candidates(scene)
+        if not candidates:
             return None
         intent_tokens = _tokenize(original_selector) | _tokenize(description)
-        best_el, best_score = None, 0.0
-        # 候选来源优先 Playwright 原生解析（有 page 采集），静态 DOM 快照解析兜底
-        for el in interactive_candidates(scene):
+        best_el, best_key, best_score = None, (-1.0, False, 0), 0.0
+        # 候选来源优先 Playwright 原生解析（有 page 采集），静态 DOM 快照解析兜底；
+        # 同分时优先原生交互控件（<button>/<input> 等），其次偏好文本更紧凑的内层元素，避免误点外层容器。
+        for el in candidates:
             score = _score(el, intent_tokens, description)
-            if score > best_score:
-                best_el, best_score = el, score
+            if score <= 0:
+                continue
+            rank_key = (score, is_native_control(el), -len(el.field("text")))
+            if best_el is None or rank_key > best_key:
+                best_el, best_key, best_score = el, rank_key, score
         if best_el is None or best_score <= 0:
             return None
         selector = build_stable_selector(best_el)
@@ -113,4 +141,5 @@ class HeuristicStrategy(RepairStrategy):
             # 统一置信度标尺出口（本策略恒等，契约见 agent/confidence.py）
             confidence=calibrate(KEY_HEURISTIC, best_score),
             strategy=self.name,
+            calibration_key=KEY_HEURISTIC,
         )

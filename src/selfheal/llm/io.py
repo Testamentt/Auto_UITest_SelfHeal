@@ -73,13 +73,20 @@ def extract_json(text: str | None) -> dict | None:
     stripped = text.strip()
     if not stripped:
         return None
-    candidates = [stripped]
-    fence = _FENCE_RE.search(stripped)
-    if fence:
-        candidates.append(fence.group(1))
-    for candidate in candidates:
-        for parsed in _yield_json_objects(candidate):
+    # 1. 快路径：整串本身就是单个合法 JSON 对象
+    try:
+        parsed, end = _decoder().raw_decode(stripped)
+        if isinstance(parsed, dict) and not stripped[end:].strip():
             return parsed
+    except ValueError:
+        pass
+    # 2. 围栏候选优先：依次扫描全部 markdown 代码块，避免散文里的示例 `{...}` 遮蔽答案
+    for match in _FENCE_RE.finditer(stripped):
+        for parsed in _yield_json_objects(match.group(1)):
+            return parsed
+    # 3. 散文兜底：按出现顺序扫描整串中的 JSON 对象
+    for parsed in _yield_json_objects(stripped):
+        return parsed
     return None
 
 

@@ -1,0 +1,101 @@
+{
+  "schema_version": 1,
+  "snapshot_id": "demo_page_v1",
+  "url": "file:///tests/e2e/pages/demo_page.html",
+  "captured_at": "2026-12-19T04:51:02+00:00",
+  "capture_source": "browser_native_js",
+  "elements": [
+    {
+      "tag": "button",
+      "attrs": {
+        "data-testid": "popup-close",
+        "id": "popup-close",
+        "aria-label": "关闭弹窗",
+        "type": "button"
+      },
+      "text": "关闭",
+      "accessible_name": "关闭弹窗",
+      "tag_path": "html:nth-of-type(1)>body:nth-of-type(1)>div:nth-of-type(1)>button:nth-of-type(1)"
+    },
+    {
+      "tag": "input",
+      "attrs": {
+        "data-testid": "username",
+        "aria-label": "用户名",
+        "name": "username",
+        "placeholder": "用户名"
+      },
+      "text": "",
+      "accessible_name": "用户名",
+      "tag_path": "html:nth-of-type(1)>body:nth-of-type(1)>form:nth-of-type(1)>input:nth-of-type(1)"
+    },
+    {
+      "tag": "input",
+      "attrs": {
+        "data-testid": "password",
+        "aria-label": "密码",
+        "name": "password",
+        "placeholder": "密码",
+        "type": "password"
+      },
+      "text": "",
+      "accessible_name": "密码",
+      "tag_path": "html:nth-of-type(1)>body:nth-of-type(1)>form:nth-of-type(1)>input:nth-of-type(2)"
+    },
+    {
+      "tag": "button",
+      "attrs": {
+        "data-testid": "submit-btn",
+        "id": "submit-btn-v2",
+        "aria-label": "登录按钮",
+        "type": "button"
+      },
+      "text": "登录",
+      "accessible_name": "登录按钮",
+      "tag_path": "html:nth-of-type(1)>body:nth-of-type(1)>form:nth-of-type(1)>button:nth-of-type(1)"
+    },
+    {
+      "tag": "button",
+      "attrs": {
+        "id": "hash-btn",
+        "aria-label": "哈希按钮",
+        "type": "button"
+      },
+      "text": "哈希按钮",
+      "accessible_name": "哈希按钮",
+      "tag_path": "html:nth-of-type(1)>body:nth-of-type(1)>form:nth-of-type(1)>button:nth-of-type(2)"
+    },
+    {
+      "tag": "button",
+      "attrs": {
+        "id": "ghost-btn",
+        "type": "button"
+      },
+      "text": "Go",
+      "accessible_name": "",
+      "tag_path": "html:nth-of-type(1)>body:nth-of-type(1)>form:nth-of-type(1)>button:nth-of-type(3)"
+    },
+    {
+      "tag": "button",
+      "attrs": {
+        "data-testid": "secondary",
+        "id": "real-secondary",
+        "aria-label": "备用入口",
+        "type": "button"
+      },
+      "text": "备用入口",
+      "accessible_name": "备用入口",
+      "tag_path": "html:nth-of-type(1)>body:nth-of-type(1)>form:nth-of-type(1)>button:nth-of-type(4)"
+    },
+    {
+      "tag": "button",
+      "attrs": {
+        "id": "inner-btn-v2",
+        "type": "button"
+      },
+      "text": "面板按钮",
+      "accessible_name": "",
+      "tag_path": "html:nth-of-type(1)>body:nth-of-type(1)>section:nth-of-type(1)>button:nth-of-type(1)"
+    }
+  ]
+}

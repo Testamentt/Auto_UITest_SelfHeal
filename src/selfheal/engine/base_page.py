@@ -41,6 +41,23 @@ class BasePage:
         """打开页面；未传 url 时跳转到子类声明的 url。"""
         self.page.goto(url or self.url)
 
+    def _call_page_locator(
+        self,
+        method_name: str,
+        target: Any,
+        *,
+        description: str | None = None,
+        fallback: str | None = None,
+        **kwargs: Any,
+    ):
+        """统一分派页面定位入口：支持自愈则透传增强参数，否则安全剥离并首次告警。"""
+        method = getattr(self.page, method_name)
+        if getattr(self.page, "supports_healing_kwargs", False):
+            return method(target, description=description, fallback=fallback, **kwargs)
+        if description is not None or fallback is not None:
+            self._warn_healing_kwargs_ignored(str(target))
+        return method(target, **kwargs)
+
     def locator(
         self,
         selector: str,
@@ -49,20 +66,75 @@ class BasePage:
         fallback: str | None = None,
         **kwargs: Any,
     ):
-        """返回定位器。
+        """返回定位器。"""
+        return self._call_page_locator(
+            "locator", selector, description=description, fallback=fallback, **kwargs
+        )
 
-        description/fallback 为 HealingPage 的自愈增强参数：
+    def get_by_role(
+        self,
+        role: Any,
+        *,
+        description: str | None = None,
+        fallback: str | None = None,
+        **kwargs: Any,
+    ):
+        """按 ARIA 角色返回定位器（自愈开时透传 description/fallback）。"""
+        return self._call_page_locator(
+            "get_by_role", role, description=description, fallback=fallback, **kwargs
+        )
 
-        - page 是 HealingPage（``supports_healing_kwargs = True``）→ 透传，进自愈闭环；
-        - page 是原生 Page → **丢弃**这两个参数并首次记 warning（原生 Locator 不接受它们，
-          原样透传会抛 ``TypeError``；丢弃后同一份 POM 在"关闭自愈"下仍能跑，
-          只是没有语义增强——这正是插件化的语义）。
-        """
-        if getattr(self.page, "supports_healing_kwargs", False):
-            return self.page.locator(selector, description=description, fallback=fallback, **kwargs)
-        if description is not None or fallback is not None:
-            self._warn_healing_kwargs_ignored(selector)
-        return self.page.locator(selector, **kwargs)
+    def get_by_label(
+        self,
+        text: Any,
+        *,
+        description: str | None = None,
+        fallback: str | None = None,
+        **kwargs: Any,
+    ):
+        """按关联 label 返回定位器（自愈开时透传 description/fallback）。"""
+        return self._call_page_locator(
+            "get_by_label", text, description=description, fallback=fallback, **kwargs
+        )
+
+    def get_by_placeholder(
+        self,
+        text: Any,
+        *,
+        description: str | None = None,
+        fallback: str | None = None,
+        **kwargs: Any,
+    ):
+        """按 placeholder 返回定位器（自愈开时透传 description/fallback）。"""
+        return self._call_page_locator(
+            "get_by_placeholder", text, description=description, fallback=fallback, **kwargs
+        )
+
+    def get_by_text(
+        self,
+        text: Any,
+        *,
+        description: str | None = None,
+        fallback: str | None = None,
+        **kwargs: Any,
+    ):
+        """按可见文本返回定位器（自愈开时透传 description/fallback）。"""
+        return self._call_page_locator(
+            "get_by_text", text, description=description, fallback=fallback, **kwargs
+        )
+
+    def get_by_test_id(
+        self,
+        test_id: Any,
+        *,
+        description: str | None = None,
+        fallback: str | None = None,
+        **kwargs: Any,
+    ):
+        """按 data-testid 返回定位器（自愈开时透传 description/fallback）。"""
+        return self._call_page_locator(
+            "get_by_test_id", test_id, description=description, fallback=fallback, **kwargs
+        )
 
     def _warn_healing_kwargs_ignored(self, selector: str) -> None:
         """关闭自愈时增强参数被忽略——只告警一次，说明原因与出路。"""

@@ -4,7 +4,8 @@
 
 覆盖两类易错点：
 - 代理对象（HealingLocator / HealingPage）在内部字段未初始化时不递归，按属性缺失处理；
-- HealingPage 自愈边界——行为（page.get_by_* / page.click(sel) 原样透传不自愈）
+- HealingPage 自愈边界——行为（locator + 5 个常用 get_by_* 进入自愈；
+  page.click(sel) / frame_locator / expect 原样透传不自愈）
   与 docstring 契约（边界必须写在类与 locator() 的 docstring 里）。
 
 纯逻辑用例，不依赖浏览器与网络。
@@ -62,6 +63,9 @@ class _FakePage:
         return _FakeLocator()
 
     def get_by_role(self, role, **kwargs):
+        return _FakeLocator()
+
+    def frame_locator(self, selector):
         return _FakeLocator()
 
     def click(self, selector, **kwargs):
@@ -129,15 +133,16 @@ def _enabled_healing_page() -> tuple[HealingPage, _FakePage]:
     return hp, page
 
 
-def test_l2_page_get_by_and_click_selector_are_not_healed():
-    """HealingPage 只代理 locator()；page.get_by_*(...) / page.click(sel) 原样透传不自愈。"""
+def test_l2_page_healing_and_passthrough_boundaries():
+    """HealingPage 代理 locator() 与常用 get_by_*；page.click(sel) / frame_locator 原样透传不自愈。"""
     hp, page = _enabled_healing_page()
     try:
         assert hp.healing_enabled is True
-        assert not isinstance(hp.get_by_role("button"), HealingLocator)  # 原生 Locator，无自愈包装
+        assert isinstance(hp.locator("#wrapped"), HealingLocator)
+        assert isinstance(hp.get_by_role("button"), HealingLocator)
+        assert not isinstance(hp.frame_locator("iframe"), HealingLocator)
         hp.click("#raw")  # 原生点击：直接落到 page.click，不进入"失败→自愈→重试"
         assert page.raw_clicks == ["#raw"]
-        assert isinstance(hp.locator("#wrapped"), HealingLocator)  # 唯一自愈入口
     finally:
         hp.close()
 

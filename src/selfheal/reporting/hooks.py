@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING
 
+from selfheal.contracts import CallSite
 from selfheal.reporting.allure_bridge import attach_json
 
 if TYPE_CHECKING:  # 仅类型检查时导入，避免 metrics → hooks 循环
@@ -32,6 +33,24 @@ class HealingRecord:
     round: int = 1
     # 达到轮次上限仍失败、已升级人工（仅失败记录会为 True）。
     escalate: bool = False
+    # 阶段 1 归因与写法元信息（均可选且向后兼容）。
+    defined_at: CallSite | None = None
+    invoked_at: CallSite | None = None
+    test_nodeid: str | None = None
+    locator_kind: str = "css"
+    # 阶段 3 细粒度校准子键（与 strategy 职责分离：strategy 保持粗粒度向后兼容，
+    # calibration_key 精准区分 semantic_l25 / semantic_l3 / semantic_llm / knowledge_l1 等）
+    calibration_key: str | None = None
+    # 阶段 4 取证预留字段（阶段 1 保持 None，不采集不校验）。
+    before_image: str | None = None
+    after_image: str | None = None
+    trace_path: str | None = None
+    # 阶段 5 跨 iframe 规范帧链（主 frame 为 ""，非空如 "frame:#outer >> frame:#inner"）。
+    frame_chain: str = ""
+
+    def __post_init__(self) -> None:
+        self.defined_at = CallSite.from_mapping(self.defined_at)
+        self.invoked_at = CallSite.from_mapping(self.invoked_at)
 
 
 class HealingReporter:

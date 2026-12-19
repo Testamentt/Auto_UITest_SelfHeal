@@ -68,6 +68,49 @@ def _residual_risk(rec: dict) -> str:
     return "中：本次未成功，未沉淀"
 
 
+def _site_info(raw: dict | None) -> tuple[str, int, str | None] | None:
+    if not isinstance(raw, dict):
+        return None
+    file_path = str(raw.get("file") or "").strip()
+    line = int(raw.get("line") or 0)
+    cls_name = raw.get("class_name")
+    if not file_path and not line:
+        return None
+    return file_path, line, str(cls_name) if cls_name else None
+
+
+def _module_cell(rec: dict) -> str:
+    def_site = _site_info(rec.get("defined_at"))
+    inv_site = _site_info(rec.get("invoked_at"))
+    site = def_site or inv_site
+    if site is None:
+        return f"{_UNCOLLECTED}（POM / keyword 由测试层决定，记录未带）"
+    locator_kind = str(rec.get("locator_kind") or "css")
+    return f"{site[0]} · {locator_kind}"
+
+
+def _page_layer_cell(rec: dict) -> str:
+    def_site = _site_info(rec.get("defined_at"))
+    inv_site = _site_info(rec.get("invoked_at"))
+    if def_site is None and inv_site is None:
+        return f"{_UNCOLLECTED}（记录未带 page 对象名）"
+    cls_name = (def_site[2] if def_site else None) or (inv_site[2] if inv_site else None)
+    loc_parts: list[str] = []
+    if def_site is not None:
+        loc_parts.append(f"定义 {def_site[0]}:{def_site[1]}")
+    if inv_site is not None:
+        loc_parts.append(f"触发 {inv_site[0]}:{inv_site[1]}")
+    trace_str = " → ".join(loc_parts)
+    return f"{cls_name} · {trace_str}" if cls_name else trace_str
+
+
+def _stage_cell(rec: dict) -> str:
+    nodeid = rec.get("test_nodeid")
+    if nodeid:
+        return str(nodeid)
+    return "smoke / formal 由用例数据决定，记录未带"
+
+
 def render_brief(
     records: list[dict],
     cost: dict | None = None,
@@ -96,8 +139,9 @@ def render_brief(
     ]
     if cost:
         lines.append(
-            f"| 模型调用 / 估算费用 | LLM {cost.get('llm_calls', 0)} 次 / "
-            f"VLM {cost.get('vlm_calls', 0)} 次 / ¥{float(cost.get('total_cost', 0.0)):.4f} |"
+            f"| 模型调用 / 估算费用 | LLM {int(cost.get('llm_calls') or 0)} 次 / "
+            f"VLM {int(cost.get('vlm_calls') or 0)} 次 / "
+            f"¥{float(cost.get('total_cost') or 0.0):.4f} |"
         )
     lines += ["", "## 明细", ""]
     if not records:
@@ -105,19 +149,21 @@ def render_brief(
         return "\n".join(lines) + "\n"
 
     for i, rec in enumerate(records, 1):
+        round_no = int(rec.get("round") or 1)
+        conf_val = float(rec.get("confidence") or 0.0)
         lines += [
             f"### {i}. {rec.get('original_selector', '?')} → {rec.get('new_selector') or '（无）'}",
             "",
             "| 字段 | 值 |",
             "| --- | --- |",
-            f"| 模块 / 写法 | {_UNCOLLECTED}（POM / keyword 由测试层决定，记录未带） |",
-            f"| Page 或层 | {_UNCOLLECTED}（记录未带 page 对象名） |",
-            "| 失败阶段 | smoke / formal 由用例数据决定，记录未带 |",
+            f"| 模块 / 写法 | {_module_cell(rec)} |",
+            f"| Page 或层 | {_page_layer_cell(rec)} |",
+            f"| 失败阶段 | {_stage_cell(rec)} |",
             f"| 失败分类 | {_classify(rec)} |",
-            f"| 轮次 | 第 {int(rec.get('round', 1))} / {MAX_ROUNDS} 轮 |",
+            f"| 轮次 | 第 {round_no} / {MAX_ROUNDS} 轮 |",
             f"| 旧定位 | `{rec.get('original_selector', '')}` |",
             f"| 新定位 | `{rec.get('new_selector') or '（无）'}` |",
-            f"| 依据 | 策略 `{rec.get('strategy') or '—'}`，置信度 {float(rec.get('confidence', 0.0)):.2f} |",
+            f"| 依据 | 策略 `{rec.get('strategy') or '—'}`，置信度 {conf_val:.2f} |",
             f"| 缓存是否已写入 | {'已沉淀知识库' if rec.get('success') and not rec.get('escalate') else '未写入（失败/升级不沉淀）'} |",
             f"| 复跑命令 | `{rerun_cmd}` |",
             f"| 残余风险 | {_residual_risk(rec)} |",

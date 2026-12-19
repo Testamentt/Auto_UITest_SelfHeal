@@ -10,11 +10,28 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
+from typing import Any
 
-# 视为可交互候选的标签（另含 role=button / 带 data-testid 的任意元素）
+# 视为可交互候选的标签与 ARIA 角色
 _INTERACTIVE_TAGS = {"button", "input", "a", "select", "textarea"}
+_INTERACTIVE_ROLES = frozenset(
+    {
+        "button",
+        "link",
+        "menuitem",
+        "tab",
+        "option",
+        "checkbox",
+        "radio",
+        "switch",
+        "combobox",
+        "textbox",
+        "searchbox",
+    }
+)
 
 # HTML void 元素：无结束标签（浏览器 content() 序列化即为无斜杠形式）。
 # 若把它们压栈，栈底会残留该元素并持续吸收后续全部文本（文本污染）。
@@ -38,83 +55,270 @@ _VOID_TAGS = frozenset(
 )
 
 
+# 表单/交互控件标签集合：计算祖先 <label> 文本时跳过其子树（避免 <select><option> 文案混入）
+_CONTROL_SUBTREE_TAGS = frozenset({"input", "select", "textarea", "button"})
+
+
 class Element:
-    """一个候选 DOM 元素的精简表示（标签 + 属性 dict + 含嵌套的文本）。"""
+    """一个候选 DOM 元素的精简表示（标签 + 属性 + 文本 + W3C 可访问名称 + Shadow DOM 标记）。"""
 
-    __slots__ = ("tag", "attrs", "text")
+    __slots__ = ("tag", "attrs", "text", "accessible_name", "in_shadow")
 
-    def __init__(self, tag: str, attrs: list[tuple[str, str | None]]):
+    def __init__(
+        self,
+        tag: str,
+        attrs: list[tuple[str, str | None]],
+        *,
+        in_shadow: bool = False,
+    ):
         self.tag = tag
         self.attrs = dict(attrs)
         self.text = ""
+        self.accessible_name = ""
+        self.in_shadow = bool(in_shadow)
 
     def attr(self, name: str) -> str:
         return (self.attrs.get(name) or "").strip()
 
     def field(self, name: str) -> str:
-        return self.text.strip() if name == "text" else self.attr(name)
+        if name == "text":
+            return self.text.strip()
+        if name == "accessible_name":
+            return self.accessible_name.strip()
+        return self.attr(name)
+
+    def to_dict(self) -> dict[str, Any]:
+        """转为纯 JSON 可序列化字典（供离线结构化快照落盘）。"""
+        data: dict[str, Any] = {
+            "tag": self.tag,
+            "attrs": {k: v for k, v in self.attrs.items() if v is not None},
+            "text": self.text,
+            "accessible_name": self.accessible_name,
+        }
+        if self.in_shadow:
+            data["in_shadow"] = True
+        return data
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Element:
+        """从结构化快照字典还原 Element（多余元数据字段如 tag_path 安全忽略）。"""
+        raw_attrs = data.get("attrs") or {}
+        attrs = [(str(k), str(v)) for k, v in raw_attrs.items() if v is not None]
+        el = cls(
+            str(data.get("tag") or "").lower(),
+            attrs,
+            in_shadow=bool(data.get("in_shadow", False)),
+        )
+        el.text = str(data.get("text") or "").strip()
+        el.accessible_name = str(data.get("accessible_name") or "").strip()
+        return el
+
+
+def serialize_elements(elements: Iterable[Element]) -> list[dict[str, Any]]:
+    """批量序列化 Element 列表为纯 JSON 字典列表。"""
+    return [el.to_dict() for el in elements]
+
+
+def deserialize_elements(rows: Iterable[Mapping[str, Any]]) -> list[Element]:
+    """批量从结构化快照字典还原 Element 列表。"""
+    return [Element.from_dict(row) for row in rows]
 
 
 class _DOMParser(HTMLParser):
-    """把 HTML 解析为带属性与（含嵌套的）文本的元素列表。"""
+    """把 HTML 解析为带属性、文本与 W3C accessible_name 的元素列表。"""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.elements: list[Element] = []
         self._stack: list[Element] = []
+        self._control_depth = 0
+        self._label_stack: list[tuple[Element, list[str], list[Element]]] = []
+        self._label_for: dict[str, list[str]] = {}
+        self._id_texts: dict[str, str] = {}
+        self._enclosed_labels: dict[int, str] = {}
+
+    def _make_element(self, tag: str, attrs: list[tuple[str, str | None]]) -> Element:
+        el = Element(tag, attrs)
+        if tag == "input" and el.attr("type").lower() in {"submit", "button", "reset"}:
+            el.text = el.attr("value")
+        return el
 
     def handle_starttag(self, tag, attrs):
-        el = Element(tag, attrs)
+        el = self._make_element(tag, attrs)
         self.elements.append(el)
+        if self._label_stack and tag in _CONTROL_SUBTREE_TAGS:
+            self._label_stack[-1][2].append(el)
+        if tag == "label":
+            self._label_stack.append((el, [], []))
         # void 元素（input/br/img 等）无结束标签，不入栈：
         # 否则残留栈底、吸收后续全部文本（文本污染）
         if tag not in _VOID_TAGS:
             self._stack.append(el)
+            if tag in _CONTROL_SUBTREE_TAGS:
+                self._control_depth += 1
 
     def handle_startendtag(self, tag, attrs):
-        self.elements.append(Element(tag, attrs))
+        el = self._make_element(tag, attrs)
+        self.elements.append(el)
+        if self._label_stack and tag in _CONTROL_SUBTREE_TAGS:
+            self._label_stack[-1][2].append(el)
 
     def handle_endtag(self, tag):
-        # 仅当 endtag 与栈顶匹配才弹出并向上汇聚子文本（兼容 <button><span>x</span></button>）；
-        # 不匹配（未闭合嵌套 / 孤立 endtag）时忽略，防"弹错层"导致文本错配汇聚（配合 void 不入栈）。
-        if self._stack and self._stack[-1].tag == tag:
+        # 在栈中自顶向下查找匹配的 tag；若未找到（孤立闭合标签）则忽略。
+        # 找到时逐层弹出并向上汇聚文本，避免内层未闭合标签（如 <button><span>x</button>）
+        # 导致外层 <button> 永不弹出而吸收后续全部文本。
+        match_idx = None
+        for idx in range(len(self._stack) - 1, -1, -1):
+            if self._stack[idx].tag == tag:
+                match_idx = idx
+                break
+        if match_idx is None:
+            return
+        while len(self._stack) > match_idx:
             el = self._stack.pop()
-            if self._stack:  # 把子元素文本向上汇聚，兼容 <button><span>x</span></button>
+            if el.tag in _CONTROL_SUBTREE_TAGS and self._control_depth > 0:
+                self._control_depth -= 1
+            if el_id := el.attr("id"):
+                clean = " ".join(el.text.split())
+                if clean:
+                    self._id_texts[el_id] = clean
+            if el.tag == "label" and self._label_stack and self._label_stack[-1][0] is el:
+                _, chunks, enclosed = self._label_stack.pop()
+                clean_label = " ".join("".join(chunks).split())
+                if clean_label:
+                    if for_id := el.attr("for"):
+                        self._label_for.setdefault(for_id, []).append(clean_label)
+                    for ctrl in enclosed:
+                        self._enclosed_labels.setdefault(id(ctrl), clean_label)
+            if self._stack:
                 self._stack[-1].text += el.text
 
     def handle_data(self, data):
         if self._stack:
             self._stack[-1].text += data
+        if self._label_stack and self._control_depth == 0:
+            self._label_stack[-1][1].append(data)
+
+    def finalize_accessible_names(self) -> None:
+        """按 W3C AccName 核心优先级回填每个元素的 accessible_name。"""
+        for el in self.elements:
+            if labelledby := el.attr("aria-labelledby"):
+                parts = [self._id_texts[ref] for ref in labelledby.split() if ref in self._id_texts]
+                if parts:
+                    el.accessible_name = " ".join(parts)
+                    continue
+            if aria_label := el.attr("aria-label"):
+                el.accessible_name = aria_label
+                continue
+            if (el_id := el.attr("id")) and el_id in self._label_for:
+                el.accessible_name = " ".join(self._label_for[el_id])
+                continue
+            if enc := self._enclosed_labels.get(id(el)):
+                el.accessible_name = enc
+                continue
+            el.accessible_name = el.attr("placeholder") or el.attr("alt") or el.attr("title")
+
+
+def is_native_control(el: Element) -> bool:
+    """元素本身是否为原生交互控件或显式交互 ARIA 角色（区别于仅挂 data-testid 的外层容器）。"""
+    return (
+        el.tag in _INTERACTIVE_TAGS
+        or el.attr("role").lower() in _INTERACTIVE_ROLES
+        or el.attr("contenteditable").lower() == "true"
+    )
 
 
 def parse_interactive_elements(dom: str | None) -> list[Element]:
-    """解析 DOM，返回可交互候选元素列表。"""
+    """解析 DOM，返回可交互候选元素列表（含 W3C accessible_name）。"""
     if not dom:
         return []
     parser = _DOMParser()
     parser.feed(dom)
-    return [
-        el
-        for el in parser.elements
-        if el.tag in _INTERACTIVE_TAGS or el.attr("role") == "button" or el.attr("data-testid")
-    ]
+    parser.close()
+    parser.finalize_accessible_names()
+    return [el for el in parser.elements if is_native_control(el) or bool(el.attr("data-testid"))]
 
 
 # --- Playwright 原生解析与交叉校验 ---
 
-# 原生查询选择器：与静态 _INTERACTIVE_TAGS + role=button + data-testid 口径一致
-_NATIVE_SELECTOR = "button, input, a, select, textarea, [role='button'], [data-testid]"
+# 原生查询选择器：与静态 _INTERACTIVE_TAGS + _INTERACTIVE_ROLES + contenteditable + data-testid 一致
+_NATIVE_SELECTOR = (
+    "button, input, a, select, textarea, "
+    "[role='button'], [role='link'], [role='menuitem'], [role='tab'], [role='option'], "
+    "[role='checkbox'], [role='radio'], [role='switch'], [role='combobox'], "
+    "[role='textbox'], [role='searchbox'], [contenteditable='true'], [data-testid]"
+)
 
-# 浏览器端一次性取回候选元素（tag / 关注的属性 / 展平文本），避免逐个 handle 交互
-_NATIVE_ATTRS_JS = """els => els.map(el => {
-    const get = (n) => el.getAttribute(n);
-    const attrs = {};
-    for (const n of ['data-testid', 'id', 'aria-label', 'name', 'placeholder', 'role']) {
-        const v = get(n);
-        if (v !== null && v !== '') attrs[n] = v;
-    }
-    return { tag: el.tagName.toLowerCase(), attrs, text: el.innerText || '' };
-})"""
+# 浏览器端一次性取回候选元素（tag / 关注的属性 / 展平文本 / W3C AccName），避免逐个 handle 交互
+_NATIVE_ATTRS_JS = """els => {
+    const norm = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+    const CTRL_TAGS = new Set(['INPUT', 'SELECT', 'TEXTAREA', 'BUTTON']);
+    const labelText = (root) => {
+        const parts = [];
+        const walk = (node) => {
+            if (!node) return;
+            if (node.nodeType === 3) {
+                parts.push(node.nodeValue || '');
+                return;
+            }
+            if (node.nodeType === 1) {
+                if (CTRL_TAGS.has(node.tagName)) return;
+                for (const child of node.childNodes) walk(child);
+            }
+        };
+        walk(root);
+        return norm(parts.join(''));
+    };
+    return els.map(el => {
+        const get = (n) => el.getAttribute(n);
+        const attrs = {};
+        for (const n of ['data-testid', 'id', 'aria-label', 'name', 'placeholder', 'role', 'title', 'alt', 'type', 'value', 'contenteditable']) {
+            const v = get(n);
+            if (v !== null && v !== '') attrs[n] = v;
+        }
+        const tag = el.tagName.toLowerCase();
+        let text = el.innerText || '';
+        if (!text.trim() && tag === 'input' && ['submit', 'button', 'reset'].includes((get('type') || '').toLowerCase())) {
+            text = get('value') || '';
+        }
+        let acc = '';
+        const root = (el.getRootNode && el.getRootNode()) || document;
+        const inShadow = Boolean(root && root.nodeType === 11);
+        const lby = norm(get('aria-labelledby'));
+        if (lby) {
+            const chunks = [];
+            for (const refId of lby.split(/\\s+/)) {
+                const ref = (root.getElementById ? root.getElementById(refId) : null) || document.getElementById(refId);
+                if (ref) {
+                    const t = norm(ref.textContent);
+                    if (t) chunks.push(t);
+                }
+            }
+            acc = chunks.join(' ');
+        }
+        if (!acc) acc = norm(get('aria-label'));
+        if (!acc) {
+            const elId = get('id');
+            if (elId) {
+                const matched = [];
+                const lblNodes = (root.querySelectorAll ? root.querySelectorAll('label[for]') : document.querySelectorAll('label[for]'));
+                for (const lbl of lblNodes) {
+                    if (lbl.htmlFor === elId) {
+                        const t = labelText(lbl);
+                        if (t) matched.push(t);
+                    }
+                }
+                acc = matched.join(' ');
+            }
+        }
+        if (!acc && el.closest) {
+            const anc = el.closest('label');
+            if (anc) acc = labelText(anc);
+        }
+        if (!acc) acc = norm(get('placeholder')) || norm(get('alt')) || norm(get('title'));
+        return { tag, attrs, text, accessible_name: acc, in_shadow: inShadow };
+    });
+}"""
 
 
 def parse_interactive_elements_native(page=None) -> list[Element]:
@@ -122,7 +326,7 @@ def parse_interactive_elements_native(page=None) -> list[Element]:
 
     页面不可用（page=None）返回 []；查询/属性读取异常**向上抛**，由采集器 best-effort
     捕获——原生解析是增强，失败必须降级回静态解析，不改变既有行为。
-    产物与静态解析同构（Element：tag + attrs + 展平 text），可直接用于
+    产物与静态解析同构（Element：tag + attrs + text + accessible_name + in_shadow），可直接用于
     build_stable_selector / 打分 / 防幻觉护栏。
     """
     if page is None:
@@ -130,10 +334,67 @@ def parse_interactive_elements_native(page=None) -> list[Element]:
     rows = page.locator(_NATIVE_SELECTOR).evaluate_all(_NATIVE_ATTRS_JS)
     elements: list[Element] = []
     for row in rows:
-        el = Element(row["tag"], list((row.get("attrs") or {}).items()))
+        el = Element(
+            row["tag"],
+            list((row.get("attrs") or {}).items()),
+            in_shadow=bool(row.get("in_shadow", False)),
+        )
         el.text = (row.get("text") or "").strip()
+        el.accessible_name = (row.get("accessible_name") or "").strip()
         elements.append(el)
     return elements
+
+
+# 离线结构化快照采集 JS：复用 _NATIVE_ATTRS_JS 单一实现并附带 tag_path（与 extractor._LIVE_EL_JS 同口径）
+_NATIVE_SNAPSHOT_JS = (
+    "els => {"
+    f" const base = ({_NATIVE_ATTRS_JS})(els);"
+    " const tagPath = (el) => {"
+    "   const path = [];"
+    "   let node = el;"
+    "   while (node && node.tagName && path.length < 8) {"
+    "     const tag = node.tagName.toLowerCase();"
+    "     let index = 1;"
+    "     let sib = node.previousElementSibling;"
+    "     while (sib) {"
+    "       if (sib.tagName && sib.tagName.toLowerCase() === tag) index += 1;"
+    "       sib = sib.previousElementSibling;"
+    "     }"
+    "     path.unshift(`${tag}:nth-of-type(${index})`);"
+    "     node = node.parentElement || (node.getRootNode && node.getRootNode().host) || null;"
+    "   }"
+    "   return path.join('>');"
+    " };"
+    " return base.map((row, idx) => ({"
+    "   tag: row.tag,"
+    "   attrs: row.attrs || {},"
+    "   text: (row.text || '').trim(),"
+    "   accessible_name: (row.accessible_name || '').trim(),"
+    "   in_shadow: Boolean(row.in_shadow),"
+    "   tag_path: tagPath(els[idx]),"
+    " }));"
+    "}"
+)
+
+
+def capture_native_snapshot(page=None) -> list[dict[str, Any]]:
+    """采集浏览器运行时结构化元素快照（含 W3C AccName 与 tag_path，供离线评测集落盘）。"""
+    if page is None:
+        return []
+    rows = page.locator(_NATIVE_SELECTOR).evaluate_all(_NATIVE_SNAPSHOT_JS)
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        item: dict[str, Any] = {
+            "tag": str(row.get("tag") or "").lower(),
+            "attrs": {str(k): str(v) for k, v in (row.get("attrs") or {}).items() if v is not None},
+            "text": str(row.get("text") or "").strip(),
+            "accessible_name": str(row.get("accessible_name") or "").strip(),
+            "tag_path": str(row.get("tag_path") or "").strip(),
+        }
+        if row.get("in_shadow"):
+            item["in_shadow"] = True
+        out.append(item)
+    return out
 
 
 @dataclass(frozen=True)

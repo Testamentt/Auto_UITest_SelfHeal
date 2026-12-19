@@ -5,7 +5,7 @@
   - 模拟"UI 改版"：提交按钮旧 id 已失效（#submit-btn-old → #submit-btn-v2），
     但稳定属性齐全（data-testid / aria-label / 文本），供自愈重新识别。
   - #result 用于让测试断言点击效果。
-  - 弹窗为占位（默认隐藏、不阻塞），自动处理留到 Phase 3。
+  - 弹窗默认隐藏（不阻塞），#popup-close 不自动隐藏弹窗以供 test_ab_s9_dialog_button_renamed 验证弹层内控件自愈；真实弹窗拦截与关闭验证见 popup_page.html。
 -->
 <!DOCTYPE html>
 <html lang="zh-CN">

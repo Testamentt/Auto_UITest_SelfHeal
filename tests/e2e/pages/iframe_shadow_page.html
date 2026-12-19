@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>阶段 5 跨 iframe 与 open Shadow DOM 自愈夹具页</title>
+  <style>
+    body { font-family: sans-serif; padding: 16px; }
+    iframe { width: 320px; height: 140px; border: 1px solid #888; margin: 8px; }
+    #status { margin-top: 12px; padding: 8px; background: #f0f7ff; border: 1px solid #bcd; }
+  </style>
+</head>
+<body>
+  <h1>阶段 5：跨 iframe &amp; open Shadow DOM 测试页</h1>
+  <div id="status">等待交互</div>
+
+  <!-- 1) 同页两个结构完全相同的同源 iframe（验证 L1 repair_key 帧隔离与跨帧密码框遮罩） -->
+  <iframe id="frame-a"></iframe>
+  <iframe id="frame-b"></iframe>
+
+  <!-- 2) 嵌套两层 iframe（含链式定位容器） -->
+  <iframe id="outer-frame"></iframe>
+
+  <!-- 3) 沙盒化跨域 opaque-origin iframe（不带 allow-same-origin，验证跨域安全降级） -->
+  <iframe id="cross-origin-frame" sandbox="allow-scripts" srcdoc="<!DOCTYPE html><html lang='zh-CN'><body><button id='xo-btn' type='button'>跨域按钮</button></body></html>"></iframe>
+
+  <!-- 4) 两层嵌套 open Shadow DOM（含表单 label 关联测试 W3C AccName） -->
+  <div id="shadow-outer"></div>
+
+  <script>
+    window.__actions = [];
+    window.reportAction = function (name) {
+      window.__actions.push(name);
+      document.getElementById("status").textContent = window.__actions.join(",");
+    };
+    window.addEventListener("message", function (ev) {
+      if (ev.data && typeof ev.data === "object" && ev.data.type === "selfheal-action") {
+        window.reportAction(ev.data.name);
+      }
+    });
+
+    function mountFrameDoc(id, html) {
+      const frame = document.getElementById(id);
+      frame.srcdoc = html;
+    }
+
+    mountFrameDoc("frame-a", `<!DOCTYPE html>
+      <html lang="zh-CN"><body style="margin:8px;font-family:sans-serif;">
+        <div class="panel">
+          <input id="pwd-a" type="password" value="SecretPassA123" style="width:180px;height:28px;background:#ffe0e0;" />
+          <button id="confirm-a-v2" type="button" onclick="window.top.postMessage({type:'selfheal-action',name:'frame-a-clicked'},'*')">确认提交</button>
+        </div>
+      </body></html>`);
+
+    mountFrameDoc("frame-b", `<!DOCTYPE html>
+      <html lang="zh-CN"><body style="margin:8px;font-family:sans-serif;">
+        <div class="panel">
+          <input id="pwd-b" type="password" value="SecretPassB456" style="width:180px;height:28px;" />
+          <button id="confirm-b-v2" type="button" onclick="window.top.postMessage({type:'selfheal-action',name:'frame-b-clicked'},'*')">确认提交</button>
+        </div>
+      </body></html>`);
+
+    const innerHtml = `<!DOCTYPE html>
+      <html lang="zh-CN"><body>
+        <div class="card-box">
+          <button id="nested-pay-v2" type="button" onclick="window.top.postMessage({type:'selfheal-action',name:'nested-clicked'},'*')">提交审批</button>
+          <button id="chain-ok-v2" type="button" onclick="window.top.postMessage({type:'selfheal-action',name:'chain-clicked'},'*')">立即确认</button>
+        </div>
+      </body></html>`;
+
+    const outerFrame = document.getElementById("outer-frame");
+    outerFrame.addEventListener("load", function onOuterLoad() {
+      const inner = outerFrame.contentDocument && outerFrame.contentDocument.getElementById("inner-frame");
+      if (inner) {
+        inner.srcdoc = innerHtml;
+      }
+    });
+    outerFrame.srcdoc = `<!DOCTYPE html>
+      <html lang="zh-CN"><body style="margin:6px;">
+        <iframe id="inner-frame" style="width:280px;height:100px;border:1px solid #444;"></iframe>
+      </body></html>`;
+
+    const outerHost = document.getElementById("shadow-outer");
+    const outerRoot = outerHost.attachShadow({ mode: "open" });
+    const innerHost = document.createElement("div");
+    innerHost.id = "shadow-inner";
+    outerRoot.appendChild(innerHost);
+
+    const innerRoot = innerHost.attachShadow({ mode: "open" });
+    innerRoot.innerHTML = `
+      <div class="shadow-form">
+        <label for="shadow-code-input">短信验证码</label>
+        <input id="shadow-code-input" name="sms_code" placeholder="请输入验证码" />
+        <button id="shadow-submit-v2" data-testid="shadow-confirm" type="button">阴影确认提交</button>
+      </div>
+    `;
+    innerRoot.getElementById("shadow-submit-v2").addEventListener("click", () => {
+      window.reportAction("shadow-clicked");
+    });
+  </script>
+</body>
+</html>

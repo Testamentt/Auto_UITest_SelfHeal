@@ -10,43 +10,70 @@ from __future__ import annotations
 
 import logging
 from collections import OrderedDict
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from typing import Any
 
 from selfheal.agent.context import FixProposal, HealingContext, HealOutcome, selector_exists
-from selfheal.config import Settings
-from selfheal.dom import compute_repair_key
+from selfheal.agent.diagnose import Diagnoser
+from selfheal.collect.collector import (
+    ElementClip,
+    Scene,
+    capture_element_clip,
+    resolve_real_frame,
+)
+from selfheal.config import Settings, should_write_negative_feedback
+from selfheal.contracts import FailureContext, format_frame_chain
+from selfheal.dom import ElementContext, compute_repair_key
 from selfheal.knowledge.base import KnowledgeBackend
-from selfheal.knowledge.schema import RepairCase
+from selfheal.knowledge.schema import CaseRef, RepairCase
+from selfheal.llm.embedding import comparable_embedding
+from selfheal.reporting.evidence import SavedEvidence, persist_evidence
 from selfheal.reporting.hooks import HealingRecord, HealingReporter
 
 logger = logging.getLogger(__name__)
 
+# 情况 C 保守负反馈接受的 4 类定位故障及其规则诊断置信映射（>= 0.7 才允许递增 fail_count）
+_LOCATOR_FAILURE_CAUSES = frozenset({"not_found", "covered", "not_visible", "not_interactive"})
+_RULE_DIAG_CONFIDENCE: dict[str, float] = {
+    "not_found": 0.85,
+    "covered": 0.85,
+    "not_visible": 0.85,
+    "not_interactive": 0.85,
+}
+_MIN_LOCATOR_DIAG_CONF = 0.7
+
+
+@dataclass(frozen=True)
+class ReuseFeedbackResult:
+    """一次复用失败负反馈裁决的结构化结果（便于审计日志与单测断言）。"""
+
+    recorded: bool
+    reason: str
+    source: str
+    fail_count: int | None = None
+    verified_revoked: bool = False
+
+
+@dataclass(frozen=True)
+class _ReuseEntry:
+    """挂起中的知识复用引用（独立于 _pending，不污染 attempt_id）。"""
+
+    ref: CaseRef
+    source: str
+    element_context: ElementContext | None
+    network_error_cursor: int
+
+
+def _is_strict_mode_failure(failure: FailureContext | None) -> bool:
+    msg = (failure.message or "").lower() if failure is not None else ""
+    return "strict mode violation" in msg or "resolved to " in msg
+
 
 def _comparable_embedding(embedding, text: str) -> bytes | None:
-    """把文本向量化为「可比较」的 bytes；不可比较 → None（不落库）。
-
-    契约（与 `agent/strategies/semantic.py` 的同名助手一致）：
-    - 文本为空/纯空白 → 不向量化直接 None（省一次无意义计算）；
-    - `embed()` 返回空 bytes（"不可比较"标记）→ None，无论客户端自报什么；
-    - 客户端自报 `is_comparable(data)` 为假 → None（`llm/embedding.py` 的正式口径）；
-      签名不符（如无参）时记 debug 并退化为本地判据，不让调用方炸在半路；
-    - 客户端尚无 `is_comparable()`（当前 `NgramEmbedding`）→ 本地判据：**全零向量**也不可比较
-      （余弦未定义），入库后只会成为 L3 分桶里的死数据。
-    """
-    if not (text or "").strip():
-        return None
-    data = embedding.embed(text)
-    if not data:
-        return None
-    checker = getattr(embedding, "is_comparable", None)
-    if callable(checker):
-        try:
-            return data if checker(data) else None
-        except TypeError:  # 期望 is_comparable(bytes) -> bool；不符则退化为本地判据（不静默）
-            logger.debug(
-                "is_comparable() 签名不符（期望 is_comparable(bytes)->bool），退化本地判据"
-            )
-    return data if any(data) else None
+    """把文本向量化为「可比较」的 bytes；不可比较 → None（委托 embedding.comparable_embedding）。"""
+    return comparable_embedding(embedding, text, log=logger)
 
 
 class PersistenceHandler:
@@ -61,6 +88,7 @@ class PersistenceHandler:
 
     _PENDING_LIMIT = 64  # 暂存上限，防引擎失败不 commit 时膨胀
     _COMMITTED_LIMIT = 256  # 已提交 id 记忆上限（幂等窗口）
+    _REUSE_LIMIT = 64  # 挂起复用引用上限（覆盖 L1/legacy 与 L3）
 
     def __init__(
         self,
@@ -69,40 +97,205 @@ class PersistenceHandler:
         reporter: HealingReporter,
         embedding,
         page,
+        *,
+        network_error_cursor_provider: Callable[[], int] | None = None,
+        network_errors_since_provider: Callable[[int], list[dict]] | None = None,
+        dom_provider: Callable[[], str | None] | None = None,
+        url_provider: Callable[[], str] | None = None,
+        after_clip_provider: Callable[[str], ElementClip | None] | None = None,
+        rule_diagnoser: Diagnoser | None = None,
     ):
         self._settings = settings
         self._knowledge = knowledge
         self._reporter = reporter
         self._embedding = embedding
         self._page = page
+        self._network_error_cursor = network_error_cursor_provider or (lambda: 0)
+        self._network_errors_since = network_errors_since_provider or (lambda _cursor: [])
+        self._dom_provider = dom_provider
+        self._url_provider = url_provider
+        self._after_clip_provider = after_clip_provider
+        self._rule_diagnoser = rule_diagnoser or Diagnoser()
         # 成功修复先暂存，引擎层重试成功后 commit_pending（幂等防重复提交）
         self._pending: dict[str, tuple] = {}
         self._committed: OrderedDict[str, None] = OrderedDict()
         self._attempt_counter = 0
+        # 独立复用追踪通道（L1/legacy 不进 _pending、attempt_id 保持 None）
+        self._reuse_refs: OrderedDict[str, _ReuseEntry] = OrderedDict()
+        self._reuse_counter = 0
+
+    def _capture_live_dom(self, frame_chain: str = "") -> str | None:
+        fc = format_frame_chain(frame_chain)
+        if self._dom_provider is not None:
+            if fc:
+                try:
+                    return self._dom_provider(frame_chain=fc)
+                except TypeError:
+                    return self._dom_provider()
+            return self._dom_provider()
+        if self._page is None:
+            return None
+        target = self._page
+        if fc:
+            _, real_frame = resolve_real_frame(self._page, fc)
+            if real_frame is None:
+                return None
+            target = real_frame
+        content = getattr(target, "content", None)
+        if not callable(content):
+            return None
+        try:
+            return content()
+        except Exception:  # noqa: BLE001 - 实时 DOM 不可用视为上下文不完整（保守豁免）
+            return None
+
+    def _capture_live_url(self) -> str:
+        if self._url_provider is not None:
+            return self._url_provider()
+        if self._page is None:
+            return ""
+        try:
+            return str(getattr(self._page, "url", "") or "")
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _capture_after_clip(
+        self, selector: str | None, *, frame_chain: str = ""
+    ) -> ElementClip | None:
+        """在新定位器唯一命中后、重试动作执行前采集纯内存局部图（不落盘，不碰 DOM，支持跨 iframe）。"""
+        if not selector or not self._settings.browser.evidence_screenshots:
+            return None
+        fc = format_frame_chain(frame_chain)
+        try:
+            if self._after_clip_provider is not None:
+                if fc:
+                    try:
+                        return self._after_clip_provider(selector, frame_chain=fc)
+                    except TypeError:
+                        return self._after_clip_provider(selector)
+                return self._after_clip_provider(selector)
+            if self._page is None:
+                return None
+            return capture_element_clip(
+                self._page,
+                selector,
+                frame_chain=fc,
+                mask_selectors=self._settings.browser.screenshot_mask_selectors,
+            )
+        except Exception:  # noqa: BLE001 - 取证采集失败绝不阻塞自愈主流程
+            logger.debug("动作前 After 局部取证采集失败（忽略）", exc_info=True)
+            return None
+
+    def _persist_evidence(
+        self,
+        before_bytes: bytes | None,
+        after_clip: ElementClip | None,
+        trace_path: str | None,
+    ) -> SavedEvidence:
+        """压缩落盘 Before/After 视觉取证图并归一化 trace_path（best-effort）。"""
+        try:
+            return persist_evidence(
+                before_bytes=before_bytes,
+                after_clip=after_clip,
+                trace_path=trace_path,
+                evidence_dir=self._settings.browser.evidence_dir,
+                enabled=self._settings.browser.evidence_screenshots,
+            )
+        except Exception:  # noqa: BLE001 - 取证落盘失败不阻塞自愈与审计
+            logger.warning("视觉取证落盘失败（忽略）", exc_info=True)
+            return SavedEvidence(trace_path=trace_path)
+
+    def persist_escalation_evidence(
+        self, before_bytes: bytes | None, trace_path: str | None
+    ) -> SavedEvidence:
+        """供轮次耗尽升级人工路径落盘失败瞬间 Before 图与 trace 路径（无 After 图）。"""
+        return self._persist_evidence(before_bytes, None, trace_path)
+
+    def _register_reuse(self, context: HealingContext, case_ref: CaseRef, source: str) -> str:
+        """登记一次挂起的知识复用（L1/legacy 或 L3），记录重试窗口起始网络错误游标。"""
+        self._reuse_counter += 1
+        reuse_id = f"reuse-{self._reuse_counter}"
+        try:
+            cursor = int(self._network_error_cursor())
+        except Exception:  # noqa: BLE001
+            cursor = 0
+        self._reuse_refs[reuse_id] = _ReuseEntry(
+            ref=case_ref,
+            source=source,
+            element_context=context.element_context,
+            network_error_cursor=cursor,
+        )
+        while len(self._reuse_refs) > self._REUSE_LIMIT:
+            self._reuse_refs.popitem(last=False)
+        return reuse_id
 
     def resolve(self, context: HealingContext, proposal: FixProposal) -> HealOutcome:
         """阈值路由：知识复用 / dry-run 建议 / 成功暂存 / 失败（含人审建议）。"""
+        locator_kind = context.locator_spec.kind if context.locator_spec is not None else "css"
         if proposal.cached_outcome is not None:
+            proposal.cached_outcome.locator_kind = locator_kind
+            if (
+                not self._settings.healing.dry_run
+                and isinstance(proposal.reused_case, CaseRef)
+                and proposal.reused_source
+            ):
+                proposal.cached_outcome.reuse_id = self._register_reuse(
+                    context, proposal.reused_case, proposal.reused_source
+                )
+            # L1 复用同样在重试动作前采集目标局部预览并落盘（Before 与策略路径同源取 context.scene.screenshot）
+            after_clip = self._capture_after_clip(
+                proposal.cached_outcome.new_selector,
+                frame_chain=getattr(context, "frame_chain_key", ""),
+            )
+            evidence = self._persist_evidence(
+                context.scene.screenshot, after_clip, context.scene.trace_path
+            )
             self._record(
-                context.original_selector, proposal.cached_outcome
+                context.original_selector,
+                proposal.cached_outcome,
+                context=context,
+                evidence=evidence,
             )  # 知识复用也记录（供审计）
             return proposal.cached_outcome
-        # 采纳阈值按候选来源策略独立裁决（缺省回退全局）；best=None（策略链全失败）时用全局
-        threshold = (
-            self._settings.healing.accept_threshold(proposal.best.strategy)
-            if proposal.best is not None
-            else self._settings.healing.confidence_threshold
-        )
-        if proposal.best is not None and proposal.best.confidence >= threshold:
+        # 采纳门槛双口径：已校准候选按全局 prob_threshold，未校准候选按 raw_confidence 核验原始分门槛（防封顶错杀）
+        cal_cfg = self._settings.healing.calibration
+        if (
+            proposal.best is not None
+            and cal_cfg.enabled
+            and getattr(proposal.best, "is_calibrated", False)
+        ):
+            meets_threshold = proposal.best.confidence >= cal_cfg.prob_threshold
+        elif proposal.best is not None:
+            raw_score = (
+                proposal.best.raw_confidence
+                if getattr(proposal.best, "raw_confidence", None) is not None
+                else proposal.best.confidence
+            )
+            meets_threshold = raw_score >= self._settings.healing.accept_threshold(
+                proposal.best.strategy
+            )
+        else:
+            meets_threshold = False
+        if proposal.best is not None and meets_threshold:
+            cal_key = proposal.best.calibration_key or proposal.best.strategy
             if self._settings.healing.dry_run:
-                # dry-run：只生成修复建议、不实际应用（不持久化、不换定位器重试），供人审
+                # dry-run：只生成修复建议、不实际应用（不持久化、不换定位器重试、不登记 _reuse_refs）
                 self._emit_proposal(context, proposal.best, proposal.root_cause)
+                after_clip = self._capture_after_clip(
+                    proposal.best.selector, frame_chain=getattr(context, "frame_chain_key", "")
+                )
+                evidence = self._persist_evidence(
+                    context.scene.screenshot, after_clip, context.scene.trace_path
+                )
+                self._record_dry_run(context, proposal.best, evidence=evidence)
                 return HealOutcome(
                     success=False,
                     confidence=proposal.best.confidence,
                     strategy=proposal.best.strategy,
                     root_cause="dry_run",
                     proposed_selector=proposal.best.selector,
+                    locator_kind=locator_kind,
+                    calibration_key=cal_key,
                 )
             outcome = HealOutcome(
                 success=True,
@@ -110,29 +303,150 @@ class PersistenceHandler:
                 confidence=proposal.best.confidence,
                 strategy=proposal.best.strategy,
                 root_cause=proposal.root_cause,
+                locator_kind=locator_kind,
+                calibration_key=cal_key,
             )
             self.stage(context, outcome)  # 暂存，验证后由引擎 commit
+            if isinstance(proposal.reused_case, CaseRef) and proposal.reused_source:
+                outcome.reuse_id = self._register_reuse(
+                    context, proposal.reused_case, proposal.reused_source
+                )
             return outcome
         # 策略链失败：候选不达标 / 定位器不可用 → 写人审建议（fix-proposals）
-        # 优先用 best（兼容外部直接构造的 proposal）；逐候选过滤后 best 为 None 时用 rejected，
-        # 否则被过滤掉的候选信息会连同"为什么没修"一起消失。
         rejected = (
             proposal.best
-            if proposal.best is not None and proposal.best.confidence < threshold
+            if proposal.best is not None and not meets_threshold
             else proposal.rejected
         )
         if rejected is not None:
             self._emit_proposal(context, rejected, proposal.root_cause)
         return HealOutcome(success=False, root_cause=proposal.root_cause)
 
+    def confirm_reuse_success(self, reuse_id: str | None) -> RepairCase | None:
+        """复用重试成功：消费 reuse_id（幂等）并执行 fail_count = max(0, fail_count - 1) 恢复。"""
+        if not reuse_id:
+            return None
+        entry = self._reuse_refs.pop(reuse_id, None)
+        if entry is None:
+            return None
+        record_ok = getattr(self._knowledge, "record_reuse_success", None)
+        if not callable(record_ok):
+            return None
+        try:
+            return record_ok(entry.ref)
+        except Exception:  # noqa: BLE001 - 正向恢复失败不阻断已成功动作
+            logger.warning("复用成功正向衰减写回失败（reuse_id=%s）", reuse_id, exc_info=True)
+            return None
+
+    def handle_reuse_failure(
+        self,
+        reuse_id: str | None,
+        failure: FailureContext | None = None,
+    ) -> ReuseFeedbackResult:
+        """L1/legacy 与 L3 统一保守负反馈裁决（4 重门控全部满足才递增 fail_count，宁漏勿错）。
+
+        关键不变量：绝不读取首轮旧 `context.scene` 或首轮原定位器的诊断结论，所有判定均基于
+        重试窗口独立网络错误流 + 当前实时页面/DOM + 针对 `ref.new_selector` 的新鲜实时诊断。
+        """
+        if not reuse_id:
+            return ReuseFeedbackResult(False, "unknown_reuse_id", "")
+        entry = self._reuse_refs.pop(reuse_id, None)
+        if entry is None:
+            return ReuseFeedbackResult(False, "unknown_reuse_id", "")
+
+        # 门控 1：环境回写开关（不稳定 CI 可置 false，防止 flaky 污染共享知识库）
+        if not should_write_negative_feedback(self._settings.knowledge):
+            logger.debug(
+                "跳过复用负反馈（配置关闭 write_negative_feedback，source=%s）", entry.source
+            )
+            return ReuseFeedbackResult(False, "disabled_by_config", entry.source)
+
+        # 门控 2：重试现场上下文完整（需有非空元素上下文与当前实时 DOM；跨 iframe 须采集目标帧 DOM）
+        fc = format_frame_chain(entry.ref.frame_chain)
+        live_dom = self._capture_live_dom(frame_chain=fc)
+        if (
+            entry.element_context is None
+            or entry.element_context.is_empty
+            or not (live_dom and live_dom.strip())
+        ):
+            logger.debug("跳过复用负反馈（现场上下文不完整，source=%s）", entry.source)
+            return ReuseFeedbackResult(False, "incomplete_context", entry.source)
+
+        # 门控 3：重试窗口内无后端 5xx / 断连 / 请求失败（独立错误流，免疫普通请求滑窗挤压）
+        try:
+            retry_errors = self._network_errors_since(entry.network_error_cursor)
+        except Exception:  # noqa: BLE001
+            retry_errors = []
+        if retry_errors:
+            logger.info(
+                "跳过复用负反馈（重试窗口存在 %d 条网络故障，source=%s）",
+                len(retry_errors),
+                entry.source,
+            )
+            return ReuseFeedbackResult(False, "network_error_present", entry.source)
+
+        # 门控 4：针对复用定位器 ref.new_selector 的新鲜定位类故障判定（A/B/C 三选一，带帧链）
+        pass_reason: str | None = None
+        if _is_strict_mode_failure(failure):
+            pass_reason = "locator_strict_mode"
+        elif self._page is not None and not selector_exists(
+            self._page, entry.ref.new_selector, frame_chain=fc
+        ):
+            pass_reason = "selector_not_unique"
+        else:
+            live_url = self._capture_live_url()
+            fresh_scene = Scene(url=live_url, dom_snapshot=live_dom, frame_chain=fc)
+            diag = self._rule_diagnoser.diagnose(fresh_scene, entry.ref.new_selector, failure)
+            diag_conf = _RULE_DIAG_CONFIDENCE.get(diag, 0.0)
+            if diag in _LOCATOR_FAILURE_CAUSES and diag_conf >= _MIN_LOCATOR_DIAG_CONF:
+                pass_reason = "fresh_locator_diagnosis"
+
+        if pass_reason is None:
+            logger.debug(
+                "跳过复用负反馈（非明确定位故障，source=%s selector=%s）",
+                entry.source,
+                entry.ref.new_selector,
+            )
+            return ReuseFeedbackResult(False, "ambiguous_or_non_locator_failure", entry.source)
+
+        record_fail = getattr(self._knowledge, "record_reuse_failure", None)
+        if not callable(record_fail):
+            return ReuseFeedbackResult(False, "backend_unsupported", entry.source)
+        try:
+            updated = record_fail(entry.ref)
+        except Exception:  # noqa: BLE001 - 负反馈落库失败不掩盖原始业务异常
+            logger.warning("复用负反馈写回失败（source=%s）", entry.source, exc_info=True)
+            return ReuseFeedbackResult(False, "write_error", entry.source)
+        if updated is None:
+            return ReuseFeedbackResult(False, "case_not_found", entry.source)
+        revoked = bool(updated.fail_count >= 2 and not updated.is_verified)
+        logger.info(
+            "已记录复用负反馈（source=%s reason=%s selector=%s fail_count=%d verified_revoked=%s）",
+            entry.source,
+            pass_reason,
+            entry.ref.new_selector,
+            updated.fail_count,
+            revoked,
+        )
+        return ReuseFeedbackResult(
+            recorded=True,
+            reason=pass_reason,
+            source=entry.source,
+            fail_count=updated.fail_count,
+            verified_revoked=revoked,
+        )
+
     def stage(self, context: HealingContext, outcome: HealOutcome) -> None:
-        """暂存待验证的修复：设置 attempt_id 并入 pending。"""
+        """暂存待验证的修复：动作前内存采集 After 局部图，设置 attempt_id 并入 pending（零写盘）。"""
         self._attempt_counter += 1
         outcome.attempt_id = f"heal-{self._attempt_counter}"
-        self._pending[outcome.attempt_id] = (outcome, context)
-        if len(self._pending) >= self._PENDING_LIMIT:
+        after_clip = self._capture_after_clip(
+            outcome.new_selector, frame_chain=getattr(context, "frame_chain_key", "")
+        )
+        self._pending[outcome.attempt_id] = (outcome, context, after_clip)
+        if len(self._pending) > self._PENDING_LIMIT:
             # 上限防膨胀（引擎失败不 commit 时丢弃最旧暂存）——丢弃要可见，不能静默
-            dropped, _ = self._pending.pop(next(iter(self._pending)))
+            dropped, *_ = self._pending.pop(next(iter(self._pending)))
             logger.warning(
                 "自愈暂存超过上限 %d，已丢弃最旧暂存（attempt_id=%s，该修复不会沉淀）",
                 self._PENDING_LIMIT,
@@ -140,7 +454,7 @@ class PersistenceHandler:
             )
 
     def discard_pending(self, attempt_id: str | None) -> None:
-        """显式丢弃一条暂存：二次自愈替换 `_last_heal_outcome` 前调用。
+        """显式丢弃一条暂存：二次自愈替换 `_last_heal_outcome` 或重试失败时释放内存态暂存图。
 
         被替换的暂存永远不会收到 commit；留在 `_pending` 里只会占额度并掩盖"这次修复没沉淀"。
         """
@@ -150,23 +464,47 @@ class PersistenceHandler:
             logger.warning("自愈暂存被显式丢弃（attempt_id=%s，改用后续修复尝试）", attempt_id)
 
     def commit_pending(self, attempt_id: str) -> None:
-        """验证成功后沉淀知识 + 审计。按 attempt_id 幂等：已提交/未知 id → no-op。"""
+        """验证成功后沉淀知识 + 落盘视觉取证 + 审计。按 attempt_id 幂等：已提交/未知 id → no-op。"""
         if attempt_id in self._committed:
             return
         payload = self._pending.get(attempt_id)
         if payload is None:
             return
-        outcome, context = payload
-        self._persist(context, outcome)  # 内部不抛异常（失败记日志）
+        if len(payload) == 3:
+            outcome, context, after_clip = payload
+        else:
+            outcome, context = payload
+            after_clip = None
+        if after_clip is not None:
+            self._persist(context, outcome, after_clip=after_clip)  # 内部不抛异常（失败记日志）
+        else:
+            self._persist(context, outcome)  # 无 After 暂存图时保持 2 参数调用兼容外部替身
         self._committed[attempt_id] = None
         # 幂等窗口有界，防长会话/长跑用例无界增长（只影响极旧的重复提交判定）
         while len(self._committed) > self._COMMITTED_LIMIT:
             self._committed.popitem(last=False)
         self._pending.pop(attempt_id, None)
 
-    def _persist(self, context: HealingContext, outcome: HealOutcome) -> None:
-        """修复成功后：写入知识库（供后续命中复用）+ 可选人审建议 + 审计。"""
+    def _persist(
+        self,
+        context: HealingContext,
+        outcome: HealOutcome,
+        *,
+        after_clip: ElementClip | None = None,
+    ) -> None:
+        """修复成功后：写入知识库（供后续命中复用）+ 落盘取证 + 可选人审建议 + 审计。"""
         # 沉淀失败不影响已成功的自愈结果；但不能静默吞错，记 warning。
+        fc_key = getattr(context, "frame_chain_key", "")
+        fc_chain = getattr(context, "frame_chain", ())
+        verified = not selector_exists(
+            self._page,
+            context.original_selector,
+            spec=context.locator_spec,
+            frame_chain=fc_chain,
+        )
+        evidence = self._persist_evidence(
+            context.scene.screenshot, after_clip, context.scene.trace_path
+        )
         try:
             repair_key: str | None = None
             embedding: bytes | None = None
@@ -177,7 +515,7 @@ class PersistenceHandler:
                 # 静态上下文（tag_path 为空）不产生键，防同页碰撞（与查询侧门控对称）。
                 if element_context.tag_path:
                     repair_key = compute_repair_key(
-                        context.page_fingerprint, element_context.tag_path
+                        context.page_fingerprint, element_context.tag_path, frame_chain=fc_key
                     )
                 if self._embedding is not None:
                     # 文本为空 / 向量不可比较 → 不写 embedding（embedding=None +
@@ -194,6 +532,11 @@ class PersistenceHandler:
                         )
                     else:
                         embedding_version = self._embedding.embedding_version
+            locator_kind = (
+                context.locator_spec.kind
+                if context.locator_spec is not None
+                else outcome.locator_kind
+            )
             self._knowledge.add_repair(
                 RepairCase(
                     original_selector=context.original_selector,
@@ -210,9 +553,12 @@ class PersistenceHandler:
                     embedding=embedding,
                     embedding_version=embedding_version,
                     created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    locator_kind=locator_kind,
+                    frame_chain=fc_key,
                 )
             )
-            # 修复写回代码的人审清单——生成「原→新」PR 化建议（不自动改库），供人确认后合入
+            # 修复写回代码的人审清单——生成「原→新」PR 化建议（不自动改库），供人确认后合入；
+            # 显式从 context.locator_spec 透传定位规格，不写图片路径且严禁写 trace_path。
             if self._settings.healing.fix_proposals:
                 try:
                     from selfheal.reporting.fix_proposals import write_fix_proposal
@@ -224,22 +570,52 @@ class PersistenceHandler:
                         confidence=outcome.confidence,
                         page_url=context.scene.url,
                         root_cause=outcome.root_cause,
-                        verified=not selector_exists(self._page, context.original_selector),
+                        verified=verified,
+                        defined_at=context.defined_at,
+                        invoked_at=context.invoked_at,
+                        test_nodeid=context.test_nodeid,
+                        locator_kind=locator_kind,
+                        locator_spec=context.locator_spec,
+                        calibration_key=outcome.calibration_key,
                     )
                 except Exception:  # noqa: BLE001 - 建议写出失败不影响已成功的自愈
                     logger.warning("修复建议写出失败", exc_info=True)
         except Exception:  # noqa: BLE001 - 沉淀失败不影响已成功的自愈
             logger.warning("知识沉淀失败（自愈本身已成功）", exc_info=True)
-        self._record(context.original_selector, outcome)
+        self._record(
+            context.original_selector,
+            outcome,
+            context=context,
+            evidence=evidence,
+            verified=verified,
+        )
 
-    def _record(self, original_selector: str, outcome: HealOutcome) -> None:
+    def _record(
+        self,
+        original_selector: str,
+        outcome: HealOutcome,
+        *,
+        context: HealingContext | None = None,
+        evidence: SavedEvidence | None = None,
+        verified: bool | None = None,
+    ) -> None:
         """记录一次成功自愈（含知识复用），供审计与指标统计。审计失败不影响主流程。"""
         try:
             # 真自愈 vs flaky——修复后原定位器**仍不可用**（不存在 / 多命中）→ 真修复（verified=True）；
             # 原定位器已恢复可用 → 失败是瞬时的（flaky，verified=False），勿把偶发绿计为修复成功。
             # 口径用"唯一命中"：多命中的旧定位器重试同样会 strict-mode 失败（结构性不可用）；
             # 可见 / enabled 属瞬态（如提交后按钮置灰），不计入真修复判定。
-            verified = not selector_exists(self._page, original_selector)
+            spec = context.locator_spec if context is not None else None
+            fc_chain = getattr(context, "frame_chain", ()) if context is not None else ()
+            fc_key = getattr(context, "frame_chain_key", "") if context is not None else ""
+            is_verified = (
+                verified
+                if verified is not None
+                else not selector_exists(
+                    self._page, original_selector, spec=spec, frame_chain=fc_chain
+                )
+            )
+            locator_kind = spec.kind if spec is not None else outcome.locator_kind
             self._reporter.record(
                 HealingRecord(
                     original_selector=original_selector,
@@ -248,18 +624,61 @@ class PersistenceHandler:
                     confidence=outcome.confidence,
                     root_cause=outcome.root_cause,
                     success=True,
-                    verified=verified,
+                    verified=is_verified,
                     round=outcome.round,
+                    defined_at=context.defined_at if context is not None else None,
+                    invoked_at=context.invoked_at if context is not None else None,
+                    test_nodeid=context.test_nodeid if context is not None else None,
+                    locator_kind=locator_kind,
+                    calibration_key=outcome.calibration_key,
+                    before_image=evidence.before_image if evidence is not None else None,
+                    after_image=evidence.after_image if evidence is not None else None,
+                    trace_path=evidence.trace_path if evidence is not None else None,
+                    frame_chain=fc_key,
                 )
             )
         except Exception:  # noqa: BLE001 - 审计失败不影响已成功的自愈
             logger.warning("自愈审计记录失败", exc_info=True)
+
+    def _record_dry_run(
+        self,
+        context: HealingContext,
+        best: Any,
+        *,
+        evidence: SavedEvidence | None = None,
+    ) -> None:
+        """dry_run 模式下写一条未执行的审计记录（不计成功、不标真自愈、不触发升级）。"""
+        try:
+            locator_kind = context.locator_spec.kind if context.locator_spec is not None else "css"
+            self._reporter.record(
+                HealingRecord(
+                    original_selector=context.original_selector,
+                    new_selector=None,
+                    strategy=best.strategy,
+                    confidence=best.confidence,
+                    root_cause="dry_run",
+                    success=False,
+                    verified=False,
+                    defined_at=context.defined_at,
+                    invoked_at=context.invoked_at,
+                    test_nodeid=context.test_nodeid,
+                    locator_kind=locator_kind,
+                    calibration_key=getattr(best, "calibration_key", None) or best.strategy,
+                    before_image=evidence.before_image if evidence is not None else None,
+                    after_image=evidence.after_image if evidence is not None else None,
+                    trace_path=evidence.trace_path if evidence is not None else None,
+                    frame_chain=getattr(context, "frame_chain_key", ""),
+                )
+            )
+        except Exception:  # noqa: BLE001 - 审计记录失败不阻塞建议生成
+            logger.warning("dry_run 审计记录失败", exc_info=True)
 
     def _emit_proposal(self, context: HealingContext, best, root_cause: str | None) -> None:
         """把「原→新」建议写出（fix-proposals），供人审后手动采纳。best-effort。"""
         try:
             from selfheal.reporting.fix_proposals import write_fix_proposal
 
+            locator_kind = context.locator_spec.kind if context.locator_spec is not None else "css"
             write_fix_proposal(
                 original_selector=context.original_selector,
                 new_selector=best.selector,
@@ -268,6 +687,12 @@ class PersistenceHandler:
                 page_url=context.scene.url,
                 root_cause=root_cause,
                 verified=False,
+                defined_at=context.defined_at,
+                invoked_at=context.invoked_at,
+                test_nodeid=context.test_nodeid,
+                locator_kind=locator_kind,
+                locator_spec=context.locator_spec,
+                calibration_key=getattr(best, "calibration_key", None) or best.strategy,
             )
         except Exception:  # noqa: BLE001 - 建议写出失败不阻塞
             logger.warning("fix-proposal 建议写出失败", exc_info=True)

@@ -143,7 +143,7 @@ class _ListenerPage:
     """
 
     def __init__(self, with_remove: bool = True):
-        self.listeners: dict[str, list] = {"request": [], "response": []}
+        self.listeners: dict[str, list] = {"request": [], "response": [], "requestfailed": []}
         self.removed: list[tuple] = []
         self._with_remove = with_remove
 
@@ -183,8 +183,12 @@ def test_l3_detach_removes_listeners_and_stops_counting():
     assert len(collector.capture().network_logs) == 2
 
     collector.detach()
-    assert [event for event, _ in page.removed] == ["request", "response"]  # 两类都摘掉
-    assert page.listeners == {"request": [], "response": []}  # 页面上已无残留监听
+    assert [event for event, _ in page.removed] == ["request", "requestfailed", "response"]
+    assert page.listeners == {
+        "request": [],
+        "requestfailed": [],
+        "response": [],
+    }  # 页面上已无残留监听
 
     page.emit("request", _Req())
     page.emit("response", _Req())
@@ -198,7 +202,7 @@ def test_l3_detach_is_idempotent_and_close_aliases_it():
     collector.detach()
     collector.detach()
     collector.close()
-    assert len(page.removed) == 2  # 只有首次 detach 真正摘除两个事件
+    assert len(page.removed) == 3  # 只有首次 detach 真正摘除三个网络事件
 
     # 无监听可摘时 detach/close 仍安全（含无 page 的纯逻辑实例）
     SceneCollector(None).close()

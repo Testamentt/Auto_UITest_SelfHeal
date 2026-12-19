@@ -63,7 +63,8 @@ def build_summary(
     """
     total = len(records)
     success = sum(1 for r in records if r.get("success"))
-    verified = sum(1 for r in records if r.get("verified"))
+    # 与 metrics.compute_metrics 口径严格一致：只有 success=True 才参与"真自愈"计数
+    verified = sum(1 for r in records if r.get("success") and r.get("verified"))
     # strategy=None（如豁免记录）不计入分布——与 metrics.compute_metrics
     # 的 `if r.strategy:` 口径对齐，避免通知里出现 "None" 键。
     strategies = dict(Counter(r["strategy"] for r in records if r.get("strategy")))
@@ -91,8 +92,9 @@ def _summary_lines(s: dict[str, Any]) -> list[str]:
     cost = s.get("cost") or {}
     if cost:
         lines.append(
-            f"模型成本：LLM {cost.get('llm_calls', 0)} 次 / VLM {cost.get('vlm_calls', 0)} 次，"
-            f"约 ¥{cost.get('total_cost', 0.0):.4f}"
+            f"模型成本：LLM {int(cost.get('llm_calls') or 0)} 次 / "
+            f"VLM {int(cost.get('vlm_calls') or 0)} 次，"
+            f"约 ¥{float(cost.get('total_cost') or 0.0):.4f}"
         )
     if s.get("failed_jobs"):
         lines.append(f"失败 job：{', '.join(s['failed_jobs'])}")

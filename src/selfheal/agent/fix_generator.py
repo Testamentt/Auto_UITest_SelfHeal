@@ -14,6 +14,12 @@ from __future__ import annotations
 import logging
 from dataclasses import replace
 
+from selfheal.agent.confidence import (
+    KEY_KNOWLEDGE_L1,
+    KEY_KNOWLEDGE_LEGACY,
+    apply_bucket_calibration,
+    strategy_has_calibrated_bucket,
+)
 from selfheal.agent.context import (
     FixProposal,
     HealingContext,
@@ -26,15 +32,30 @@ from selfheal.agent.strategies import SemanticStrategy, VisualStrategy
 from selfheal.agent.strategies.base import RepairCandidate
 from selfheal.agent.strategies.semantic import L3Thresholds
 from selfheal.config import Settings
-from selfheal.dom import compute_repair_key
-from selfheal.knowledge.base import KnowledgeBackend
-from selfheal.knowledge.schema import RepairQuery
+from selfheal.dom import compute_repair_key, is_xpath_selector
+from selfheal.knowledge.base import KnowledgeBackend, fail_decay_weight
+from selfheal.knowledge.schema import CaseRef, RepairQuery
 from selfheal.llm._exceptions import CircuitOpenError
 
 logger = logging.getLogger(__name__)
 
 # 按策略阈值配置的键名清单（与 strategy_order 的未知名 warning 对称）
 _THRESHOLD_KEY_FIELDS = ("strategy_thresholds", "strategy_early_accept")
+
+
+def _candidate_meets_threshold(candidate: RepairCandidate | None, healing_cfg) -> bool:
+    """按双阈值口径判定候选是否达标：已校准走 prob_threshold，未校准按 raw_confidence 走原始分门槛。"""
+    if candidate is None:
+        return False
+    cal_cfg = getattr(healing_cfg, "calibration", None)
+    if cal_cfg is not None and cal_cfg.enabled and getattr(candidate, "is_calibrated", False):
+        return candidate.confidence >= cal_cfg.prob_threshold
+    raw = (
+        candidate.raw_confidence
+        if getattr(candidate, "raw_confidence", None) is not None
+        else candidate.confidence
+    )
+    return raw >= healing_cfg.accept_threshold(candidate.strategy)
 
 
 def _better_rejected(
@@ -135,9 +156,10 @@ class FixGenerator:
             use_knowledge
             and not dry_run
             and self._settings.healing.knowledge_first
-            and (cached := self.lookup_knowledge(context)) is not None
+            and (hit := self.lookup_knowledge_with_ref(context)) is not None
         ):
-            return FixProposal(cached_outcome=cached)
+            cached, case_ref, source = hit
+            return FixProposal(cached_outcome=cached, reused_case=case_ref, reused_source=source)
         # 2) 规则式诊断（零成本恒跑）：成功路径的根因归因，不触发 LLM
         root_cause = self._rule_diagnoser.diagnose(
             context.scene, context.original_selector, failure
@@ -146,13 +168,8 @@ class FixGenerator:
         #    旧实现先按原始置信度取最大、再用赢家自己的阈值裁决：高置信但未达自身阈值的候选
         #    会遮蔽低置信但已达标的候选（heuristic 0.75/阈值 0.8 遮蔽 visual 0.62/阈值 0.6）。
         best, rejected = self._select_candidates(context, action)
-        # 采纳按该策略的独立阈值裁决（缺省回退全局 confidence_threshold）；best=None 时用全局
-        threshold = (
-            self._settings.healing.accept_threshold(best.strategy)
-            if best is not None
-            else self._settings.healing.confidence_threshold
-        )
-        if best is not None and best.confidence >= threshold:
+        if _candidate_meets_threshold(best, self._settings.healing):
+            assert best is not None
             # 低置信度成功（[threshold, llm_diagnose_threshold)）也补 LLM 归因，
             # 丰富审计与人审清单；高置信成功直接用规则归因，省一次 LLM 调用。
             if (
@@ -163,7 +180,12 @@ class FixGenerator:
                     context.scene, context.original_selector, failure
                 )
                 self._bump_diag_count()
-            return FixProposal(best=best, root_cause=root_cause)
+            return FixProposal(
+                best=best,
+                root_cause=root_cause,
+                reused_case=best.reused_case,
+                reused_source=best.reused_source,
+            )
         # 策略链失败（无候选或置信度不足）：LLM 深挖归因，供人审清单/失败报告（诊断后置）
         if self._llm_diagnoser is not None:
             root_cause = self._llm_diagnoser.diagnose(
@@ -173,55 +195,73 @@ class FixGenerator:
         # rejected 一并带出：失败路径的人审建议要用它，过滤不能顺手丢掉审计信息
         return FixProposal(best=best, root_cause=root_cause, rejected=rejected)
 
-    def lookup_knowledge(self, context: HealingContext) -> HealOutcome | None:
-        """知识库优先查询：L1 repair_key 精确命中硬短路；未中回退旧式 selector+指纹检索。
+    def lookup_knowledge_with_ref(
+        self, context: HealingContext
+    ) -> tuple[HealOutcome, CaseRef, str] | None:
+        """知识库优先查询（带 CaseRef 与来源标签）：L1 repair_key 精确命中优先，未中回退 legacy。
 
-        经知识库门面 query() 按优先级取候选（L1 → legacy），此处只做置信度边界 + 缓存验证
-        （编排决策保留在调用方）；对 L1 候选命中递增热度并标注 root_cause=cached_l1。
+        阶段 3：
+        - 单动作跨轮去重：跳过 `context.excluded_selectors` 中已失败的定位器；
+        - 失败衰减门槛：采用 `effective_conf = conf * (0.7 ** fail_count)` 与策略阈值比较
+          （例：0.9 * 0.7^2 = 0.441 < 0.6，连败 2 次的 L1 案例自动退出短路）。
         """
+        fc_key = getattr(context, "frame_chain_key", "")
+        fc_chain = getattr(context, "frame_chain", ())
         repair_key: str | None = None
         element_context = context.element_context
-        # v2：repair_key = md5(page_fingerprint|tag_path)，不含文本。
-        # 仅当有结构上下文（tag_path 非空）才提供 key：静态兜底上下文 tag_path 为空，
-        # 若照常计算会使同页所有静态失败折叠成同一键（碰撞、跨用例误命中）→ 只走旧式检索。
         if (
             element_context is not None
             and not element_context.is_empty
             and element_context.tag_path
         ):
-            repair_key = compute_repair_key(context.page_fingerprint, element_context.tag_path)
+            repair_key = compute_repair_key(
+                context.page_fingerprint, element_context.tag_path, frame_chain=fc_key
+            )
         for case, source in self._knowledge.query(
             RepairQuery(
                 original_selector=context.original_selector,
                 dom_fingerprint=context.dom_fingerprint,
                 repair_key=repair_key,
+                frame_chain=fc_key,
             )
         ):
-            # 读取时校验置信度边界（None/越界按未命中），防脏数据进入复用；再验证缓存选择器**唯一命中**。
-            # 复用门槛与案例来源策略的独立阈值对齐（缺省回退全局），知识复用不用单一全局尺子；
-            # 缓存选择器按唯一性校验：失效 / 多命中一律不复用，防脏案例回流（可见性属瞬态，不在此判）。
+            # 阶段 5 帧链强校验（纵深防御，确保跨帧绝不串用 L1/legacy 缓存）
+            if (getattr(case, "frame_chain", "") or "") != fc_key:
+                continue
+            if case.new_selector in context.excluded_selectors:
+                continue
             conf = case.confidence
-            if (
-                conf is None
-                or not (0.0 <= conf <= 1.0)
-                or conf < self._settings.healing.accept_threshold(case.strategy or "knowledge")
+            if conf is None or not (0.0 <= conf <= 1.0):
+                continue
+            effective_conf = conf * fail_decay_weight(case.fail_count)
+            if effective_conf < self._settings.healing.accept_threshold(
+                case.strategy or "knowledge"
             ):
                 continue
-            if not selector_exists(self._page, case.new_selector):
+            if not selector_exists(self._page, case.new_selector, frame_chain=fc_chain):
                 continue
             if source == "l1":
                 self._bump_hit(case)
                 root_cause = "cached_l1"
+                cal_key = KEY_KNOWLEDGE_L1
             else:
                 root_cause = "cached"
-            return HealOutcome(
+                cal_key = KEY_KNOWLEDGE_LEGACY
+            outcome = HealOutcome(
                 success=True,
                 new_selector=case.new_selector,
-                confidence=case.confidence,
+                confidence=round(effective_conf, 3),
                 strategy="knowledge",
                 root_cause=root_cause,
+                calibration_key=cal_key,
             )
+            return outcome, CaseRef.from_case(case), source
         return None
+
+    def lookup_knowledge(self, context: HealingContext) -> HealOutcome | None:
+        """知识库优先查询（兼容既有签名，仅返回 HealOutcome）。"""
+        hit = self.lookup_knowledge_with_ref(context)
+        return hit[0] if hit is not None else None
 
     def _warn_unknown_threshold_keys(self) -> None:
         """`strategy_thresholds` / `strategy_early_accept` 里的未登记策略名各记一次 warning。
@@ -284,10 +324,22 @@ class FixGenerator:
         """
         self._warn_unknown_threshold_keys()
         require_actionable = action_requires_actionability(action)
+        cal_cfg = self._settings.healing.calibration
+        cal_enabled = bool(cal_cfg.enabled)
+        emb_ver = (
+            str(getattr(self._embedding, "embedding_version", "") or "")
+            if self._embedding is not None
+            else ""
+        )
+        strategy_order = list(self._settings.healing.strategy_order)
+
         best: RepairCandidate | None = None
         best_actionable = False
+        uncal_best: RepairCandidate | None = None
+        uncal_best_actionable = False
         rejected: RepairCandidate | None = None
-        for name in self._settings.healing.strategy_order:
+
+        for idx, name in enumerate(strategy_order):
             strategy_cls = self._strategy_registry.get(name)
             if strategy_cls is None:
                 # 未知策略名不再静默跳过，记 warning 便于排查配置笔误
@@ -315,9 +367,37 @@ class FixGenerator:
                     name,
                     candidate.strategy,
                 )
-                candidate = replace(candidate, strategy=name)
+                candidate = replace(
+                    candidate,
+                    strategy=name,
+                    calibration_key=candidate.calibration_key or name,
+                )
+            elif candidate.calibration_key is None:
+                candidate = replace(candidate, calibration_key=name)
+            # 0) 单动作跨轮去重：跳过本动作已尝试且失败的定位器
+            if candidate.selector in context.excluded_selectors:
+                logger.debug(
+                    "策略 %s 候选 %s 已在本动作前置轮次失败，跳过",
+                    name,
+                    candidate.selector,
+                )
+                continue
+            # 0.5) open Shadow DOM 强制禁 XPath（Playwright XPath 无法穿透 shadowRoot）
+            has_shadow = bool(
+                context.scene.native_elements
+                and any(getattr(el, "in_shadow", False) for el in context.scene.native_elements)
+            )
+            if has_shadow and is_xpath_selector(candidate.selector):
+                logger.warning(
+                    "策略 %s 在 Shadow DOM 场景输出了 XPath 定位器（Playwright 无法穿透），已拒绝：%s",
+                    name,
+                    candidate.selector,
+                )
+                rejected = _better_rejected(rejected, candidate)
+                continue
             # ① 唯一性（硬）：多命中在重试时必抛 strict-mode violation（非超时，不会二次自愈）
-            if not selector_exists(self._page, candidate.selector):
+            fc_chain = getattr(context, "frame_chain", ())
+            if not selector_exists(self._page, candidate.selector, frame_chain=fc_chain):
                 logger.warning(
                     "策略 %s 的候选定位器非唯一命中（或页面不可读），已跳过：%s",
                     name,
@@ -325,31 +405,142 @@ class FixGenerator:
                 )
                 rejected = _better_rejected(rejected, candidate)
                 continue
-            # ② 逐候选按自身阈值过滤：不达标者不得参与比较，否则会遮蔽后续达标候选
-            accept = self._settings.healing.accept_threshold(name)
-            if candidate.confidence < accept:
-                logger.info(
-                    "策略 %s 候选置信度 %.3f 未达该策略阈值 %.3f，不参与择优",
-                    name,
-                    candidate.confidence,
-                    accept,
+
+            if not cal_enabled:
+                # ② 未启用分桶校准：沿用既有按策略原始分阈值路径（零回归）
+                accept = self._settings.healing.accept_threshold(name)
+                if candidate.confidence < accept:
+                    logger.info(
+                        "策略 %s 候选置信度 %.3f 未达该策略阈值 %.3f，不参与择优",
+                        name,
+                        candidate.confidence,
+                        accept,
+                    )
+                    rejected = _better_rejected(rejected, candidate)
+                    continue
+                actionable = (
+                    selector_actionable(self._page, candidate.selector, frame_chain=fc_chain)
+                    if require_actionable
+                    else True
                 )
-                rejected = _better_rejected(rejected, candidate)
+                if best is None or candidate.confidence > best.confidence:
+                    best, best_actionable = candidate, actionable
+                elif candidate.confidence == best.confidence and actionable and not best_actionable:
+                    best, best_actionable = candidate, True
+                if (
+                    best is not None
+                    and (best_actionable or not require_actionable)
+                    and candidate.confidence >= self._settings.healing.early_accept_for(name)
+                ):
+                    return best, rejected
                 continue
-            # 可交互性只在动作要求时才探测：set_input_files 对隐藏 input 同样可用，探测纯属多花往返
-            actionable = (
-                selector_actionable(self._page, candidate.selector) if require_actionable else True
+
+            # --- 阶段 5 P2-3：启用分桶校准后的互斥双通道择优 ---
+            raw_conf = candidate.confidence
+            cal_key = candidate.calibration_key or name
+            mapped_conf, is_cal = apply_bucket_calibration(
+                cal_key, raw_conf, cal_cfg, embedding_version=emb_ver
             )
-            # 择优：置信度优先；同分时让可交互者胜出（确定性 tie-break）
-            if best is None or candidate.confidence > best.confidence:
-                best, best_actionable = candidate, actionable
-            elif candidate.confidence == best.confidence and actionable and not best_actionable:
-                best, best_actionable = candidate, True
-            # ③ 早接受（省钱）：要求可交互的动作只在候选当前可交互时短路，避免跳过后续更可用的策略
-            if (actionable or not require_actionable) and candidate.confidence >= (
-                self._settings.healing.early_accept_for(name)
-            ):
-                return candidate, rejected
+            if is_cal:
+                # 主通道（已校准概率空间）：全局 prob_threshold + prob_early_accept
+                cal_cand = replace(
+                    candidate,
+                    confidence=mapped_conf,
+                    raw_confidence=raw_conf,
+                    is_calibrated=True,
+                )
+                if cal_cand.confidence < cal_cfg.prob_threshold:
+                    logger.info(
+                        "策略 %s（已校准 %s）后验概率 %.3f 未达全局 prob_threshold %.3f，不参与择优",
+                        name,
+                        cal_key,
+                        cal_cand.confidence,
+                        cal_cfg.prob_threshold,
+                    )
+                    rejected = _better_rejected(rejected, cal_cand)
+                    continue
+                actionable = (
+                    selector_actionable(self._page, cal_cand.selector, frame_chain=fc_chain)
+                    if require_actionable
+                    else True
+                )
+                if best is None or cal_cand.confidence > best.confidence:
+                    best, best_actionable = cal_cand, actionable
+                elif cal_cand.confidence == best.confidence and actionable and not best_actionable:
+                    best, best_actionable = cal_cand, True
+                if (
+                    best is not None
+                    and (best_actionable or not require_actionable)
+                    and cal_cand.confidence >= cal_cfg.prob_early_accept
+                ):
+                    return best, rejected
+            else:
+                # 独立降级通道（未校准 <50 或无匹配桶）：先用原分过 raw_threshold，再封顶展示；
+                # 严禁与已校准主通道混排，且仅当下游存在已校准桶时才抑制早接受短路（防成本爆炸）。
+                uncal_cand = replace(
+                    candidate,
+                    confidence=mapped_conf,
+                    raw_confidence=raw_conf,
+                    is_calibrated=False,
+                )
+                raw_accept = self._settings.healing.accept_threshold(name)
+                if raw_conf < raw_accept:
+                    logger.info(
+                        "策略 %s（未校准降级通道）原始分 %.3f 未达 raw_threshold %.3f，不参与择优",
+                        name,
+                        raw_conf,
+                        raw_accept,
+                    )
+                    rejected = _better_rejected(rejected, uncal_cand)
+                    continue
+                actionable = (
+                    selector_actionable(self._page, uncal_cand.selector, frame_chain=fc_chain)
+                    if require_actionable
+                    else True
+                )
+                uncal_best_raw = (
+                    (
+                        uncal_best.raw_confidence
+                        if uncal_best.raw_confidence is not None
+                        else uncal_best.confidence
+                    )
+                    if uncal_best is not None
+                    else -1.0
+                )
+                if uncal_best is None or raw_conf > uncal_best_raw:
+                    uncal_best, uncal_best_actionable = uncal_cand, actionable
+                elif raw_conf == uncal_best_raw and actionable and not uncal_best_actionable:
+                    uncal_best, uncal_best_actionable = uncal_cand, True
+                downstream_has_calibrated = any(
+                    strategy_has_calibrated_bucket(nxt, cal_cfg, embedding_version=emb_ver)
+                    for nxt in strategy_order[idx + 1 :]
+                )
+                if (
+                    best is None
+                    and not downstream_has_calibrated
+                    and uncal_best is not None
+                    and (uncal_best_actionable or not require_actionable)
+                    and raw_conf >= self._settings.healing.early_accept_for(name)
+                ):
+                    logger.info(
+                        "未校准策略 %s 原始分 %.3f 达早接受门槛且下游无已校准桶，允许早接受短路：%s",
+                        name,
+                        raw_conf,
+                        uncal_best.selector,
+                    )
+                    return uncal_best, rejected
+
+        if cal_enabled and best is None and uncal_best is not None:
+            logger.info(
+                "已校准主通道无合格候选，回退未校准降级通道（strategy=%s, raw=%.3f, capped=%.3f）",
+                uncal_best.strategy,
+                uncal_best.raw_confidence
+                if uncal_best.raw_confidence is not None
+                else uncal_best.confidence,
+                uncal_best.confidence,
+            )
+            best, best_actionable = uncal_best, uncal_best_actionable
+
         if require_actionable and best is not None and not best_actionable:
             logger.info(
                 "最优候选当前不可交互（动作=%s），仍采纳并交 Playwright 自动等待：%s",
@@ -365,7 +556,7 @@ class FixGenerator:
         L3 阈值由 `settings.knowledge.semantic` 注入（可按被测系统标定，不必发版）。
         client 包一层计数代理，真实 LLM/VLM 调用计入 reporter.stats。
         """
-        if strategy_cls is SemanticStrategy:
+        if isinstance(strategy_cls, type) and issubclass(strategy_cls, SemanticStrategy):
             return strategy_cls(
                 client=self._counting_client(self._llm_client, "llm_calls"),
                 knowledge=self._knowledge if self._embedding is not None else None,
@@ -373,11 +564,16 @@ class FixGenerator:
                 page_fingerprint=context.page_fingerprint,
                 element_context=context.element_context,
                 review_writer=self._review_writer,  # L3 人审清单收敛出口
-                page=self._page,  # L3 采纳前验证候选 selector 仍唯一命中
+                page=self._page,  # 兼容既有调用点
                 shrink_self_reported=self._settings.healing.shrink_self_reported,  # 自报置信度收缩
                 thresholds=L3Thresholds.from_config(self._settings.knowledge.semantic),  # 阈值外置
+                zero_shot_cfg=self._settings.healing.zero_shot_semantic,  # L2.5 零样本配置
+                excluded_selectors=context.excluded_selectors,  # 跨轮去重
+                selector_validator=lambda sel: selector_exists(
+                    self._page, sel, frame_chain=getattr(context, "frame_chain", ())
+                ),  # 显式唯一性校验注入（含帧链）
             )
-        if strategy_cls is VisualStrategy:
+        if isinstance(strategy_cls, type) and issubclass(strategy_cls, VisualStrategy):
             return strategy_cls(client=self._counting_client(self._vision_client, "vlm_calls"))
         return strategy_cls()
 

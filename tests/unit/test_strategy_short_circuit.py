@@ -51,13 +51,13 @@ def test_short_circuit_skips_costly_strategies():
 
 def test_no_short_circuit_when_below_threshold():
     """启发式无强信号（<early_accept）→ 仍尝试 semantic（LLM 被调用）。"""
-    dom = '<html><body><button data-testid="go-btn">Go</button></body></html>'
+    dom = '<html><body><button data-testid="go-btn">Continue</button></body></html>'
     scene = Scene(url="x", dom_snapshot=dom)
     reply = json.dumps({"selector": '[data-testid="go-btn"]', "confidence": 0.9})
     fake_llm = FakeLLMClient(responses=[reply])
 
-    # 描述须为意图闸门提供依据（词元 go），又不能构成 _score 的强子串信号
-    # （`Go`/`go-btn` 会命中 0.85+ 强信号把启发式短路打开，就测不到"未短路"分支）
+    # 描述须为意图闸门提供依据（词元 go 命中 data-testid="go-btn"），又不能构成 _score 的强包含信号
+    # （若按钮文本含 Go 会命中 0.85+ 强信号把启发式短路打开，就测不到"未短路"分支）
     best = _orch(llm=fake_llm)._best_candidate(scene, "#totally-unrelated-xyz", "go 按钮")
 
     assert fake_llm.calls  # semantic 被调用（未短路）

@@ -41,7 +41,8 @@ def _default_db_path() -> str:
 
 def list_cases(db_path: str, limit: int = 20) -> list[tuple]:
     """只读列出最近案例（独立连接，避免为"看一眼"而实例化整个 store）。"""
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    uri = f"{Path(db_path).resolve().as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True)
     try:
         conn.row_factory = sqlite3.Row
         return conn.execute(_LIST_SQL, (limit,)).fetchall()
@@ -56,6 +57,19 @@ def _keys_for_selector(store: SqliteKnowledgeStore, selector: str) -> list[str]:
         (selector,),
     ).fetchall()
     return [row["repair_key"] for row in rows]
+
+
+def _existing_keys(store: SqliteKnowledgeStore, keys: list[str]) -> list[str]:
+    """过滤出库里实际存在的 repair_key，防止对不存在的 key 假报标记成功。"""
+    if not keys:
+        return []
+    placeholders = ",".join("?" for _ in keys)
+    rows = store._conn.execute(  # noqa: SLF001 - 脚本内直读校验存在性
+        f"SELECT DISTINCT repair_key FROM repairs WHERE repair_key IN ({placeholders})",
+        keys,
+    ).fetchall()
+    existing = {row["repair_key"] for row in rows}
+    return [key for key in keys if key in existing]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -82,9 +96,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{'repair_key':<34} {'verified':<9} {'conf':<6} selector → new_selector")
         for row in rows:
             key = row["repair_key"] or "(无 L1 键)"
+            conf_raw = row["confidence"]
+            conf_str = f"{float(conf_raw):.2f}" if conf_raw is not None else "0.00"
             print(
                 f"{key:<34} {str(bool(row['is_verified'])):<9} "
-                f"{row['confidence']:<6} {row['original_selector']} → {row['new_selector']}"
+                f"{conf_str:<6} {row['original_selector']} → {row['new_selector']}"
             )
         if not (args.repair_key or args.selector):
             return 0
@@ -98,6 +114,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.selector:
             keys.extend(_keys_for_selector(store, args.selector))
         keys = [key for key in dict.fromkeys(keys) if key]
+        keys = _existing_keys(store, keys)
         if not keys:
             print("没有命中任何案例：请用 --list 查看可用 repair_key（或确认 --selector 拼写）")
             return 1

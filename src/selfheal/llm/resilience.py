@@ -30,6 +30,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import random
 import threading
@@ -38,6 +39,7 @@ from collections.abc import Callable, MutableMapping
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, TypeVar
+from urllib.parse import urlsplit, urlunsplit
 
 from selfheal.llm._exceptions import CircuitOpenError, TransientUnavailableError, UnavailableError
 from selfheal.llm.base import LLMClient, VisionClient
@@ -184,8 +186,8 @@ class CircuitBreaker:
     def cooldown_s(self) -> float:
         return self._cooldown_s
 
-    def before_call(self) -> None:
-        """放行本次调用；OPEN（未到冷却）或 HALF_OPEN 已有探针时抛 `CircuitOpenError`。"""
+    def before_call(self) -> bool:
+        """放行本次调用；返回是否为半开探针。OPEN（未到冷却）或 HALF_OPEN 已有探针时抛 `CircuitOpenError`。"""
         with self._lock:
             if self._state is CircuitState.OPEN:
                 remaining = self._cooldown_s - (self._clock() - self._opened_at)
@@ -197,11 +199,13 @@ class CircuitBreaker:
                 self._state = CircuitState.HALF_OPEN
                 self._probe_in_flight = True
                 logger.info("%s 熔断冷却结束，放行单个半开探针", self._name)
-                return
+                return True
             if self._state is CircuitState.HALF_OPEN:
                 if self._probe_in_flight:
                     raise CircuitOpenError(f"{self._name} 半开探针进行中：其余调用直接短路")
                 self._probe_in_flight = True
+                return True
+            return False
 
     def record_success(self) -> None:
         """记录一次逻辑调用成功：清零失败计数并回到 CLOSED。"""
@@ -279,15 +283,17 @@ class _Resilience:
         self._sleep = sleep
 
     def run(self, fn: Callable[[], T]) -> T:
-        """执行一次逻辑调用（内部可能重试多次）。"""
+        """执行一次逻辑调用（内部可能重试多次；半开探针单次探测不退避重试）。"""
+        is_probe = False
         if self.breaker is not None:
             try:
-                self.breaker.before_call()
+                is_probe = bool(self.breaker.before_call())
             except CircuitOpenError:
                 # 熔断短路也计入可观测计数；不增加 attempts（没有真实请求发出）
                 self._bump(f"{self.prefix}_circuit_open")
                 raise
         attempts = 0
+        effective_policy = RetryPolicy(max_retries=0, jitter=False) if is_probe else self.policy
 
         def _attempt() -> T:
             nonlocal attempts
@@ -299,13 +305,15 @@ class _Resilience:
                 "%s 瞬态故障（第 %d/%d 次重试，等待 %.2fs 后重试）：%s",
                 self.name,
                 retry_no,
-                self.policy.max_retries,
+                effective_policy.max_retries,
                 delay,
                 exc,
             )
 
         try:
-            result = call_with_retry(_attempt, self.policy, sleep=self._sleep, on_retry=_on_retry)
+            result = call_with_retry(
+                _attempt, effective_policy, sleep=self._sleep, on_retry=_on_retry
+            )
         except TransientUnavailableError:
             if self.breaker is not None:
                 self.breaker.record_failure()
@@ -457,9 +465,30 @@ _BREAKERS: dict[tuple, CircuitBreaker] = {}
 _BREAKERS_LOCK = threading.Lock()
 
 
+def _sanitize_base_url(base_url: str | None) -> str:
+    """剥掉 URL 内嵌 userinfo 并归一尾斜杠，避免进程级熔断注册表驻留密钥或重复分桶。"""
+    if not base_url:
+        return ""
+    with contextlib.suppress(ValueError):
+        parts = urlsplit(base_url.strip())
+        if parts.hostname:
+            host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+            netloc = f"{host}:{parts.port}" if parts.port else host
+            path = parts.path.rstrip("/")
+            return urlunsplit((parts.scheme, netloc, path, "", ""))
+    return base_url.strip().rstrip("/")
+
+
 def _breaker_key(kind: str, provider: str, base_url: str | None, model: str, cfg) -> tuple:
     """熔断器身份：同一端点 + 同一语义配置共享一个实例。"""
-    return (kind, provider, base_url or "", model, cfg.failure_threshold, cfg.cooldown_s)
+    return (
+        kind,
+        provider,
+        _sanitize_base_url(base_url),
+        model,
+        cfg.failure_threshold,
+        cfg.cooldown_s,
+    )
 
 
 def _build_breaker(cfg, *, name: str, kind: str = "", provider: str = "", base_url=None, model=""):

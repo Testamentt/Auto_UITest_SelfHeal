@@ -19,16 +19,21 @@ from selfheal.dom.fingerprint import (
     compute_page_fingerprint,
     compute_repair_key,
     dom_fingerprint,
+    dom_fingerprint_from_elements,
 )
 from selfheal.dom.parser import (
     CrossCheck,
     Element,
+    capture_native_snapshot,
     cross_validate_interactive,
+    deserialize_elements,
     interactive_candidates,
+    is_native_control,
     parse_interactive_elements,
     parse_interactive_elements_native,
+    serialize_elements,
 )
-from selfheal.dom.selector_builder import build_stable_selector
+from selfheal.dom.selector_builder import build_stable_selector, is_xpath_selector
 
 __all__ = [
     "Element",
@@ -36,11 +41,17 @@ __all__ = [
     "CrossCheck",
     "build_compact_dom",
     "build_stable_selector",
+    "is_xpath_selector",
+    "is_native_control",
     "parse_interactive_elements",
     "parse_interactive_elements_native",
+    "capture_native_snapshot",
+    "serialize_elements",
+    "deserialize_elements",
     "interactive_candidates",
     "cross_validate_interactive",
     "dom_fingerprint",
+    "dom_fingerprint_from_elements",
     "compute_page_fingerprint",
     "compute_repair_key",
     "extract_element_context",

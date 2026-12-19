@@ -12,7 +12,10 @@ from __future__ import annotations
 
 from selfheal.agent.diagnose import Diagnoser, FailureContext
 from selfheal.collect.collector import Scene
-from selfheal.dom import build_compact_dom  # 自 llm.io 归位（llm 层不得依赖 agent）
+from selfheal.dom import (  # 自 llm.io 归位（llm 层不得依赖 agent）
+    build_compact_dom,
+    interactive_candidates,
+)
 from selfheal.llm.base import ChatMessage, LLMClient
 from selfheal.llm.io import extract_json, safe_str
 
@@ -48,7 +51,10 @@ class LLMDiagnoser(Diagnoser):
             url=scene.url,
             failure_type=(failure.failure_type if failure else None) or "",
             failure_msg=(failure.message if failure else None) or "",
-            compact_dom="\n".join(build_compact_dom(scene.dom_snapshot)) or "(空)",
+            compact_dom="\n".join(
+                build_compact_dom(scene.dom_snapshot, elements=interactive_candidates(scene))
+            )
+            or "(空)",
         )
         for _ in range(max(1, self._max_attempts)):
             try:

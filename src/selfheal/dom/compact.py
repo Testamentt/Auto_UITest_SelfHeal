@@ -11,21 +11,29 @@ provider 无关的 LLM 抽象层反向依赖 agent 层（llm→agent 分层违�
 
 from __future__ import annotations
 
-from selfheal.dom.parser import parse_interactive_elements
+from selfheal.dom.parser import Element, parse_interactive_elements
 from selfheal.dom.selector_builder import build_stable_selector
 
 
-def build_compact_dom(dom: str | None, max_elems: int = 60, max_text: int = 24) -> list[str]:
-    """把 DOM 快照压缩为可交互元素索引（每行一条）。
+def build_compact_dom(
+    dom: str | None,
+    max_elems: int = 60,
+    max_text: int = 24,
+    *,
+    elements: list[Element] | None = None,
+) -> list[str]:
+    """把 DOM 快照或已抽取的元素列表压缩为可交互元素索引（每行一条）。
 
     复用 dom 的解析与稳定定位器生成；优先排稳定属性齐全的元素，
     封顶 max_elems 条、文本截断 max_text 字符，控制给 LLM 的 token 量。
     """
-    if not dom:
-        return []
-    rows: list[str] = []
+    if elements is None:
+        if not dom:
+            return []
+        elements = parse_interactive_elements(dom)
+    scored_rows: list[tuple[int, int, str]] = []
     seen: set[str] = set()
-    for el in parse_interactive_elements(dom):
+    for idx, el in enumerate(elements):
         selector = build_stable_selector(el)
         if not selector:
             continue
@@ -33,17 +41,23 @@ def build_compact_dom(dom: str | None, max_elems: int = 60, max_text: int = 24) 
         parts = [el.tag, f"selector={selector!r}"]
         if text:
             parts.append(f"text={text!r}")
+        acc = _truncate(el.field("accessible_name"), max_text)
+        if acc and acc != el.text.strip() and acc != el.attr("aria-label"):
+            parts.append(f"acc={acc!r}")
         for attr_name in ("id", "data-testid", "aria-label", "name", "placeholder"):
             value = el.attr(attr_name)
             if value:
                 parts.append(f"{attr_name}={value!r}")
+        if getattr(el, "in_shadow", False):
+            parts.append("[shadow]")
         line = " ".join(parts)
         if line not in seen:  # 去重（属性可能相同）
             seen.add(line)
-            rows.append(line)
-    # 稳定属性齐全（data-testid/id）优先排在前面，帮助模型聚焦
-    rows.sort(key=lambda r: ("data-testid" in r) + (" id=" in r), reverse=True)
-    return rows[:max_elems]
+            priority = int(bool(el.attr("data-testid"))) + int(bool(el.attr("id")))
+            scored_rows.append((priority, idx, line))
+    # 稳定属性齐全（data-testid/id）优先排在前面，同优先级保原序
+    scored_rows.sort(key=lambda item: (-item[0], item[1]))
+    return [line for _, _, line in scored_rows[:max_elems]]
 
 
 def _truncate(text: str, max_chars: int) -> str:

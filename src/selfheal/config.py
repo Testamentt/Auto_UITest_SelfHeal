@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import os
+import re
 from pathlib import Path
 from typing import Any, Literal
 
@@ -23,14 +25,17 @@ PROJECT_ROOT = DEFAULT_CONFIG_PATH.parents[1]
 
 # 已实现的向量化方法：Literal 只负责挡拼写，能力清单在此声明——
 # 未列入 _IMPLEMENTED 的取值在加载期报错，避免"配了却没实现"的死配置。
-_IMPLEMENTED_EMBEDDING_METHODS = frozenset({"ngram"})
+_IMPLEMENTED_EMBEDDING_METHODS = frozenset({"ngram", "fastembed"})
 
 # 已知的"相对路径"配置字段：`段名.字段名 -> 相对路径是否还叠加项目根`。
 # 这些字段指向**仓库内**的产物目录/文件（trace 输出、知识库 db），一律以项目根解析；
 # 显式绝对路径原样保留（用户有意指向仓库外，例如共享盘或临时目录）。
 _PATH_FIELDS: tuple[tuple[str, str], ...] = (
     ("browser", "trace_dir"),
+    ("browser", "evidence_dir"),
     ("knowledge", "path"),
+    ("replay", "cache_dir"),
+    ("embedding", "cache_dir"),
 )
 
 # 加载本地 .env（已被 .gitignore 忽略，绝不提交）；不覆盖已存在的同名环境变量。
@@ -70,10 +75,13 @@ class BrowserConfig(_StrictModel):
 
     headless: bool = True
     channel: str = "chrome"
-    slow_mo: int = 0
+    slow_mo: int = Field(default=0, ge=0)
     viewport: dict[str, int] = {"width": 1280, "height": 800}
     trace: bool = False
     trace_dir: str = "reports/traces"
+    screenshot_mask_selectors: list[str] = Field(default_factory=lambda: ["input[type='password']"])
+    evidence_screenshots: bool = True
+    evidence_dir: str = "reports/evidence"
 
     @field_validator("viewport", mode="before")
     @classmethod
@@ -218,6 +226,96 @@ class ActionWaitConfig(_StrictModel):
     timeout_ms: int = Field(default=2000, gt=0)
     stable_ms: int = Field(default=300, ge=0)
 
+    @model_validator(mode="after")
+    def _validate_bounds(self) -> ActionWaitConfig:
+        """稳定判定窗口必须严格小于总超时，否则可见性等待与稳定判定必然冲突超时。"""
+        if self.stable_ms >= self.timeout_ms:
+            raise ValueError(
+                f"action_wait.stable_ms ({self.stable_ms}) 必须 < timeout_ms ({self.timeout_ms})"
+            )
+        return self
+
+
+class ZeroShotSemanticConfig(_StrictModel):
+    """L2.5 零样本候选打分配置（阶段 3；硬绑 embedding.is_semantic is True）。
+
+    - enabled: 默认 True；在默认 ngram 向量后端下完全不触发（零行为变化），切换 fastembed 后开箱即用。
+    - min_sim: 零样本候选最低余弦相似度门槛（基于真实 BAAI/bge-small-zh-v1.5 反义词实测收紧为
+      0.80：同域反义按钮余弦可达 0.684–0.792，如「取消订单↔提交订单 0.754」「退出登录↔立即登录 0.792」，
+      守住 0.80 宁可让 a1a 0.655 落回 LLM 稳妥判别，也绝不把门放宽到反义词误点区间）。
+    - min_margin: top1 与 top2 最小余弦间隔（默认 0.05，页内 >=2 个带文本交互候选时生效，拦截
+      反义/同名按钮聚集，如 a3 重复删除按钮）。
+    """
+
+    enabled: bool = True
+    min_sim: float = Field(default=0.80, ge=0.0, le=1.0)
+    min_margin: float = Field(default=0.05, ge=0.0, le=1.0)
+
+
+_VECTOR_CALIBRATION_BUCKET_PREFIXES = frozenset({"semantic_l25", "semantic_l3"})
+
+
+class CalibrationBucketParams(_StrictModel):
+    """单个 `(calibration_key, embedding_version)` 分桶的校准参数（阶段 5 P2-3）。"""
+
+    method: Literal["identity", "temperature", "platt", "isotonic"] = "identity"
+    status: Literal["uncalibrated", "calibrated"] = "uncalibrated"
+    sample_count: int = Field(default=0, ge=0)
+    embedding_version: str = ""
+    temperature: float = Field(default=1.0, gt=0.0)
+    platt_a: float = Field(default=1.0, gt=0.0)
+    platt_b: float = 0.0
+    iso_x: list[float] = Field(default_factory=list)
+    iso_y: list[float] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_isotonic(self) -> CalibrationBucketParams:
+        if self.method == "isotonic":
+            if len(self.iso_x) < 2 or len(self.iso_x) != len(self.iso_y):
+                raise ValueError("isotonic 校准要求 iso_x 与 iso_y 等长且至少 2 个点")
+            if any(self.iso_x[i] >= self.iso_x[i + 1] for i in range(len(self.iso_x) - 1)):
+                raise ValueError("isotonic iso_x 必须严格递增（同 x 需先加权合并）")
+            if any(not (0.0 <= y <= 1.0) for y in self.iso_y):
+                raise ValueError("isotonic iso_y 必须落在 [0, 1]")
+        return self
+
+
+class CalibrationConfig(_StrictModel):
+    """按向量版本分桶的三档防过拟合置信度校准配置（阶段 5 P2-3，默认关闭零回归）。
+
+    - prob_threshold / prob_early_accept：启用校准后的全局后验概率门槛（所有已校准桶共享同一
+      概率尺度 P(真自愈 | score)，与既有原始分门槛 `healing.accept_threshold()` / `early_accept_for()`
+      严格双轨拆分）；
+    - uncalibrated_prob_cap：`<50` 样本或未校准桶走独立降级通道时的对外展示概率封顶（不参与
+      原分核验，防错杀）；
+    - buckets：非向量策略用 `<calibration_key>`；向量策略 `semantic_l25` / `semantic_l3`
+      必须使用 `<calibration_key>@<non-empty-embedding_version>`。
+    """
+
+    enabled: bool = False
+    prob_threshold: float = Field(default=0.65, ge=0.0, le=1.0)
+    prob_early_accept: float = Field(default=0.85, ge=0.0, le=1.0)
+    uncalibrated_prob_cap: float = Field(default=0.75, ge=0.0, le=1.0)
+    buckets: dict[str, CalibrationBucketParams] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_calibration(self) -> CalibrationConfig:
+        if self.prob_early_accept <= self.prob_threshold:
+            raise ValueError("calibration.prob_early_accept 应 > calibration.prob_threshold")
+        for key in self.buckets:
+            if key in _VECTOR_CALIBRATION_BUCKET_PREFIXES:
+                raise ValueError(
+                    f"向量策略校准桶键 {key!r} 必须包含非空 embedding_version"
+                    f"（格式：{key}@<embedding_version>）"
+                )
+            if "@" in key:
+                prefix, ver = key.split("@", 1)
+                if not prefix.strip() or not ver.strip():
+                    raise ValueError(
+                        f"校准桶键 {key!r} 格式非法：'@' 两侧均不得为空（禁止空向量版本桶）"
+                    )
+        return self
+
 
 class HealingConfig(_StrictModel):
     """自愈行为配置。
@@ -265,14 +363,22 @@ class HealingConfig(_StrictModel):
     fix_proposals: bool = False
     action_wait: ActionWaitConfig = ActionWaitConfig()  # 动作前置智能等待（默认关闭）
     probe: ProbeConfig = ProbeConfig()  # 自愈触发前的快速探测（默认开启）
+    zero_shot_semantic: ZeroShotSemanticConfig = (
+        ZeroShotSemanticConfig()
+    )  # L2.5 零样本打分（仅语义向量生效）
+    calibration: CalibrationConfig = (
+        CalibrationConfig()
+    )  # 阶段 5：按向量版本分桶的置信度校准（默认关闭零回归）
 
     def accept_threshold(self, strategy: str) -> float:
-        """该策略的采纳阈值：strategy_thresholds 命中则用之，否则回退全局。"""
+        """该策略的**原始分**采纳门槛（raw_threshold）：strategy_thresholds 命中则用之，否则回退全局。"""
         return self.strategy_thresholds.get(strategy, self.confidence_threshold)
 
     def early_accept_for(self, strategy: str) -> float:
-        """该策略的"早接受"短路阈值：strategy_early_accept 命中则用之，否则回退全局。"""
-        return self.strategy_early_accept.get(strategy, self.early_accept_threshold)
+        """该策略的**原始分**早接受短路门槛（raw_early_accept）：strategy_early_accept 命中则用之，否则回退全局。"""
+        if strategy in self.strategy_early_accept:
+            return self.strategy_early_accept[strategy]
+        return max(self.early_accept_threshold, self.accept_threshold(strategy))
 
     @model_validator(mode="after")
     def _validate_thresholds(self) -> HealingConfig:
@@ -287,18 +393,17 @@ class HealingConfig(_StrictModel):
             raise ValueError("early_accept_threshold 应 > confidence_threshold")
         if self.llm_diagnose_threshold <= self.confidence_threshold:
             raise ValueError("llm_diagnose_threshold 应 > confidence_threshold")
-        # 按策略阈值——值域 [0,1] 且同一策略的 early_accept 必须 > accept（防倒挂）
+        # 按策略阈值——值域 [0,1] 且同一策略的 early_accept 必须 > 有效 accept（防单侧配置倒挂）
         for key, value in list(self.strategy_thresholds.items()) + list(
             self.strategy_early_accept.items()
         ):
             if not (0.0 <= value <= 1.0):
                 raise ValueError(f"按策略阈值 {key!r} 超出 [0, 1] 值域: {value}")
-        for key, accept in self.strategy_thresholds.items():
-            early = self.strategy_early_accept.get(key)
-            if early is not None and early <= accept:
+        for key, early in self.strategy_early_accept.items():
+            accept = self.accept_threshold(key)
+            if early <= accept:
                 raise ValueError(
-                    f"strategy_early_accept[{key!r}] 应 > strategy_thresholds[{key!r}] "
-                    f"({early} <= {accept})"
+                    f"strategy_early_accept[{key!r}] 应 > 有效采纳阈值 ({early} <= {accept})"
                 )
         return self
 
@@ -345,11 +450,33 @@ class KnowledgeConfig(_StrictModel):
     - backend: memory=进程内（测试/临时）；sqlite=持久化（默认，重启后仍可命中复用）。
     - path: sqlite 数据库文件路径（.cache/ 已 gitignore）。
     - semantic: L3 语义检索阈值（`SemanticKnowledgeConfig`）。
+    - write_negative_feedback: L1/L3 复用失败经保守 4 重门控确认后是否回写 fail_count（不稳定 CI
+      可设 False 或用环境变量 `SELFHEAL_WRITE_NEGATIVE_FEEDBACK=false` 单次覆写，防 flaky 污染共享库）。
     """
 
     backend: Literal["memory", "sqlite"] = "sqlite"
     path: str = ".cache/knowledge.db"
     semantic: SemanticKnowledgeConfig = SemanticKnowledgeConfig()
+    write_negative_feedback: bool = True
+
+
+_TRUTHY_ENV = frozenset({"1", "true", "yes"})
+_FALSY_ENV = frozenset({"0", "false", "no"})
+
+
+def should_write_negative_feedback(cfg: KnowledgeConfig) -> bool:
+    """判定当前是否允许回写复用负反馈：遵循标准 env > config 双向覆写规则。"""
+    raw = os.environ.get("SELFHEAL_WRITE_NEGATIVE_FEEDBACK")
+    if raw is None or not raw.strip():
+        return bool(cfg.write_negative_feedback)
+    norm = raw.strip().lower()
+    if norm in _TRUTHY_ENV:
+        return True
+    if norm in _FALSY_ENV:
+        return False
+    raise ValueError(
+        f"SELFHEAL_WRITE_NEGATIVE_FEEDBACK 取值非法: {raw!r}（仅接受 true/1/yes/false/0/no）"
+    )
 
 
 class VisionConfig(_StrictModel):
@@ -373,8 +500,10 @@ class VisionConfig(_StrictModel):
     model: str = "qwen3-vl-plus"
     api_key_env: str = "DASHSCOPE_API_KEY"
     base_url: str | None = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    temperature: float = 0.0
     timeout_s: float = Field(default=60.0, gt=0)
     max_tokens: int = Field(default=1000, gt=0)
+    max_tokens_field: Literal["max_tokens", "max_completion_tokens"] = "max_tokens"
     max_retries: int = Field(default=2, ge=0)
     max_image_bytes: int = Field(default=1_500_000, gt=0)
     # D25：VLM 独立退避/熔断（与 LLM 端点隔离：一方故障不影响另一方）
@@ -385,18 +514,20 @@ class VisionConfig(_StrictModel):
 class EmbeddingConfig(_StrictModel):
     """Embedding 配置（知识库语义化的向量来源）。
 
-    - method：向量化实现。`ngram`=本地确定性向量（v1，零网络/零费用/<10ms，已实现）；
-      `fastembed`=本地模型（v2，**预留未实现**）。此前是裸 `str`，写成 `fastembed` 能通过校验，
-      而 `get_embedding_for_settings` 只返回 None → 语义检索（L3：知识库向量召回）**静默失效**，只表现为
-      "知识库命中率下降"。现在：Literal 挡住拼写错误，未实现的取值在**加载期**直接报错
-      （选"报错"而非 warning：配了却跑不起来属死配置，不允许静默失败）；
-      v2 真正落地时把 fastembed 从下面的拒绝分支移入实现分支即可。
+    - method：向量化实现。`ngram`=本地确定性向量（v1，零网络/零费用/<10ms，默认）；
+      `fastembed`=本地 ONNX 语义向量（v2，默认 `BAAI/bge-small-zh-v1.5`，缺包或断网无缓存时
+      运行时自动降级回 `ngram`）。
+    - model_name / cache_dir / local_files_only：仅 `fastembed` 使用；相对 `cache_dir` 随
+      `load_settings` 解析至项目根，`None` 走 fastembed 默认缓存目录。
     - 绝不在热路径调用 API text-embedding（延迟 + 成本）。
     """
 
     enabled: bool = True
     method: Literal["ngram", "fastembed"] = "ngram"
     dim: int = 512
+    model_name: str = "BAAI/bge-small-zh-v1.5"
+    cache_dir: str | None = None
+    local_files_only: bool = False
 
     @model_validator(mode="after")
     def _validate_dim(self) -> EmbeddingConfig:
@@ -445,6 +576,52 @@ class SutConfig(_StrictModel):
     customer_password_env: str = "BOOKING_CUSTOMER_PASSWORD"
 
 
+DEFAULT_REPLAY_REDACT_PATTERNS: tuple[str, ...] = (
+    r"(?<!\d)1[3-9]\d{9}(?!\d)",  # 11 位中国大陆手机号
+    r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",  # 邮箱
+    r"\bORD-[A-Za-z0-9_-]+\b",  # 订单号 ORD-\w+
+    r"(?i)\b(?:bearer\s+[A-Za-z0-9._~+/=-]{8,}|(?:sk|pk|tok|token|apikey|api_key)[_-]?[A-Za-z0-9._-]{8,})\b",  # Bearer / Token 凭据
+)
+
+
+class ReplayConfig(_StrictModel):
+    """LLM / VLM 确定性录制与回放缓存配置（阶段 2）。
+
+    - mode: off=关闭（默认，零开销）；record=录制（命中复用，未命中调真实模型后落盘）；
+      replay=离线回放（无密钥/无 SDK 可运行，未命中抛 UnavailableError）。
+    - cache_dir: 缓存根目录（.cache/llm-replay，已 gitignore，相对路径按项目根解析）。
+    - key_mode: snapshot=离线固定快照键（含图 SHA-256）；scenario=在线 E2E 场景键
+      （依赖 replay_scenario_scope 注入 scenario_id，缺失直接抛 ValueError）。
+    - redact_patterns: 写盘前对 prompt 文本脱敏及对 response 做 PII 告警扫描的正则表。
+    - overwrite: record 模式下是否覆写已存在的同键缓存条目。
+    """
+
+    mode: Literal["off", "record", "replay"] = "off"
+    cache_dir: str = ".cache/llm-replay"
+    key_mode: Literal["snapshot", "scenario"] = "snapshot"
+    redact_patterns: list[str] = Field(default_factory=lambda: list(DEFAULT_REPLAY_REDACT_PATTERNS))
+    overwrite: bool = False
+
+    @field_validator("mode", mode="before")
+    @classmethod
+    def _coerce_yaml_off(cls, value: Any) -> Any:
+        """兼容 PyYAML (YAML 1.1) 把未加引号的 `mode: off` 解析成 bool False。"""
+        return "off" if value is False else value
+
+    @field_validator("redact_patterns")
+    @classmethod
+    def _validate_redact_patterns(cls, patterns: list[str]) -> list[str]:
+        """启动期校验所有脱敏正则合法性，避免跑到半途触发录放才炸。"""
+        for idx, pattern in enumerate(patterns):
+            try:
+                re.compile(pattern)
+            except re.error as exc:
+                raise ValueError(
+                    f"replay.redact_patterns[{idx}] 正则非法: {pattern!r} ({exc})"
+                ) from exc
+        return patterns
+
+
 class Settings(_StrictModel):
     """顶层配置模型。
 
@@ -460,6 +637,7 @@ class Settings(_StrictModel):
     knowledge: KnowledgeConfig = KnowledgeConfig()
     vision: VisionConfig = VisionConfig()
     embedding: EmbeddingConfig = EmbeddingConfig()
+    replay: ReplayConfig = ReplayConfig()
     sut: SutConfig = SutConfig()  # 被测系统（票多星票务平台）
 
 
@@ -486,7 +664,10 @@ def _resolve_known_paths(settings: Settings) -> Settings:
     """就地归一 `_PATH_FIELDS` 声明的相对路径，返回同一实例便于链式使用。"""
     for section_name, field_name in _PATH_FIELDS:
         section = getattr(settings, section_name)
-        setattr(section, field_name, _resolve_relative(getattr(section, field_name)))
+        current = getattr(section, field_name)
+        if current is None:
+            continue
+        setattr(section, field_name, _resolve_relative(current))
     return settings
 
 

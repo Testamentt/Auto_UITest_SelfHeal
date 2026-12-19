@@ -131,37 +131,44 @@ class PopupGuard:
         self._knowledge = knowledge
 
     def dismiss_if_present(self) -> bool:
-        """检测并关闭当前页面的干扰弹窗，返回是否处理了弹窗。"""
-        container = self._find_visible_popup()
-        if container is None:
-            return False
-        signature = _normalize_signature(self._safe_text(container))
+        """检测并关闭当前页面的干扰弹窗，返回是否处理了弹窗。
 
-        # 1) 知识优先：命中已沉淀的弹窗特征，直接用其关闭定位器（**限定在弹窗容器内**）。
-        #    知识读取 best-effort：失败按未命中继续走启发式。
-        if self._knowledge is not None and signature:
-            feature = self._safe_find_popup(signature)
-            if feature is not None and self._try_click_selector(
-                container, feature.dismiss_selector
+        按可见弹窗容器顺序逐一尝试：若前置可见容器是无关闭按钮的背景遮罩层（如
+        `.modal-overlay`），继续检查后续真实对话框，而非直接放弃。
+        """
+        containers = self._iter_visible_popups()
+        if not containers:
+            return False
+        for container in containers:
+            signature = _normalize_signature(self._safe_text(container))
+
+            # 1) 知识优先：命中已沉淀的弹窗特征，直接用其关闭定位器（**限定在弹窗容器内**）。
+            #    知识读取 best-effort：失败按未命中继续走启发式。
+            if (
+                self._knowledge is not None
+                and signature
+                and (feature := self._safe_find_popup(signature)) is not None
+                and self._try_click_selector(container, feature.dismiss_selector)
             ):
                 return True
 
-        # 2) 启发式：在弹窗内找关闭按钮并点击
-        close_btn = self._find_close_button(container)
-        if close_btn is None:
-            return False
-        dismiss_selector = self._stable_selector(close_btn)
-        try:
-            close_btn.click(timeout=_CLICK_TIMEOUT_MS)
-        except Exception:  # noqa: BLE001 - 点击失败视为未处理，交后续自愈
-            logger.warning("弹窗关闭按钮点击失败，交后续自愈处理", exc_info=True)
-            return False
-        # 3) 沉淀特征（仅当能生成可复用定位器时）。沉淀 best-effort：失败仅记日志、不影响关闭结果。
-        if self._knowledge is not None and signature and dismiss_selector:
-            self._safe_add_popup(
-                PopupFeature(signature=signature, dismiss_selector=dismiss_selector)
-            )
-        return True
+            # 2) 启发式：在弹窗内找关闭按钮并点击
+            close_btn = self._find_close_button(container)
+            if close_btn is None:
+                continue
+            dismiss_selector = self._stable_selector(close_btn)
+            try:
+                close_btn.click(timeout=_CLICK_TIMEOUT_MS)
+            except Exception:  # noqa: BLE001 - 点击失败视为未处理，继续下一个容器或交后续自愈
+                logger.warning("弹窗关闭按钮点击失败，交后续处理", exc_info=True)
+                continue
+            # 3) 沉淀特征（仅当能生成可复用定位器时）。沉淀 best-effort：失败仅记日志、不影响关闭结果。
+            if self._knowledge is not None and signature and dismiss_selector:
+                self._safe_add_popup(
+                    PopupFeature(signature=signature, dismiss_selector=dismiss_selector)
+                )
+            return True
+        return False
 
     # --- 内部步骤 ---
 
@@ -180,27 +187,37 @@ class PopupGuard:
         except Exception:  # noqa: BLE001 - 沉淀失败不影响主流程
             logger.warning("弹窗特征沉淀失败", exc_info=True)
 
-    def _find_visible_popup(self) -> Locator | None:
+    def _iter_visible_popups(self) -> list[Locator]:
+        """收集页面中当前全部可见的弹窗容器（保持 DOM 顺序）。"""
         containers = self._page.locator(_POPUP_CONTAINER_SELECTOR)
         try:
             count = containers.count()
         except Exception:  # noqa: BLE001 - 页面不可用时 count 失败按无弹窗处理
             logger.warning("弹窗容器检测失败（页面可能不可用）", exc_info=True)
-            return None
+            return []
+        visible: list[Locator] = []
         for i in range(count):
             loc = containers.nth(i)
             try:
                 if loc.is_visible():
-                    return loc
+                    visible.append(loc)
             except Exception:  # noqa: BLE001 - 个别容器不可见判定失败则跳过
                 continue
-        return None
+        return visible
+
+    def _find_visible_popup(self) -> Locator | None:
+        visible = self._iter_visible_popups()
+        return visible[0] if visible else None
 
     def _find_close_button(self, container: Locator) -> Locator | None:
         """在弹窗内找关闭按钮：强信号优先，弱信号（子串命中）仅作兜底。"""
         candidates = container.locator("button, a, [role='button']")
+        try:
+            count = candidates.count()
+        except Exception:  # noqa: BLE001 - 容器瞬时消失时按无按钮处理
+            return None
         weak_fallback: Locator | None = None
-        for i in range(candidates.count()):
+        for i in range(count):
             el = candidates.nth(i)
             try:
                 if not el.is_visible():

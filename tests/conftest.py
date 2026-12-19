@@ -17,12 +17,36 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 
 import pytest
 
 from selfheal.collect.collector import TRACE_RECORDING_KWARGS
-from selfheal.config import Settings, load_settings
+from selfheal.config import PROJECT_ROOT, Settings, load_settings
 from selfheal.knowledge.base import KnowledgeBackend
+from selfheal.plugin.pytest_plugin import (
+    cleanup_shards as _cleanup_shards,
+)
+from selfheal.plugin.pytest_plugin import (
+    configure_selfheal_plugin,
+    is_xdist_worker,
+    register_cli_options,
+)
+from selfheal.plugin.pytest_plugin import (
+    finalize_healing_reports as _finalize_healing_reports,
+)
+from selfheal.plugin.pytest_plugin import (
+    merged_cost as _merged_cost,  # noqa: F401 - 供既有单测 re-export
+)
+from selfheal.plugin.pytest_plugin import (
+    read_shards as _read_shards,  # noqa: F401 - 供既有单测 re-export
+)
+from selfheal.plugin.pytest_plugin import (
+    write_healing_records_json as _write_healing_records_json,  # noqa: F401 - 供既有单测 re-export
+)
+from selfheal.plugin.pytest_plugin import (
+    write_shard as _write_shard,  # noqa: F401 - 供既有单测 re-export
+)
 from selfheal.reporting.allure_bridge import (
     _HAS_ALLURE,
     apply_dynamic_labels,
@@ -63,34 +87,12 @@ def _reset_circuit_breakers():
 
 
 def pytest_addoption(parser):
-    group = parser.getgroup("selfheal", "AI 自愈开关")
-    group.addoption(
-        "--selfheal",
-        dest="selfheal",
-        action="store_true",
-        default=None,
-        help="强制开启自愈（优先于配置）",
-    )
-    group.addoption(
-        "--no-selfheal",
-        dest="selfheal",
-        action="store_false",
-        help="强制关闭自愈，回退原生 Playwright 行为",
-    )
-    # 注意：pytest 自带 --trace（进入 pdb），故本框架用 --trace-healing 避免冲突
-    group.addoption(
-        "--trace-healing",
-        dest="trace_healing",
-        action="store_true",
-        default=None,
-        help="录制 Playwright trace（优先于配置，用于视频回放）",
-    )
-    group.addoption(
-        "--no-trace-healing",
-        dest="trace_healing",
-        action="store_false",
-        help="不录制 trace",
-    )
+    # 委托给 pytest11 插件的幂等注册函数，防止通过 entry_points 加载时出现重复选项冲突
+    register_cli_options(parser)
+
+
+def pytest_configure(config):
+    configure_selfheal_plugin(config)
 
 
 @pytest.fixture(scope="session")
@@ -217,7 +219,7 @@ def context(browser_manager, settings, request):
     if trace_enabled:
         trace_dir = Path(settings.browser.trace_dir)
         trace_dir.mkdir(parents=True, exist_ok=True)
-        safe = request.node.name.replace("/", "_").replace("\\", "_")
+        safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", request.node.name)
         trace_path = trace_dir / f"trace-{safe}.zip"
         # trace 保存失败不影响用例结果
         with contextlib.suppress(Exception):
@@ -266,6 +268,7 @@ def healing_page(settings, knowledge, context, request):
         knowledge=knowledge,
         enabled_override=cli,
         trace_active=_trace_active_provider(request.config, settings),
+        test_nodeid=request.node.nodeid,
     )
     _session_reporters.append(page.reporter)  # 登记 reporter 供会话结束聚合写看板
     yield page
@@ -302,6 +305,7 @@ def offline_healing_page(settings, context, request):
         offline,
         enabled_override=True,
         trace_active=_trace_active_provider(request.config, offline),
+        test_nodeid=request.node.nodeid,
     )
     _session_reporters.append(page.reporter)
     try:
@@ -356,6 +360,7 @@ def _open_booking_page(settings, knowledge, context, request):
         settings,
         knowledge=knowledge,
         trace_active=_trace_active_provider(request.config, settings),  # trace 状态显式注入
+        test_nodeid=request.node.nodeid,
     )
     # 与 healing_page 同款：被测系统用例的自愈记录必须进会话聚合
     # （dashboard / healing-records.json / 通知摘要），否则审计看板缺这类数据。
@@ -394,11 +399,11 @@ def booking_admin_page(settings, knowledge, context, request):
     try:
         try:
             login = BookingAdminLoginPage(page, sut.base_url).open_login()
-            login.fill_username(username)
-            login.fill_password(password)
-            login.submit()
         except Exception as exc:  # noqa: BLE001 - 前端未启动/不可达：外部依赖缺失 → skip
             _pytest.skip(f"票多星前端不可用（{sut.name} 未启动？）：{type(exc).__name__}: {exc}")
+        login.fill_username(username)
+        login.fill_password(password)
+        login.submit()
         home = BookingAdminHomePage(page, sut.base_url)
         assert home.is_logged_in(), f"票多星管理端 UI 登录未成功（url={page.url}）"
         yield page
@@ -429,13 +434,13 @@ def booking_shop_page(settings, knowledge, context, request, booking_api):
     try:
         try:
             login = BookingShopLoginPage(page, sut.base_url).open_login()
-            login.fill_username(sut.customer_username)
-            login.fill_password(password)
-            login.submit()
         except Exception as exc:  # noqa: BLE001 - 前端未启动/不可达：外部依赖缺失 → skip
             _pytest.skip(
                 f"票多星商城前端不可用（{sut.name} 未启动？）：{type(exc).__name__}: {exc}"
             )
+        login.fill_username(sut.customer_username)
+        login.fill_password(password)
+        login.submit()
         shop = BookingShopPage(page, sut.base_url)
         assert shop.is_logged_in(sut.customer_username), (
             f"票多星商城 UI 登录未成功（url={page.url}）"
@@ -445,91 +450,17 @@ def booking_shop_page(settings, knowledge, context, request, booking_api):
         page.close()
 
 
-def is_xdist_worker(config) -> bool:
-    """xdist worker 进程判定（仅 worker 有 workerinput；controller / 单进程均无）。"""
-    return getattr(config, "workerinput", None) is not None
-
-
-def _write_shard(directory, worker_id: str, records: list, stats: dict) -> None:
-    """xdist worker 把自愈记录写为独立分片（controller 统一聚合，避免互相覆盖丢数据）。"""
-    import json
-    from dataclasses import asdict
-
-    directory.mkdir(parents=True, exist_ok=True)
-    payload = {"records": [asdict(r) for r in records], "stats": stats}
-    (directory / f".healing-shard-{worker_id}.json").write_text(
-        json.dumps(payload, ensure_ascii=False), encoding="utf-8"
-    )
-
-
-def _read_shards(directory):
-    """合并全部 worker 分片 → (records, stats)；无分片返回空（单进程行为不变）。"""
-    import json
-    from pathlib import Path as _Path
-
-    from selfheal.reporting.hooks import HealingRecord
-
-    records: list = []
-    stats: dict[str, int] = {}
-    if not _Path(directory).exists():
-        return records, stats
-    for shard in sorted(_Path(directory).glob(".healing-shard-*.json")):
-        try:
-            data = json.loads(shard.read_text(encoding="utf-8"))
-        except Exception:  # noqa: BLE001 - 单个分片损坏不阻塞聚合
-            continue
-        records.extend(HealingRecord(**d) for d in data.get("records", []))
-        for key, value in data.get("stats", {}).items():
-            stats[key] = stats.get(key, 0) + value
-    return records, stats
-
-
-def _cleanup_shards(directory) -> None:
-    """聚合完成后清理分片临时文件（best-effort）。"""
-    from pathlib import Path as _Path
-
-    for shard in _Path(directory).glob(".healing-shard-*.json"):
-        with contextlib.suppress(Exception):
-            shard.unlink()
-
-
-def _finalize_healing_reports(config, records: list, stats: dict) -> None:
-    """看板 / 通知摘要的统一出口（xdist 感知）。
-
-    - worker 进程：仅写分片（记录不丢，dashboard 由 controller 统一生成）；
-    - controller / 单进程：合并 worker 分片 + 本进程记录 → 写 dashboard + healing-records.json
-      → 清理分片。无 xdist 时无分片，行为与既有单进程路径完全一致（零回归）。
-    """
-    from pathlib import Path
-
-    reports_dir = Path("reports")
-    if is_xdist_worker(config):
-        if records:
-            _write_shard(reports_dir, config.workerinput["workerid"], records, stats)
-        return
-    shard_records, shard_stats = _read_shards(reports_dir)
-    all_records = list(records) + shard_records
-    merged_stats = dict(stats)
-    for key, value in shard_stats.items():
-        merged_stats[key] = merged_stats.get(key, 0) + value
-    if not all_records:
-        return
-    try:
-        from selfheal.reporting.dashboard import write_dashboard
-
-        cost = _merged_cost(merged_stats)
-        write_dashboard(all_records, "reports/dashboard.html", cost=cost)
-        _write_healing_records_json(all_records, cost)  # 通知摘要数据源（CI artifact）
-    except Exception:  # noqa: BLE001 - 看板生成失败不影响测试结果
-        pass
-    finally:
-        _cleanup_shards(reports_dir)
+def pytest_sessionstart(session):
+    """主进程启动时清理上次异常中断遗留的分片临时文件，防止污染本轮看板。"""
+    if not is_xdist_worker(session.config):
+        _cleanup_shards(PROJECT_ROOT / "reports")
 
 
 def pytest_sessionfinish(session, exitstatus):  # noqa: ARG001 - pytest 钩子签名固定
-    """会话结束：聚合全部自愈记录写入 HTML 看板（xdist 分片聚合感知）。
+    """会话结束：聚合本仓全部自愈记录写入 HTML 看板（xdist 分片聚合感知）。
 
-    此前看板只能手工导出；本钩子让 CI / 本地跑完测试即产出 reports/dashboard.html。
+    本仓保留自身显式报告汇总（并用 `config._selfheal_reports_finalized` 与 pytest11 插件互斥去重），
+    确保不传 `--selfheal` 运行 `pytest -m "e2e ..."` 时仍照常产出 `reports/dashboard.html`。
     """
     # Allure 环境页（--alluredir 启用时写入；会话结束后写，不被 allure-pytest 清理）
     try:
@@ -547,42 +478,5 @@ def pytest_sessionfinish(session, exitstatus):  # noqa: ARG001 - pytest 钩子�
         records.extend(reporter.records)
         for key, value in reporter.stats.items():
             stats[key] = stats.get(key, 0) + value
-    _finalize_healing_reports(session.config, records, stats)
-
-
-def _merged_cost(stats: dict) -> dict:
-    """会话级成本口径：与 `HealingReporter.cost_summary()` **同一份实现**。
-
-    此前这里直接 `estimate_cost(llm_calls, vlm_calls)`，与 reporter 的
-    "按 attempts（真实请求，含重试）计费"口径分叉：重试产生的付费调用在会话报告里被漏计，
-    而 `cost_summary()` 在 `src/` 下没有任何调用点。统一走同一个出口后，
-    看板 / healing-records.json / 通知摘要的成本口径与单测里锁定的契约一致。
-    """
-    from selfheal.reporting.hooks import HealingReporter
-
-    reporter = HealingReporter()
-    reporter.stats.update(stats)
-    return reporter.cost_summary()
-
-
-def _write_healing_records_json(records: list, cost: dict) -> None:
-    """把会话自愈记录 + 成本摘要落盘 JSON，供 scripts/notify.py 组装通知。
-
-    best-effort：写出失败不影响测试结果；文件随 CI artifact 上传（healing-records）。
-    """
-    import json
-    from dataclasses import asdict
-    from pathlib import Path
-
-    try:
-        reports = Path("reports")
-        reports.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "records": [asdict(r) for r in records],
-            "cost": cost,
-        }
-        (reports / "healing-records.json").write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-    except Exception:  # noqa: BLE001 - 摘要落盘失败不影响测试结果
-        pass
+    _finalize_healing_reports(session.config, records, stats, reports_dir=PROJECT_ROOT / "reports")
+    session.config._selfheal_reports_finalized = True

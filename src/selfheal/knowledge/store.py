@@ -21,8 +21,9 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from selfheal.knowledge.base import utc_now_iso, utc_now_iso_if_missing
-from selfheal.knowledge.schema import PopupFeature, RepairCase, RepairQuery
+from selfheal.contracts import format_frame_chain
+from selfheal.knowledge.base import fail_decay_weight, utc_now_iso, utc_now_iso_if_missing
+from selfheal.knowledge.schema import CaseRef, PopupFeature, RepairCase, RepairQuery
 
 
 def _normalize_confidence(value: float | None) -> float:
@@ -47,15 +48,28 @@ def _normalize_confidence(value: float | None) -> float:
     return max(0.0, numeric)
 
 
+def _normalize_fail_count(value: int | None) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 def _normalized_case(case: RepairCase) -> RepairCase:
-    """读出归一：confidence 的 ``NULL``/负值归零，返回新对象，不改库内数据。
+    """读出归一：confidence 的 ``NULL``/负值归零、fail_count 非负、locator_kind 补默认。
 
     与 SQLite 端 ``_row_to_repair`` 的读侧归一对称——两端"读出的 confidence 同值域"这一
     契约不能只靠写入侧保证（内存对象可被测试/调试直接改，见
     ``test_dirty_confidence_ordering_parity`` 的直插脏值场景）。``> 1.0`` 值原样透出，交给
     消费者 fail-closed 门槛（不在此静默洗白）。
     """
-    return replace(case, confidence=_normalize_confidence(case.confidence))
+    return replace(
+        case,
+        confidence=_normalize_confidence(case.confidence),
+        fail_count=_normalize_fail_count(case.fail_count),
+        locator_kind=case.locator_kind or "css",
+        frame_chain=format_frame_chain(case.frame_chain),
+    )
 
 
 class KnowledgeStore:
@@ -64,28 +78,17 @@ class KnowledgeStore:
         self._popups: list[PopupFeature] = []
 
     @staticmethod
-    def _upsert_key(case: RepairCase) -> tuple[str, str, str]:
-        """upsert 键，与 SQLite 唯一索引 (original_selector, new_selector, dom_fingerprint) 对齐。
-
-        dom_fingerprint 归一化 None → ""：SQLite 端同样归一（UNIQUE 索引对 NULL 不生效），
-        不归一化会让"无指纹"案例在两端落成不同条数。
-        """
-        return (case.original_selector, case.new_selector, case.dom_fingerprint or "")
+    def _upsert_key(case: RepairCase) -> tuple[str, str, str, str]:
+        """upsert 键，与 SQLite 4 列唯一索引 (original_selector, new_selector, dom_fingerprint, frame_chain) 对齐。"""
+        return (
+            case.original_selector,
+            case.new_selector,
+            case.dom_fingerprint or "",
+            format_frame_chain(case.frame_chain),
+        )
 
     def add_repair(self, case: RepairCase) -> None:
-        """沉淀一条修复案例：按键 upsert，已存在则更新（对齐 SQLite 的 ON CONFLICT）。
-
-        覆盖列与 SQLite 的 DO UPDATE 清单完全一致：strategy / confidence / page_url /
-        page_fingerprint / repair_key / semantic_text / embedding / embedding_version；
-        hit_count / last_hit_at / is_verified / created_at 保留原值——尤其 is_verified 是
-        人工审核标记，再次沉淀不得静默清除（L3 防污染自动采纳依赖该信任状态）。
-
-        ``created_at`` 缺席（``None``）时补 ``base.utc_now_iso()``，与 SQLite 端
-        （列默认值已被写侧显式值取代）同格式同语义；仅首写生效（upsert 保留首写值）。
-
-        ``confidence`` 经 ``_normalize_confidence`` 夹取到 ``[0.0, 1.0]``（``None`` →
-        0.0），与 SQLite 端写入归一一致，脏值不会以不同数值落在两端。
-        """
+        """沉淀一条修复案例：按 4 列键 upsert，已存在则更新（对齐 SQLite 的 ON CONFLICT）。"""
         # 写侧归一化与 SQLite 一致：空指纹统一按 None 存储，读回也是 None（SQLite 端存 "" 但读侧还原）
         stored = case if case.dom_fingerprint else replace(case, dom_fingerprint=None)
         # 时间字段同样在写侧补齐并归一，保证"读出的 created_at 永远可解析"这一契约两端一致
@@ -93,16 +96,23 @@ class KnowledgeStore:
             stored,
             created_at=utc_now_iso_if_missing(stored.created_at),
             confidence=_normalize_confidence(stored.confidence),
+            fail_count=_normalize_fail_count(stored.fail_count),
+            locator_kind=stored.locator_kind or "css",
+            frame_chain=format_frame_chain(stored.frame_chain),
         )
-        key = self._upsert_key(case)
+        key = self._upsert_key(stored)
         for idx, existing in enumerate(self._repairs):
             if self._upsert_key(existing) == key:
+                # 经完整自愈闭环再次通过验证写回：清零 fail_count/last_fail_at（区分单次复用 -1 衰减），
+                # 同时保留 hit_count / last_hit_at / is_verified / created_at（不越权恢复人审标记）。
                 self._repairs[idx] = replace(
                     stored,
                     hit_count=existing.hit_count,
                     last_hit_at=existing.last_hit_at,
                     is_verified=existing.is_verified,
                     created_at=existing.created_at,
+                    fail_count=0,
+                    last_fail_at=None,
                 )
                 return
         self._repairs.append(stored)
@@ -115,20 +125,20 @@ class KnowledgeStore:
                 return
         self._popups.append(feature)
 
-    def find_repair(self, original_selector: str, dom_fingerprint: str | None = None):
-        """按原定位器检索；择优规则与 SQLite 端逐条对齐。
-
-        对 SQLite 的 ``ORDER BY confidence DESC, rowid ASC`` 取首个指纹匹配者；无指纹匹配
-        （或未给指纹）时退化取置信度最高者。confidence 相同时按插入序取先写入者——
-        ``sorted`` 稳定（并列保持列表序）且列表序恒为插入序（upsert 原地替换、不搬到表尾），
-        与 SQLite 的 ``rowid`` 升序（insert 自增、update 不变）一致，故同输入必同结果（该并列
-        次序是既定契约，两端都由测试锁定）。
-
-        读出前统一归一 confidence（``_normalized_case``），与 SQLite 端 ``_row_to_repair``
-        对称——脏值（``None`` / 负值 / 越界）不会让两端对"谁更优"给出相反判断；排序键用
-        归一后的值，避免 ``None`` 参与比较抛 ``TypeError``。
-        """
-        matches = [c for c in self._repairs if c.original_selector == original_selector]
+    def find_repair(
+        self,
+        original_selector: str,
+        dom_fingerprint: str | None = None,
+        *,
+        frame_chain: str = "",
+    ):
+        """按原定位器检索（按 frame_chain 强隔离）；择优规则与 SQLite 端逐条对齐。"""
+        fc = format_frame_chain(frame_chain)
+        matches = [
+            c
+            for c in self._repairs
+            if c.original_selector == original_selector and format_frame_chain(c.frame_chain) == fc
+        ]
         if not matches:
             return None
         ordered = sorted(
@@ -140,33 +150,35 @@ class KnowledgeStore:
                     return case
         return ordered[0]
 
-    def find_by_repair_key(self, repair_key: str) -> RepairCase | None:
-        """L1：按确定性 repair_key 精确命中（读出归一 confidence，与 SQLite 端对称）。
-
-        同键多行时按「人审 > 命中次数 > 最新写入」取最优（SQLite 端用同一 ORDER BY
-        语义），避免两端对同一脏库返回不同行。
-        """
-        matches = [c for c in self._repairs if c.repair_key == repair_key]
+    def find_by_repair_key(self, repair_key: str, *, frame_chain: str = "") -> RepairCase | None:
+        """L1：按确定性 repair_key + frame_chain 精确命中（与 SQLite 端对称）。"""
+        fc = format_frame_chain(frame_chain)
+        matches = [
+            c
+            for c in self._repairs
+            if c.repair_key == repair_key and format_frame_chain(c.frame_chain) == fc
+        ]
         if not matches:
             return None
-        best = max(
-            matches,
-            key=lambda c: (bool(c.is_verified), c.hit_count or 0),
+        _, best = max(
+            enumerate(matches),
+            key=lambda pair: (
+                bool(pair[1].is_verified),
+                -_normalize_fail_count(pair[1].fail_count),
+                pair[1].hit_count or 0,
+                pair[0],
+            ),
         )
         return _normalized_case(best)
 
     def query(self, q: RepairQuery) -> list[tuple[RepairCase, str]]:
-        """按优先级返回候选（L1 精确命中优先，其次旧式 selector+指纹）；可能为空列表。
-
-        去重键 = **修复目标身份 (repair_key, new_selector)**（与 SQLite 端同口径）：
-        同一案例经两条路径取回时 confidence 可能不同，用旧键会重复追加并重复累加热度。
-        """
+        """按优先级返回候选（L1 精确命中优先，其次旧式 selector+指纹）；严格按 q.frame_chain 隔离。"""
         results: list[tuple[RepairCase, str]] = []
         if q.repair_key:
-            case = self.find_by_repair_key(q.repair_key)
+            case = self.find_by_repair_key(q.repair_key, frame_chain=q.frame_chain)
             if case is not None:
                 results.append((case, "l1"))
-        legacy = self.find_repair(q.original_selector, q.dom_fingerprint)
+        legacy = self.find_repair(q.original_selector, q.dom_fingerprint, frame_chain=q.frame_chain)
         if legacy is not None and not any(
             (c.repair_key, c.new_selector) == (legacy.repair_key, legacy.new_selector)
             for c, _s in results
@@ -181,18 +193,21 @@ class KnowledgeStore:
         embedding_version: str,
         k: int = 1,
         threshold: float = 0.75,
+        *,
+        frame_chain: str = "",
     ) -> list[tuple[RepairCase, float]]:
-        """L3：按 page_fingerprint 分桶 → 桶内 numpy 余弦，返回 top-k（sim >= threshold）。
-
-        返回案例的 confidence 同样经读出归一，与 SQLite 端一致。
-        """
+        """L3：按 (page_fingerprint, frame_chain, embedding_version) 分桶 → 桶内 numpy 余弦。"""
+        if not query_vec or len(query_vec) % 4 != 0 or k <= 0:
+            return []
         import numpy as np
 
+        fc = format_frame_chain(frame_chain)
         bucket = [
             c
             for c in self._repairs
             if c.page_fingerprint == page_fingerprint
             and c.embedding_version == embedding_version
+            and format_frame_chain(c.frame_chain) == fc
             and c.embedding is not None
             # 维度与查询向量不符的行跳过（防 matmul 崩溃）
             and len(c.embedding) == len(query_vec)
@@ -201,10 +216,17 @@ class KnowledgeStore:
             return []
         qv = np.frombuffer(query_vec, dtype=np.float32)
         matrix = np.stack([np.frombuffer(c.embedding, dtype=np.float32) for c in bucket])
-        sims = matrix @ qv
+        raw_sims = matrix @ qv
+        eff_sims = np.array(
+            [
+                float(raw_sims[i]) * fail_decay_weight(bucket[i].fail_count)
+                for i in range(len(bucket))
+            ],
+            dtype=np.float64,
+        )
         results: list[tuple[RepairCase, float]] = []
-        for idx in np.argsort(-sims):
-            sim = float(sims[idx])
+        for idx in np.argsort(-eff_sims, kind="stable"):
+            sim = float(eff_sims[idx])
             if sim < threshold:
                 break
             results.append((_normalized_case(bucket[idx]), sim))
@@ -225,20 +247,56 @@ class KnowledgeStore:
         """
         if not repair_key:
             return
+        now = utc_now_iso()
         for case in self._repairs:
             if case.repair_key == repair_key:
                 case.hit_count += 1
-                case.last_hit_at = utc_now_iso()
-                return
+                case.last_hit_at = now
 
     def set_verified(self, repair_key: str | None, verified: bool) -> None:
-        """人工审核标记（键为空同 `bump_hit`：不匹配任何行）。"""
+        """人工审核标记（键为空同 `bump_hit`：不匹配任何行；同键全部更新与 SQLite 对齐）。"""
         if not repair_key:
             return
         for case in self._repairs:
             if case.repair_key == repair_key:
                 case.is_verified = verified
-                return
+
+    def record_reuse_failure(self, ref: CaseRef) -> RepairCase | None:
+        """记录一次复用失败：fail_count + 1、更新 last_fail_at；>= 2 自动撤销 is_verified。"""
+        target_key = (
+            ref.original_selector,
+            ref.new_selector,
+            ref.dom_fingerprint or "",
+            format_frame_chain(ref.frame_chain),
+        )
+        for idx, case in enumerate(self._repairs):
+            if self._upsert_key(case) == target_key:
+                new_fail = _normalize_fail_count(case.fail_count) + 1
+                updated = replace(
+                    case,
+                    fail_count=new_fail,
+                    last_fail_at=utc_now_iso(),
+                    is_verified=False if new_fail >= 2 else case.is_verified,
+                )
+                self._repairs[idx] = updated
+                return _normalized_case(updated)
+        return None
+
+    def record_reuse_success(self, ref: CaseRef) -> RepairCase | None:
+        """记录一次复用成功：fail_count = max(0, fail_count - 1) 正向衰减恢复。"""
+        target_key = (
+            ref.original_selector,
+            ref.new_selector,
+            ref.dom_fingerprint or "",
+            format_frame_chain(ref.frame_chain),
+        )
+        for idx, case in enumerate(self._repairs):
+            if self._upsert_key(case) == target_key:
+                new_fail = max(0, _normalize_fail_count(case.fail_count) - 1)
+                updated = replace(case, fail_count=new_fail)
+                self._repairs[idx] = updated
+                return _normalized_case(updated)
+        return None
 
     def find_popup(self, signature: str):
         for feature in self._popups:

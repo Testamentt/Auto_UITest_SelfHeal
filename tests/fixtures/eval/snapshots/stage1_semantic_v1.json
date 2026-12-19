@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "snapshot_id": "stage1_semantic_v1",
+  "url": "file:///tests/e2e/pages/stage1_semantic_page.html",
+  "captured_at": "2026-12-19T04:51:02+00:00",
+  "capture_source": "browser_native_js",
+  "elements": [
+    {
+      "tag": "input",
+      "attrs": {
+        "id": "phone-v2",
+        "type": "text"
+      },
+      "text": "",
+      "accessible_name": "联系手机",
+      "tag_path": "html:nth-of-type(1)>body:nth-of-type(1)>form:nth-of-type(1)>div:nth-of-type(1)>input:nth-of-type(1)"
+    },
+    {
+      "tag": "select",
+      "attrs": {
+        "id": "city-v2"
+      },
+      "text": "北京\n上海",
+      "accessible_name": "所在城市",
+      "tag_path": "html:nth-of-type(1)>body:nth-of-type(1)>form:nth-of-type(1)>div:nth-of-type(2)>label:nth-of-type(1)>select:nth-of-type(1)"
+    },
+    {
+      "tag": "button",
+      "attrs": {
+        "data-testid": "stage1-submit",
+        "id": "submit-v2",
+        "type": "button"
+      },
+      "text": "提交订单",
+      "accessible_name": "",
+      "tag_path": "html:nth-of-type(1)>body:nth-of-type(1)>form:nth-of-type(1)>button:nth-of-type(1)"
+    },
+    {
+      "tag": "button",
+      "attrs": {
+        "type": "button"
+      },
+      "text": "删除",
+      "accessible_name": "",
+      "tag_path": "html:nth-of-type(1)>body:nth-of-type(1)>ul:nth-of-type(1)>li:nth-of-type(1)>button:nth-of-type(1)"
+    }
+  ]
+}

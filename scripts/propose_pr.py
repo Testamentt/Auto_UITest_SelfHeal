@@ -3,16 +3,20 @@
 """修复建议自动开草稿 PR：把人审清单变成一键可审的草稿 PR。
 
 职责边界（守人审原则）：
-- 本脚本只做「PR 内容组装 + 查重 + 调 gh 开**草稿** PR」，**绝不自动合并**、不改代码库；
-- 分支与产物提交由 CI 步骤完成（见 .github/workflows/ci.yml propose-pr job）；
-- 无建议产物 / 已有同名标签 open PR / gh 不可用 → 全部安全跳过（exit 0，不炸流水线）；
-- 但"安全跳过"不等于"静默"：真正的失败（gh 创建失败）额外输出 `::warning::` 注解。
+- 默认模式只做「PR 内容组装 + 查重 + 调 gh 开**草稿** PR」，**零 selfheal 依赖**、**绝不自动合并**；
+- 传入 ``--apply-patches`` 时惰性调用 ``selfheal.reporting.code_patcher`` 对高置信真自愈建议
+  应用 LibCST 白名单补丁（缺 ``libcst`` 时输出 ``::warning::`` 注解并自动退回纯 Markdown 模式）；
+- 隐私硬底线：**严禁**将任何 Playwright Trace ``.zip`` 文件或 ``trace_path`` 附进 PR；
+- 无建议产物 / 已有同名标签 open PR / gh 不可用 → 全部安全跳过（exit 0，不炸流水线）。
 
-用法（CI）：
-    python scripts/propose_pr.py \
-        --proposals-dir reports/fix-proposals \
-        --head-branch selfheal/proposals \
+用法（CI 默认纯 Markdown）：
+    python scripts/propose_pr.py \\
+        --proposals-dir reports/fix-proposals \\
+        --head-branch selfheal/proposals \\
         --label selfheal-proposal
+
+用法（本地/显式启用 LibCST 白名单补丁）：
+    python scripts/propose_pr.py --apply-patches [--patch-multi-ref] [--min-confidence 0.80]
 """
 
 from __future__ import annotations
@@ -21,10 +25,13 @@ import argparse
 import json
 import logging
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger("selfheal.propose_pr")
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def warn_annotation(message: str) -> None:
@@ -44,9 +51,17 @@ CHECKLIST = """## ⚠️ 人审清单（草稿 PR，绝不自动合并）
 - [ ] 合并本 PR 仅表示建议已采纳；代码改动请另行提交
 """
 
+PATCH_CHECKLIST = """## ⚠️ 人审清单（草稿 PR，绝不自动合并）
+
+- [ ] 逐条核对「原 → 新」映射与自动生成的 LibCST 补丁 diff 是否与真实 UI 一致
+- [ ] 确认 `verified` 标记：仅高置信真自愈进入自动补丁，flaky 与复杂链式调用已保守跳过
+- [ ] 若下方存在「多引用常量人工核对清单」，请逐行确认是否需同步修改常量或拆分常量（引用计数作用域仅限当前模块内，跨模块 import 需人工核对）
+- [ ] 本地/CI 跑通相关用例后再由人工解除草稿并合入（本脚本绝不自动合并，且绝不附带 Trace `.zip`）
+"""
+
 
 def load_proposals(proposals_dir: str | Path) -> list[dict[str, Any]]:
-    """读取 fix-proposals 目录全部 JSON 建议；坏文件跳过、目录缺失返回空。"""
+    """读取 fix-proposals 目录全部 JSON 建议；坏文件跳过、目录缺失返回空，强制剥离 trace_path。"""
     directory = Path(proposals_dir)
     if not directory.exists():
         return []
@@ -55,6 +70,8 @@ def load_proposals(proposals_dir: str | Path) -> list[dict[str, Any]]:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(data, dict) and data.get("original_selector"):
+                # 硬隐私防线：绝不把 trace_path 或任何 .zip 回放文件带入 PR 链路
+                data.pop("trace_path", None)
                 proposals.append(data)
         except Exception:  # noqa: BLE001 - 单个坏文件不阻塞其余建议
             logger.warning("建议文件解析失败（跳过）: %s", path, exc_info=True)
@@ -63,14 +80,98 @@ def load_proposals(proposals_dir: str | Path) -> list[dict[str, Any]]:
 
 def _escape(text: str) -> str:
     """转义 Markdown 表格中的竖线/换行（与 fix_proposals.html_escape 同款约定；
-    本地实现保持脚本零 selfheal 依赖——propose-pr CI job 不安装项目包）。"""
-    return (text or "").replace("|", "\\|").replace("\n", " ")
+    本地实现保持脚本默认零 selfheal 依赖——propose-pr CI job 不安装项目包）。"""
+    return (
+        (text or "").replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("|", "\\|")
+    )
 
 
-def build_pr_body(proposals: list[dict[str, Any]]) -> str:
-    """建议列表 → PR body（人审 checklist 头 + 摘要表；纯函数可快照）。"""
+def _format_patch_sections(patch_report: Any) -> list[str]:
+    """渲染 LibCST 补丁结果区（已应用 / 保守跳过 / 多引用常量单模块行号清单）。"""
+    lines: list[str] = []
+    if not getattr(patch_report, "libcst_available", False):
+        lines += [
+            "",
+            '> ⚠️ 当前环境未安装 `libcst`（`pip install -e ".[patch]"`），`--apply-patches` 已自动降级为纯 Markdown 建议模式。',
+        ]
+        return lines
+
+    applied = list(getattr(patch_report, "applied", []))
+    skipped = list(getattr(patch_report, "skipped", []))
+    multi_refs = list(getattr(patch_report, "multi_ref_items", []))
+
+    lines += ["", "## 自动代码补丁（LibCST 白名单）", ""]
+    if applied:
+        lines += [
+            "| 文件 | 行号 | 操作类型 | 原定位器 | 新定位器 |",
+            "| --- | --- | --- | --- | --- |",
+        ]
+        for item in applied:
+            lines.append(
+                f"| `{_escape(item.target_file or '')}` | {item.target_line or ''} "
+                f"| `{_escape(item.action)}` | `{_escape(item.original_selector)}` "
+                f"| `{_escape(item.new_selector)}` |"
+            )
+        diffs = [item.diff_preview.strip() for item in applied if item.diff_preview.strip()]
+        if diffs:
+            lines += [
+                "",
+                "<details><summary>展开补丁 Diff 预览</summary>",
+                "",
+                "```diff",
+                "\n".join(diffs),
+                "```",
+                "",
+                "</details>",
+            ]
+    else:
+        lines.append("本次无满足白名单门槛的自动补丁改动。")
+
+    if skipped:
+        lines += [
+            "",
+            "### 保守跳过（需人工处理）",
+            "",
+            "| 文件 | 行号 | 原定位器 | 跳过原因 |",
+            "| --- | --- | --- | --- |",
+        ]
+        for item in skipped:
+            lines.append(
+                f"| `{_escape(item.target_file or '—')}` | {item.target_line or '—'} "
+                f"| `{_escape(item.original_selector)}` | `{_escape(item.reason)}` |"
+            )
+
+    if multi_refs:
+        lines += [
+            "",
+            "### 多引用常量人工核对清单",
+            "",
+            "> 注意：常量引用计数作用域仅限**当前模块内**（跨模块 `import` 引用需人工核对）。",
+            "",
+        ]
+        for item in multi_refs:
+            ref_lines = ", ".join(f"`{ref.file}:{ref.line}`" for ref in item.constant_refs)
+            status_note = (
+                "已按 `--patch-multi-ref` 仅改写失效调用点，原常量保持不动"
+                if item.status == "applied"
+                else "已默认保守跳过"
+            )
+            lines.append(
+                f"- `{_escape(item.constant_name or '')}`（{status_note}；模块内共 "
+                f"{len(item.constant_refs)} 处引用）：{ref_lines}"
+            )
+    return lines
+
+
+def build_pr_body(proposals: list[dict[str, Any]], *, patch_report: Any = None) -> str:
+    """建议列表 → PR body（人审 checklist 头 + 摘要表 + 可选补丁报告；纯函数可快照）。"""
+    header = (
+        PATCH_CHECKLIST
+        if (patch_report is not None and getattr(patch_report, "applied", []))
+        else CHECKLIST
+    )
     lines = [
-        CHECKLIST,
+        header,
         "## 建议摘要",
         "",
         "| 时间 | 原定位器 | 新定位器 | 策略 | 置信度 | 验证 |",
@@ -78,16 +179,68 @@ def build_pr_body(proposals: list[dict[str, Any]]) -> str:
     ]
     for p in proposals:
         verified = "✅ 真自愈" if p.get("verified") else "⚠️ flaky"
+        conf_val = float(p.get("confidence") or 0.0)
         lines.append(
             f"| {p.get('created_at', '')} | `{_escape(p.get('original_selector', ''))}` "
             f"| `{_escape(p.get('new_selector', ''))}` | {p.get('strategy', '')} "
-            f"| {float(p.get('confidence', 0.0)):.2f} | {verified} |"
+            f"| {conf_val:.2f} | {verified} |"
         )
-    lines += [
-        "",
-        f"共 **{len(proposals)}** 条建议（`applied=false`，人确认后按建议手动改代码）。",
-    ]
+    if patch_report is not None:
+        lines.extend(_format_patch_sections(patch_report))
+        applied_count = len(getattr(patch_report, "applied", []))
+        lines += [
+            "",
+            f"共 **{len(proposals)}** 条建议（自动应用补丁 **{applied_count}** 条，草稿态待人审，绝不自动合并）。",
+        ]
+    else:
+        lines += [
+            "",
+            f"共 **{len(proposals)}** 条建议（`applied=false`，人确认后按建议手动改代码）。",
+        ]
     return "\n".join(lines) + "\n"
+
+
+def _run_code_patcher(
+    proposals: list[dict[str, Any]],
+    *,
+    repo_root: str | Path,
+    min_confidence: float,
+    patch_multi_ref: bool,
+) -> Any:
+    """惰性加载 selfheal.reporting.code_patcher 并执行白名单补丁（缺包优雅降级）。"""
+    src_dir = str(ROOT / "src")
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
+    try:
+        from selfheal.reporting.code_patcher import apply_proposals
+    except ImportError:
+        warn_annotation(
+            "未安装 selfheal / libcst，--apply-patches 已自动降级为纯 Markdown 建议模式"
+        )
+        return type(
+            "_FallbackPatchReport",
+            (),
+            {
+                "libcst_available": False,
+                "applied_files": (),
+                "results": (),
+                "applied": [],
+                "skipped": [],
+                "multi_ref_items": [],
+            },
+        )()
+
+    report = apply_proposals(
+        proposals,
+        repo_root=repo_root,
+        min_confidence=min_confidence,
+        patch_multi_ref=patch_multi_ref,
+    )
+    if not report.libcst_available:
+        warn_annotation(
+            "未安装 libcst（pip install -e '.[patch]'），--apply-patches 已降级为纯 Markdown 建议模式"
+        )
+    return report
 
 
 def _run_gh(args: list[str], timeout_s: float = 30.0) -> subprocess.CompletedProcess:
@@ -137,15 +290,48 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--head-branch", default="selfheal/proposals")
     parser.add_argument("--label", default="selfheal-proposal")
     parser.add_argument("--run-url", default="", help="触发本次运行的 CI 链接（写进 PR 标题摘要）")
+    parser.add_argument(
+        "--apply-patches",
+        action="store_true",
+        default=False,
+        help="启用 LibCST 白名单补丁修改本地代码（缺 libcst 自动降级为纯 Markdown 建议）",
+    )
+    parser.add_argument(
+        "--patch-multi-ref",
+        action="store_true",
+        default=False,
+        help="多引用常量（模块内 >=2 处引用）显式改写失效调用点，原常量保持不动",
+    )
+    parser.add_argument(
+        "--min-confidence",
+        type=float,
+        default=0.80,
+        help="自动应用代码补丁的最低置信度门槛（默认 0.80）",
+    )
+    parser.add_argument(
+        "--repo-root",
+        default=str(ROOT),
+        help="代码仓库根目录（用于路径穿越防线与补丁读写）",
+    )
     args = parser.parse_args(argv)
 
     proposals = load_proposals(args.proposals_dir)
     if not proposals:
         print("无修复建议产物，跳过开 PR（exit 0）")
         return 0
+
+    patch_report = None
+    if args.apply_patches:
+        patch_report = _run_code_patcher(
+            proposals,
+            repo_root=args.repo_root,
+            min_confidence=args.min_confidence,
+            patch_multi_ref=args.patch_multi_ref,
+        )
+
     suffix = f"（run: {args.run_url}）" if args.run_url else ""
     title = f"🔧 自愈修复建议人审清单（{len(proposals)} 条）{suffix}".strip()
-    body = build_pr_body(proposals)
+    body = build_pr_body(proposals, patch_report=patch_report)
 
     if has_open_pr(args.label):
         print(f"已存在标签 [{args.label}] 的 open PR，跳过重复创建（exit 0）")

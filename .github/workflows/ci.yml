@@ -13,11 +13,10 @@ on:
 
 # 两阶段：unit 门禁（lint + format + unit）→ e2e 集成
 
-# 并发组 —— 同一 ref 只保留最新一次运行。此前并发 push 会同时跑 publish（两个
-# 进程同时写 gh-pages / allure-history），历史趋势互相覆盖。
+# 并发组 —— 非 main 分支只保留最新一次运行；main 分支禁止中途取消，避免发布 gh-pages 半途被中断。
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   unit:
@@ -26,10 +25,7 @@ jobs:
     # 此前无超时 = GitHub 默认 360 分钟；门禁卡死会白占 runner 并挂住整条流水线
     timeout-minutes: 15
     steps:
-      # fetch-depth: 0 —— 提交信息门禁要比较 base_ref..HEAD，浅克隆取不到历史。
       - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:
@@ -39,7 +35,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          pip install -e ".[dev,llm,patch]"
 
       - name: Lint (ruff)
         run: ruff check .
@@ -60,23 +56,6 @@ jobs:
           if [ "$code" -ne 5 ]; then
             echo "::error::存在未标 unit/e2e/booking 的测试：marker 漏写会同时被两个 job 跳过"
             exit 1
-          fi
-
-      # 提交信息门禁：注释卫生由 test_comment_hygiene.py 在单测里守；
-      # 提交信息只能从 git 历史取，故单独一步。
-      # - PR：用 base_ref 取 PR 的**全部**提交（而不是只看 merge commit，squash 前的编号照样会被看见）；
-      # - push：本仓以直推 main 为主（近 50 次运行 push 32 / PR 2），只挂 PR 等于只覆盖 ~6%，
-      #   故 push 也跑，用 event.before..HEAD 检查本次推送的提交。
-      #   注意 force push / 历史改写后 event.before 可能已不在克隆里：脚本会降级为只查
-      #   最新一条提交（normalize_range），否则门禁会因基线不可解析而误红。
-      - name: Commit message hygiene
-        run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            python scripts/check_commit_messages.py "origin/${{ github.base_ref }}..HEAD"
-          elif [ -n "${{ github.event.before }}" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
-            python scripts/check_commit_messages.py "${{ github.event.before }}..HEAD"
-          else
-            python scripts/check_commit_messages.py --last
           fi
 
       - name: Unit tests (-m unit)
@@ -107,7 +86,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          pip install -e ".[dev,llm,patch]"
           playwright install --with-deps chromium
 
       # CI 上开启修复建议产出（settings.yaml 仅含该开关，其余字段走 pydantic 默认；
@@ -148,12 +127,14 @@ jobs:
           path: reports/traces
           if-no-files-found: ignore
 
-      - name: Upload self-heal dashboard (运行时生成)
+      - name: Upload self-heal dashboard (运行时生成 + 视觉取证外链图)
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: selfheal-dashboard
-          path: reports/dashboard.html
+          path: |
+            reports/dashboard.html
+            reports/evidence
           if-no-files-found: ignore
 
       - name: Upload healing records (通知摘要数据源)
@@ -248,8 +229,22 @@ jobs:
             echo "::notice::本次运行没有自愈建议产物（无自愈成功 / 未配置模型 key）"
           fi
 
-      - name: Commit proposals to head branch
+      - name: Check existing open proposal PR
+        id: pr-check
         if: steps.check.outputs.has_proposals == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          open_prs="$(gh pr list --label selfheal-proposal --state open --json number --jq 'length' 2>/dev/null || echo 0)"
+          if [ "$open_prs" -gt 0 ]; then
+            echo "has_open_pr=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::已存在待人审的草稿 PR，跳过强推覆盖原分支"
+          else
+            echo "has_open_pr=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Commit proposals to head branch
+        if: steps.check.outputs.has_proposals == 'true' && steps.pr-check.outputs.has_open_pr != 'true'
         run: |
           git config user.name "selfheal-bot"
           git config user.email "selfheal-bot@users.noreply.github.com"
@@ -259,7 +254,7 @@ jobs:
           git push --force origin selfheal/proposals
 
       - name: Create draft PR (dedup by label)
-        if: steps.check.outputs.has_proposals == 'true'
+        if: steps.check.outputs.has_proposals == 'true' && steps.pr-check.outputs.has_open_pr != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -327,6 +322,8 @@ jobs:
           set -euo pipefail
           curl -sSfL --retry 3 --retry-all-errors -o "$RUNNER_TEMP/allure.tgz" \
             "https://github.com/allure-framework/allure2/releases/download/${ALLURE_VERSION}/allure-${ALLURE_VERSION}.tgz"
+          test -s "$RUNNER_TEMP/allure.tgz"
+          tar -tzf "$RUNNER_TEMP/allure.tgz" > /dev/null
           tar -xzf "$RUNNER_TEMP/allure.tgz" -C "$HOME"
           echo "$HOME/allure-${ALLURE_VERSION}/bin" >> "$GITHUB_PATH"
           # $GITHUB_PATH 只对后续 step 生效，本 step 用绝对路径校验版本

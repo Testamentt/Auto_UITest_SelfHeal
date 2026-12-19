@@ -9,8 +9,10 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Iterable, Sequence
 
-from selfheal.dom.parser import parse_interactive_elements
+from selfheal.contracts import format_frame_chain
+from selfheal.dom.parser import Element, parse_interactive_elements
 from selfheal.dom.selector_builder import build_stable_selector
 
 
@@ -39,6 +41,14 @@ def _url_path(url: str) -> str:
     return f"{path}{route}"
 
 
+def dom_fingerprint_from_elements(elements: Iterable[Element]) -> str | None:
+    """从结构化 Element 列表计算 DOM 指纹（与静态 HTML 解析同源，供离线快照复用）。"""
+    selectors = sorted(s for el in elements if (s := build_stable_selector(el)))
+    if not selectors:
+        return None
+    return hashlib.sha1("\n".join(selectors).encode("utf-8")).hexdigest()
+
+
 def dom_fingerprint(dom: str | None) -> str | None:
     """计算 DOM 指纹：可交互元素稳定定位器排序后的哈希。
 
@@ -47,32 +57,42 @@ def dom_fingerprint(dom: str | None) -> str | None:
     """
     if not dom:
         return None
-    selectors = sorted(
-        s for el in parse_interactive_elements(dom) if (s := build_stable_selector(el))
-    )
-    if not selectors:
-        return None
-    return hashlib.sha1("\n".join(selectors).encode("utf-8")).hexdigest()
+    return dom_fingerprint_from_elements(parse_interactive_elements(dom))
 
 
-def compute_page_fingerprint(url: str, dom: str | None) -> str:
+def compute_page_fingerprint(
+    url: str,
+    dom: str | None = None,
+    *,
+    elements: Iterable[Element] | None = None,
+) -> str:
     """页面指纹 = md5(URL 路径 + DOM 结构指纹)——跨页面隔离（防"张冠李戴"误修复）。
 
+    `elements` 非 None 时直接按结构化 Element 列表计算（供离线结构化快照与实时页面同源对齐）。
     确定性：md5（非内置 hash()，避免跨进程随机化）。
     """
-    dom_fp = dom_fingerprint(dom) or ""
+    dom_fp = (
+        dom_fingerprint_from_elements(elements) if elements is not None else dom_fingerprint(dom)
+    ) or ""
     raw = f"{_url_path(url)}\n{dom_fp}"
     return hashlib.md5(raw.encode("utf-8")).hexdigest()
 
 
-def compute_repair_key(page_fingerprint: str, tag_path: str) -> str:
-    """L1 精确命中键 = md5(page_fingerprint|tag_path)，带 v2 版本前缀。
+def compute_repair_key(
+    page_fingerprint: str,
+    tag_path: str,
+    *,
+    frame_chain: Sequence[str] | str = "",
+) -> str:
+    """L1 精确命中键 = md5([frame_chain|]page_fingerprint|tag_path)，带 v2 版本前缀。
 
     v2 变更：
     - tag_path 含 nth-of-type 索引（如 html>body>div:nth-of-type(2)>button:nth-of-type(1)），
       区分同路径兄弟，防 L1 键碰撞；
-    - 不再包含元素文本——文案变化（"提交订单"→"提交"）不破键；结构变动 → L1 miss 交 L2（启发式）补位。
-    版本前缀（v2:）防止旧库（v1 含 text 的键）残留误命中。
+    - 不再包含元素文本——文案变化（"提交订单"→"提交"）不破键；结构变动 → L1 miss 交 L2（启发式）补位；
+    - 阶段 5 帧隔离：主 frame（`frame_chain == ()` 或 `""`）与旧键逐字同形；非空先经
+      `format_frame_chain` 归一为 `frame:<sel1> >> frame:<sel2>` 纳入哈希。
     """
-    raw = f"{page_fingerprint}|{tag_path}"
+    fc = format_frame_chain(frame_chain)
+    raw = f"{fc}|{page_fingerprint}|{tag_path}" if fc else f"{page_fingerprint}|{tag_path}"
     return "v2:" + hashlib.md5(raw.encode("utf-8")).hexdigest()

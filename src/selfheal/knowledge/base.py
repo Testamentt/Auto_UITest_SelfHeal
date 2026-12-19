@@ -24,7 +24,16 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Protocol
 
-from selfheal.knowledge.schema import PopupFeature, RepairCase, RepairQuery
+from selfheal.knowledge.schema import CaseRef, PopupFeature, RepairCase, RepairQuery
+
+
+def fail_decay_weight(fail_count: int | None) -> float:
+    """复用失败衰减权重：0.7 ** max(0, fail_count)（L1 采纳门槛与 L3 余弦检索共用）。"""
+    try:
+        count = max(0, int(fail_count or 0))
+    except (TypeError, ValueError):
+        count = 0
+    return 0.7**count
 
 
 def utc_now_iso() -> str:
@@ -109,13 +118,17 @@ class KnowledgeBackend(Protocol):
         ...
 
     def find_repair(
-        self, original_selector: str, dom_fingerprint: str | None = None
+        self,
+        original_selector: str,
+        dom_fingerprint: str | None = None,
+        *,
+        frame_chain: str = "",
     ) -> RepairCase | None:
-        """按原定位器检索修复案例；给定 dom_fingerprint 时优先同结构页面。"""
+        """按原定位器检索修复案例；给定 dom_fingerprint 时优先同结构页面，按 frame_chain 隔离。"""
         ...
 
-    def find_by_repair_key(self, repair_key: str) -> RepairCase | None:
-        """L1：按确定性 repair_key 精确命中（页面指纹 + 元素文本 + 标签路径）。"""
+    def find_by_repair_key(self, repair_key: str, *, frame_chain: str = "") -> RepairCase | None:
+        """L1：按确定性 repair_key 精确命中（页面指纹 + 标签路径 + 帧链强隔离）。"""
         ...
 
     def query(self, q: RepairQuery) -> list[tuple[RepairCase, str]]:
@@ -132,8 +145,10 @@ class KnowledgeBackend(Protocol):
         embedding_version: str,
         k: int = 1,
         threshold: float = 0.75,
+        *,
+        frame_chain: str = "",
     ) -> list[tuple[RepairCase, float]]:
-        """L3：同页分桶 + numpy 余弦相似度，返回 top-k（sim >= threshold）。"""
+        """L3：同页同帧分桶 + numpy 余弦相似度，返回 top-k（sim >= threshold）。"""
         ...
 
     def bump_hit(self, repair_key: str) -> None:
@@ -142,6 +157,14 @@ class KnowledgeBackend(Protocol):
 
     def set_verified(self, repair_key: str, verified: bool) -> None:
         """人工审核标记（人审确认后置 True）。"""
+        ...
+
+    def record_reuse_failure(self, ref: CaseRef) -> RepairCase | None:
+        """记录一次复用定位失败：fail_count + 1、写 last_fail_at；>= 2 时自动撤销 is_verified。"""
+        ...
+
+    def record_reuse_success(self, ref: CaseRef) -> RepairCase | None:
+        """记录一次复用成功：fail_count = max(0, fail_count - 1) 正向衰减恢复。"""
         ...
 
     def find_popup(self, signature: str) -> PopupFeature | None:

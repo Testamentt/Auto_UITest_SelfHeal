@@ -34,11 +34,16 @@ v1 = 字符 n-gram 哈希 TF 向量：本地、零网络、零 API 费用、<10m
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
+from collections.abc import Sequence
+from typing import Any
 
 import numpy as np
 
 from selfheal.config import Settings
+
+logger = logging.getLogger(__name__)
 
 # 词元：连续 ASCII 字母数字词 或 **单个**中文字符（CJK）。
 # 注意：与 agent/strategies/heuristic.py 的 _TOKEN_RE（连续中文片段）粒度不同是有意的——
@@ -68,6 +73,8 @@ class EmbeddingClient:
     """
 
     embedding_version = "base"
+    # 是否为真实语义向量后端（L2.5 零样本打分硬性绑定此标记，默认 ngram=False 零回归）
+    is_semantic: bool = False
 
     @property
     def dim(self) -> int:
@@ -83,6 +90,10 @@ class EmbeddingClient:
         """
         raise NotImplementedError
 
+    def embed_many(self, texts: Sequence[str]) -> list[bytes]:
+        """批量将文本编码为 float32 bytes（默认逐条调用 embed，ONNX 子类覆写为单次批推理）。"""
+        return [self.embed(t) for t in texts]
+
     def embed_vector(self, text: str) -> Vector:
         """严格版：把文本编码为可比较的归一化向量；不可比较时抛 ``ValueError``。
 
@@ -97,12 +108,21 @@ class EmbeddingClient:
         return self.to_vector(data)
 
     def is_comparable(self, data: bytes | None) -> bool:
-        """判定存储的向量能否参与余弦比较：非空且按 float32 对齐。
+        """判定存储的向量能否参与余弦比较：非空、float32 对齐、维度匹配（若已知）且非全零/非有限。
 
-        False 表示"不可比较"（空文本标记 / 空值 / 脏数据），调用方应短路余弦检索
-        （如 `find_semantic`）。空 bytes 无法表示任何浮点分量，故非空即可判定可比较。
+        False 表示"不可比较"（空文本标记 / 空值 / 全零 / NaN / 脏数据），调用方应短路余弦检索
+        （如 `find_semantic`）。
         """
-        return bool(data) and len(data) % ITEM_SIZE == 0
+        if not data or len(data) % ITEM_SIZE != 0:
+            return False
+        try:
+            expected = self.dim * ITEM_SIZE
+        except NotImplementedError:
+            expected = None
+        if expected is not None and len(data) != expected:
+            return False
+        vec = np.frombuffer(data, dtype=VECTOR_DTYPE)
+        return bool(np.isfinite(vec).all() and np.any(vec != 0.0))
 
     def to_vector(self, data: bytes) -> Vector:
         """把存储的 bytes 还原为 numpy 向量（BLOB 快速载入，避免 JSON 反序列化）。
@@ -125,6 +145,7 @@ class EmbeddingClient:
 class NgramEmbedding(EmbeddingClient):
     """v1：字符 n-gram 哈希 TF 向量（确定性、本地、零费用）。"""
 
+    is_semantic: bool = False
     # 向量语义版本。**改变向量输入文本的口径时必须改它**：
     # 知识库按 (page_fingerprint, embedding_version) 分桶，版本一致就默认可比。
     # 早期向量输入是「元素文本 + 兄弟 + 标签路径」，会让同页不同元素余弦相似度 0.93+
@@ -171,12 +192,134 @@ class NgramEmbedding(EmbeddingClient):
         return vec.astype(VECTOR_DTYPE).tobytes()
 
 
-def get_embedding_for_settings(settings: Settings) -> EmbeddingClient | None:
-    """按配置构建可用 EmbeddingClient；不可用返回 None（语义策略降级跳过，零回归）。
+def _model_slug(model_name: str) -> str:
+    """将模型名归一为稳定版本片段（例：BAAI/bge-small-zh-v1.5 → bge-small-zh-v1.5）。"""
+    tail = (model_name or "").strip().rsplit("/", 1)[-1]
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", tail).strip("-").lower()
+    return slug or "model"
 
-    method 已在加载期收敛为 `Literal["ngram", "fastembed"]` 且 fastembed 未实现即报错
-    （见 config.EmbeddingConfig），故此处只剩 ngram 一条**可达**分支；末尾的
-    `return None` 是防御性兜底（绝不静默返回错实现）。
+
+class FastEmbedClient(EmbeddingClient):
+    """v2：基于 fastembed 本地 ONNX 模型的语义向量客户端（默认 BAAI/bge-small-zh-v1.5）。
+
+    采用 fastembed 原生两段初始化（不手写缓存目录探测）：
+    1. 先尝试 `local_files_only=True`（本地命中则零网络秒开）；
+    2. 未命中且配置允许联网（`local_files_only=False`）时再试 `local_files_only=False` 下载；
+    3. 任一步失败抛明确异常，由 `get_embedding_for_settings(..., allow_fallback=True)` 安全降级回 ngram。
+    """
+
+    DEFAULT_MODEL = "BAAI/bge-small-zh-v1.5"
+    is_semantic: bool = True
+
+    def __init__(
+        self,
+        model_name: str = DEFAULT_MODEL,
+        *,
+        cache_dir: str | None = None,
+        local_files_only: bool = False,
+    ):
+        try:
+            from fastembed import TextEmbedding
+        except ImportError as exc:
+            raise ImportError(
+                '未安装 fastembed 语义向量依赖，请执行 pip install -e ".[semantic]"'
+            ) from exc
+
+        self._model_name = model_name
+        self._cache_dir = cache_dir
+        self._local_files_only = bool(local_files_only)
+        base_kwargs: dict[str, Any] = {"model_name": model_name}
+        if cache_dir:
+            base_kwargs["cache_dir"] = cache_dir
+
+        try:
+            self._model = TextEmbedding(**base_kwargs, local_files_only=True)
+        except Exception as local_exc:  # noqa: BLE001 - 本地未缓存时按配置决定是否联网下载
+            if self._local_files_only:
+                raise RuntimeError(
+                    f"fastembed 本地缓存未命中且 local_files_only=True（model={model_name!r}）: {local_exc}"
+                ) from local_exc
+            try:
+                self._model = TextEmbedding(**base_kwargs, local_files_only=False)
+            except Exception as download_exc:  # noqa: BLE001
+                raise RuntimeError(
+                    f"fastembed 模型加载/下载失败（model={model_name!r}）: {download_exc}"
+                ) from download_exc
+
+        probe = list(self._model.embed(["probe"]))
+        if not probe:
+            raise RuntimeError(f"fastembed 模型探针未返回向量（model={model_name!r}）")
+        probe_arr = np.asarray(probe[0], dtype=VECTOR_DTYPE).reshape(-1)
+        if probe_arr.size == 0:
+            raise RuntimeError(f"fastembed 模型返回空维度向量（model={model_name!r}）")
+        self._dim = int(probe_arr.size)
+        self.embedding_version = (
+            f"v2-fastembed-{_model_slug(model_name)}-{NgramEmbedding.SEMANTIC_TEXT_EPOCH}"
+        )
+
+    @property
+    def dim(self) -> int:
+        return self._dim
+
+    def embed_many(self, texts: Sequence[str]) -> list[bytes]:
+        """单次 ONNX 批量推理并 L2 归一化为 float32 bytes；纯空白输入返回 UNCOMPARABLE。"""
+        results: list[bytes] = [UNCOMPARABLE] * len(texts)
+        non_empty_indices: list[int] = []
+        non_empty_texts: list[str] = []
+        for idx, raw in enumerate(texts):
+            cleaned = (raw or "").strip()
+            if cleaned:
+                non_empty_indices.append(idx)
+                non_empty_texts.append(cleaned)
+        if not non_empty_texts:
+            return results
+
+        vectors = list(self._model.embed(non_empty_texts))
+        for idx, raw_vec in zip(non_empty_indices, vectors, strict=False):
+            vec = np.asarray(raw_vec, dtype=VECTOR_DTYPE).reshape(-1)
+            if vec.size != self._dim or not np.isfinite(vec).all():
+                results[idx] = UNCOMPARABLE
+                continue
+            norm = float(np.linalg.norm(vec))
+            if norm <= 0.0:
+                results[idx] = UNCOMPARABLE
+                continue
+            results[idx] = (vec / norm).astype(VECTOR_DTYPE).tobytes()
+        return results
+
+    def embed(self, text: str) -> bytes:
+        return self.embed_many([text])[0]
+
+
+def comparable_embedding(
+    embedding: Any, text: str, *, log: logging.Logger | None = None
+) -> bytes | None:
+    """把文本向量化为「可比较」的 bytes；不可比较 → None（供检索与沉淀共用，防两处漂移）。"""
+    if not (text or "").strip():
+        return None
+    data = embedding.embed(text)
+    if not data:
+        return None
+    checker = getattr(embedding, "is_comparable", None)
+    if callable(checker):
+        try:
+            return data if checker(data) else None
+        except TypeError:  # 期望 is_comparable(bytes) -> bool；不符则退化为本地判据（不静默）
+            (log or logger).debug(
+                "is_comparable() 签名不符（期望 is_comparable(bytes)->bool），退化本地判据"
+            )
+    return data if any(data) else None
+
+
+def get_embedding_for_settings(
+    settings: Settings, *, allow_fallback: bool = True
+) -> EmbeddingClient | None:
+    """按配置构建可用 EmbeddingClient；`fastembed` 不可用时按 `allow_fallback` 降级或中止。
+
+    - `allow_fallback=True`（运行时默认）：缺包 / 无本地缓存断网 / 加载失败记 warning 后
+      安全降级回 `NgramEmbedding(dim=cfg.dim)`，绝不阻断业务测试；
+    - `allow_fallback=False`（离线基准 `--embedding fastembed` 与 `--reindex`）：直接抛
+      `RuntimeError`，严禁拿 `ngram` 冒充 `fastembed`。
     """
     cfg = settings.embedding
     if not cfg.enabled:
@@ -187,4 +330,22 @@ def get_embedding_for_settings(settings: Settings) -> EmbeddingClient | None:
         return None
     if cfg.method == "ngram":
         return NgramEmbedding(dim=cfg.dim)
+    if cfg.method == "fastembed":
+        try:
+            return FastEmbedClient(
+                model_name=cfg.model_name,
+                cache_dir=cfg.cache_dir,
+                local_files_only=cfg.local_files_only,
+            )
+        except Exception as exc:  # noqa: BLE001 - 缺包/断网/损坏统一受 allow_fallback 控制
+            if allow_fallback:
+                logger.warning(
+                    "fastembed 初始化失败（%s），运行时自动降级回 NgramEmbedding(dim=%d)",
+                    exc,
+                    cfg.dim,
+                )
+                return NgramEmbedding(dim=cfg.dim)
+            raise RuntimeError(
+                f'fastembed 不可用（allow_fallback=False）：{exc}；请先执行 pip install -e ".[semantic]"'
+            ) from exc
     return None  # pragma: no cover - 受 Literal + 加载期校验保护，防御性兜底

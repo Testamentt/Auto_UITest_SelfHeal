@@ -16,6 +16,8 @@ dependencies = [
     "python-dotenv>=1.0",
     "numpy>=1.26",
     "beautifulsoup4>=4.12",
+    # 视觉取证（阶段 4 离屏红框 + WebP 压缩）与 VLM 超限降质缩放的基础能力依赖；代码侧仍保留缺包降级防线
+    "pillow>=10",
 ]
 
 [project.optional-dependencies]
@@ -29,11 +31,20 @@ dev = [
     "ruff>=0.4",
 ]
 # LLM / VLM provider（已定，见 docs/architecture.md「已定选型」）：DeepSeek + 通义 qwen3-vl-flash，经 llm/ 抽象层接入
-# pillow：视觉截图体积护栏用于超限降质/缩放转 JPEG；缺失时仅记 warning 后发原图（非硬依赖）
 llm = [
     "openai>=1.30",
-    "pillow>=10",
 ]
+# 本地语义向量模型（阶段 3 v2：ONNX Runtime + fastembed，默认 BAAI/bge-small-zh-v1.5；缺包时运行时自动降级回 ngram）
+semantic = [
+    "fastembed>=0.3",
+]
+# 白名单 LibCST 定位器代码补丁引擎（阶段 4：propose_pr --apply-patches；缺包时自动退回纯 Markdown 建议）
+patch = [
+    "libcst>=1.1",
+]
+
+[project.entry-points."pytest11"]
+auto_ai_selfheal = "selfheal.plugin.pytest_plugin"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -70,10 +81,8 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 # 中文注释与长字符串字面量（`ruff format` 无法换行的那类），修它只产生噪音；
 # 代码换行约束改由 CI 的 `ruff format --check .` 真正兜住（此前完全没跑）。
 ignore = ["E501"]
-# UP009：本仓库要求每个源码文件首行显式声明 UTF-8 编码（本项目约定，见 README「编码」小节；
-# 由 tests/unit/test_file_encoding.py 强制）。Python 3 默认 UTF-8，该声明按 PEP 263 属"冗余"，
-# 所以 ruff 会把它判为可删——但它是本项目刻意保留的可见约定，不是历史残留。
-# 只对本仓库自己的目录关闭；第三方/生成目录不在 lint 范围内。
+# UP009：兼容仓库既有源码首行保留的历史 `# -*- coding: utf-8 -*-` 声明，避免批量改动旧文件；
+# 新增文件不再强制要求首行编码声明（仅校验 UTF-8 无 BOM）。
 [tool.ruff.lint.per-file-ignores]
 "src/**/*.py" = ["UP009"]
 "tests/**/*.py" = ["UP009"]

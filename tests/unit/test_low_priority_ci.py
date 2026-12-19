@@ -145,10 +145,10 @@ def test_propose_pr_distinguishes_download_failure_from_no_proposals():
 
 
 def test_workflow_has_concurrency_group():
-    """同一 ref 的并发运行只保留最新（并发 push 不再同时写 gh-pages）。"""
+    """同一 PR 分支并发运行取消旧作业，main 分支串行保留发布以免打断 gh-pages 部署。"""
     concurrency = _workflow()["concurrency"]
     assert concurrency["group"] == "ci-${{ github.ref }}"
-    assert concurrency["cancel-in-progress"] is True
+    assert concurrency["cancel-in-progress"] == "${{ github.ref != 'refs/heads/main' }}"
 
 
 def test_actions_are_pinned_to_release_tags():

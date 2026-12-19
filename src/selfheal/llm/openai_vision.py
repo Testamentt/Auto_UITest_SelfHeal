@@ -27,6 +27,7 @@ from typing import Any
 from selfheal.llm._exceptions import UnavailableError, classify_sdk_error
 from selfheal.llm.base import VisionClient
 from selfheal.llm.openai_client import (
+    MaxTokensField,
     _check_truncation,
     _normalize_content,
     reject_unsupported_kwargs,
@@ -82,7 +83,13 @@ def shrink_image(image: bytes, max_bytes: int) -> tuple[bytes, str] | None:
         return None
     try:
         with Image.open(BytesIO(image)) as img:
-            source = img.convert("RGB") if img.mode not in ("RGB", "L") else img
+            if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                rgba = img.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[3])
+                source = bg
+            else:
+                source = img.convert("RGB") if img.mode not in ("RGB", "L") else img
             smallest = len(image)
             for scale in _SCALE_LADDER:
                 target = source
@@ -120,8 +127,10 @@ class OpenAICompatibleVLM(VisionClient):
         model: str,
         *,
         base_url: str | None = None,
+        temperature: float = 0.0,
         timeout_s: float = 20.0,
         max_tokens: int = 500,
+        max_tokens_field: MaxTokensField = "max_tokens",
         max_retries: int = 2,
         max_image_bytes: int = 1_500_000,
         provider: str = "openai",
@@ -129,13 +138,16 @@ class OpenAICompatibleVLM(VisionClient):
         self._api_key = api_key
         self._model = model
         self._base_url = base_url
+        self._temperature = temperature
         self._timeout_s = timeout_s
         self._max_tokens = max_tokens
+        self._max_tokens_field = max_tokens_field
         self._max_retries = max_retries
         self._max_image_bytes = max_image_bytes
         self._provider = provider
         self._client: Any | None = None
         self._oversize_warned = False
+        self._temperature_ignored_warned = False
 
     def _ensure_client(self) -> Any:
         """惰性创建底层 OpenAI client；SDK 缺失时抛 UnavailableError。"""
@@ -183,24 +195,34 @@ class OpenAICompatibleVLM(VisionClient):
         client = self._ensure_client()
         prepared, media_type = self._prepare_image(image)
         b64 = base64.b64encode(prepared).decode("utf-8")
+        payload: dict[str, Any] = {
+            "model": self._model,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:{media_type};base64,{b64}"},
+                        },
+                    ],
+                }
+            ],
+            self._max_tokens_field: self._max_tokens,
+        }
+        if self._max_tokens_field == "max_completion_tokens":
+            if self._temperature != 1.0 and not self._temperature_ignored_warned:
+                self._temperature_ignored_warned = True
+                logger.warning(
+                    "max_tokens_field=max_completion_tokens：该模型族不支持自定义 temperature，"
+                    "已省略（配置值 %.2f 不生效；需要固定温度请改用 max_tokens 字段族）",
+                    self._temperature,
+                )
+        else:
+            payload["temperature"] = self._temperature
         try:
-            resp = client.chat.completions.create(
-                model=self._model,
-                messages=[
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": prompt},
-                            {
-                                "type": "image_url",
-                                "image_url": {"url": f"data:{media_type};base64,{b64}"},
-                            },
-                        ],
-                    }
-                ],
-                temperature=0.0,  # 与文本侧一致固定确定性输出（此前 VLM 不带该字段，端点默认值不定）
-                max_tokens=self._max_tokens,
-            )
+            resp = client.chat.completions.create(**payload)
         except UnavailableError:
             raise
         except Exception as exc:  # noqa: BLE001 - SDK 网络/鉴权/限流异常归一化

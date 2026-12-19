@@ -34,6 +34,7 @@ class MetricsSnapshot:
     verified: int = 0
     flaky: int = 0
     verified_rate: float = 0.0
+    escalated: int = 0
 
 
 def compute_metrics(records: list[HealingRecord]) -> MetricsSnapshot:
@@ -45,12 +46,14 @@ def compute_metrics(records: list[HealingRecord]) -> MetricsSnapshot:
       **分母为成功数 success**：只有 success=True 的记录才参与"真自愈 vs flaky"判定，
       未成功的记录（豁免 / dry_run / on_uncertain=fail）两个计数都不进、也不进分母；
       verified_rate 恒在 [0,1]（success=0 时为 0.0）。
+    - escalated: 达到轮次上限仍未修回、已升级人工的记录数。
     """
     total = len(records)
     success = sum(1 for r in records if r.success)
     # 与 success 取交集——"侥幸通过"的前提是先通过，失败记录不计入 verified/flaky
     verified = sum(1 for r in records if r.success and r.verified)
     flaky = sum(1 for r in records if r.success and not r.verified)
+    escalated = sum(1 for r in records if not r.success and r.escalate)
     strategy_dist: dict[str, int] = {}
     rootcause_dist: dict[str, int] = {}
     for r in records:
@@ -68,4 +71,5 @@ def compute_metrics(records: list[HealingRecord]) -> MetricsSnapshot:
         flaky=flaky,
         # min(1.0, ...) 兜底——分子已与 success 取交集，理论上不会 >1，防未来口径漂移
         verified_rate=min(1.0, verified / success) if success else 0.0,
+        escalated=escalated,
     )

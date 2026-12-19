@@ -1,0 +1,43 @@
+<!-- 本项目统一使用 UTF-8（无 BOM）编码。 -->
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>Stage 1 Semantic &amp; AccName Demo</title>
+  <style>
+    .sr-only { display: none; }
+  </style>
+</head>
+<body>
+  <span id="hidden-phone-lbl" class="sr-only">联系手机</span>
+  <form id="stage1-form">
+    <div>
+      <label for="phone-v2">联系手机</label>
+      <input id="phone-v2" type="text" aria-labelledby="hidden-phone-lbl" />
+    </div>
+    <div>
+      <label>所在城市
+        <select id="city-v2">
+          <option value="bj">北京</option>
+          <option value="sh">上海</option>
+        </select>
+      </label>
+    </div>
+    <button type="button" id="submit-v2" data-testid="stage1-submit">提交订单</button>
+  </form>
+
+  <ul id="order-list">
+    <li class="item"><span>普通商品</span><button type="button" class="act-new">删除</button></li>
+  </ul>
+
+  <div id="stage1-result"></div>
+  <script>
+    document.getElementById("submit-v2").addEventListener("click", function () {
+      document.getElementById("stage1-result").textContent = "submitted:" + document.getElementById("phone-v2").value;
+    });
+    document.querySelector(".act-new").addEventListener("click", function () {
+      document.getElementById("stage1-result").textContent = "item-deleted";
+    });
+  </script>
+</body>
+</html>

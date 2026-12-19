@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import sqlite3
 import sys
 from datetime import datetime, timedelta, timezone
@@ -34,8 +35,12 @@ from pathlib import Path
 # 允许 `python scripts/knowledge_admin.py` 直接运行（不必先 pip install -e .）
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from selfheal.config import load_settings  # noqa: E402
+from selfheal.config import Settings, load_settings  # noqa: E402
 from selfheal.knowledge.base import parse_utc_iso  # noqa: E402
+from selfheal.knowledge.sqlite_store import SqliteKnowledgeStore  # noqa: E402
+from selfheal.llm.embedding import EmbeddingClient, get_embedding_for_settings  # noqa: E402
+
+logger = logging.getLogger(__name__)
 
 # upsert 唯一键（与 schema 的 UNIQUE(original_selector, new_selector, dom_fingerprint) 对齐；
 # NULL 指纹归一为 "" 才能正确分组——SQLite 的 UNIQUE 对 NULL 不生效）
@@ -78,14 +83,20 @@ def _ensure_row_factory(conn: sqlite3.Connection) -> sqlite3.Connection:
     return conn
 
 
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    conn = _ensure_row_factory(conn)
+    return {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
 def collect_stats(conn: sqlite3.Connection) -> dict:
-    """汇总知识库全貌：总量、按策略、按验证状态、命中分布、时间范围。"""
+    """汇总知识库全貌：总量、策略/版本/写法分布、验证与失效状态、命中分布与时间范围。"""
     conn = _ensure_row_factory(conn)
     if not _table_exists(conn, "repairs"):
         return {"total": 0, "empty": True}
     total = conn.execute("SELECT COUNT(*) FROM repairs").fetchone()[0]
     if total == 0:
         return {"total": 0, "empty": True}
+    cols = _table_columns(conn, "repairs")
     by_strategy = {
         row["strategy"]: row["n"]
         for row in conn.execute(
@@ -100,6 +111,45 @@ def collect_stats(conn: sqlite3.Connection) -> dict:
         "SELECT MIN(created_at) AS oldest, MAX(created_at) AS newest FROM repairs"
     ).fetchone()
     stale = conn.execute("SELECT COUNT(*) FROM repairs WHERE repair_key IS NULL").fetchone()[0]
+    failed_cases = (
+        conn.execute("SELECT COUNT(*) FROM repairs WHERE COALESCE(fail_count, 0) > 0").fetchone()[0]
+        if "fail_count" in cols
+        else 0
+    )
+    high_fail_cases = (
+        conn.execute("SELECT COUNT(*) FROM repairs WHERE COALESCE(fail_count, 0) >= 2").fetchone()[
+            0
+        ]
+        if "fail_count" in cols
+        else 0
+    )
+    latest_fail_at = (
+        conn.execute("SELECT MAX(last_fail_at) FROM repairs").fetchone()[0]
+        if "last_fail_at" in cols
+        else None
+    )
+    by_embedding_version = (
+        {
+            (row["ver"] or "(none)"): row["n"]
+            for row in conn.execute(
+                "SELECT embedding_version AS ver, COUNT(*) AS n FROM repairs"
+                " GROUP BY embedding_version ORDER BY n DESC"
+            )
+        }
+        if "embedding_version" in cols
+        else {}
+    )
+    by_locator_kind = (
+        {
+            (row["kind"] or "css"): row["n"]
+            for row in conn.execute(
+                "SELECT COALESCE(locator_kind, 'css') AS kind, COUNT(*) AS n FROM repairs"
+                " GROUP BY COALESCE(locator_kind, 'css') ORDER BY n DESC"
+            )
+        }
+        if "locator_kind" in cols
+        else {}
+    )
     return {
         "total": total,
         "by_strategy": by_strategy,
@@ -107,6 +157,11 @@ def collect_stats(conn: sqlite3.Connection) -> dict:
         "unverified": total - verified,
         "never_hit": never_hit,
         "no_repair_key": stale,
+        "failed_cases": failed_cases,
+        "high_fail_cases": high_fail_cases,
+        "latest_fail_at": latest_fail_at,
+        "by_embedding_version": by_embedding_version,
+        "by_locator_kind": by_locator_kind,
         "oldest": span["oldest"],
         "newest": span["newest"],
     }
@@ -121,9 +176,20 @@ def render_stats(stats: dict) -> str:
         f"已人审 / 未人审：{stats['verified']} / {stats['unverified']}",
         f"从未被命中     ：{stats['never_hit']}（冷启动噪声候选）",
         f"缺少 L1 键     ：{stats['no_repair_key']}（无法被精确命中复用）",
+        f"复用失败 / 高危：{stats.get('failed_cases', 0)} / {stats.get('high_fail_cases', 0)}（fail_count>=2 自动撤权）",
+        f"最近复用失败   ：{stats.get('latest_fail_at') or '无'}",
         f"时间范围       ：{stats['oldest']} → {stats['newest']}",
         "按策略分布     ：" + "、".join(f"{k}={v}" for k, v in stats["by_strategy"].items()),
     ]
+    if stats.get("by_embedding_version"):
+        lines.append(
+            "按向量版本分布 ："
+            + "、".join(f"{k}={v}" for k, v in stats["by_embedding_version"].items())
+        )
+    if stats.get("by_locator_kind"):
+        lines.append(
+            "按定位写法分布 ：" + "、".join(f"{k}={v}" for k, v in stats["by_locator_kind"].items())
+        )
     return "\n".join(lines)
 
 
@@ -170,19 +236,39 @@ def _select_prune_candidates(conn: sqlite3.Connection, cutoff: datetime) -> list
     return candidates
 
 
-def prune_stale(conn: sqlite3.Connection, *, older_than_days: int, apply: bool) -> dict:
-    """删除「未人审 + 从未命中 + 超过 N 天」的案例。
+def prune_stale(
+    conn: sqlite3.Connection,
+    *,
+    older_than_days: int,
+    apply: bool,
+    min_fail_count: int | None = None,
+) -> dict:
+    """删除「未人审 + 从未命中 + 超过 N 天」的案例；可选并入「未人审 + fail_count >= M」。
 
-    保护口径：`is_verified=1`（人审过的）与 `hit_count>0`（被复用过的）**永不**自动删除——
-    前者是信任来源，后者是已被证明有价值的经验。`created_at` 为空或无法解析同样保留。
+    保护口径：`is_verified=1`（人审过的）**永不**自动删除；常规超龄分支亦保护 `hit_count>0`，
+    仅当显式指定 `min_fail_count` 时才将高失效未人审案例纳入清理。
     """
     cutoff_dt = datetime.now(timezone.utc) - timedelta(days=older_than_days)
     cutoff = cutoff_dt.isoformat(timespec="seconds")
-    rowids = _select_prune_candidates(conn, cutoff_dt)
-    if apply and rowids:
-        conn.executemany("DELETE FROM repairs WHERE rowid = ?", [(rid,) for rid in rowids])
+    rowids = set(_select_prune_candidates(conn, cutoff_dt))
+    if min_fail_count is not None and min_fail_count >= 1:
+        cols = _table_columns(conn, "repairs")
+        if "fail_count" in cols:
+            fail_rows = conn.execute(
+                "SELECT rowid FROM repairs WHERE is_verified = 0 AND COALESCE(fail_count, 0) >= ?",
+                (int(min_fail_count),),
+            ).fetchall()
+            rowids.update(int(row[0]) for row in fail_rows)
+    ordered_rowids = sorted(rowids)
+    if apply and ordered_rowids:
+        conn.executemany("DELETE FROM repairs WHERE rowid = ?", [(rid,) for rid in ordered_rowids])
         conn.commit()
-    return {"candidates": len(rowids), "cutoff": cutoff, "applied": bool(apply and rowids)}
+    return {
+        "candidates": len(ordered_rowids),
+        "cutoff": cutoff,
+        "applied": bool(apply and ordered_rowids),
+        "min_fail_count": min_fail_count,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -191,52 +277,91 @@ def prune_stale(conn: sqlite3.Connection, *, older_than_days: int, apply: bool) 
 
 
 def find_duplicates(conn: sqlite3.Connection) -> list[sqlite3.Row]:
-    """按 upsert 键分组，返回存在多行的组（含行数与将被保留的 rowid）。
-
-    **保留策略（防丢信任与热度）**：优先保留「已人审」的行，其次保留「命中次数最高」的行，
-    最后才用 rowid 最小者兜底。此前只按 `MIN(rowid)` 保留——实测会把 `is_verified=1` 与
-    `hit_count=5` 的行删掉，只留下未审未命中的那行，直接瓦解 L3 的信任来源（哑删除）。
-    """
+    """按 upsert 键分组，返回存在多行的组（含行数与将被保留的 rowid；支持 4 列含 frame_chain）。"""
     conn = _ensure_row_factory(conn)
+    has_fc = "frame_chain" in _table_columns(conn, "repairs")
+    fc_select = "COALESCE(frame_chain, '') AS fc," if has_fc else "'' AS fc,"
+    fc_where = " AND COALESCE(r2.frame_chain, '') = COALESCE(r.frame_chain, '')" if has_fc else ""
+    fc_group = ", COALESCE(frame_chain, '')" if has_fc else ""
     return conn.execute(
-        f"""SELECT original_selector, new_selector, {_DEDUPE_GROUP} AS fp, COUNT(*) AS n,
+        f"""SELECT original_selector, new_selector, {_DEDUPE_GROUP} AS fp, {fc_select} COUNT(*) AS n,
                    MIN(rowid) AS first_rowid,
                    (SELECT rowid FROM repairs r2
                      WHERE r2.original_selector = r.original_selector
                        AND r2.new_selector = r.new_selector
                        AND COALESCE(r2.dom_fingerprint, '') = COALESCE(r.dom_fingerprint, '')
+                       {fc_where}
                      ORDER BY r2.is_verified DESC, COALESCE(r2.hit_count, 0) DESC, r2.rowid ASC
                      LIMIT 1) AS keep_rowid
             FROM repairs r
-            GROUP BY original_selector, new_selector, {_DEDUPE_GROUP}
+            GROUP BY original_selector, new_selector, {_DEDUPE_GROUP}{fc_group}
             HAVING COUNT(*) > 1
             ORDER BY n DESC"""  # noqa: S608 - 常量片段，无外部输入
     ).fetchall()
 
 
 def dedupe(conn: sqlite3.Connection, *, apply: bool) -> dict:
-    """同键多行合并到一行（保留哪一行见 `find_duplicates` 的保留策略）。
-
-    淘汰顺序：`is_verified` 优先 → `hit_count` 次之 → rowid 最小者兜底。
-    这样"已人审"与"被复用过的"信息不会被去重吞掉（此前只保 MIN(rowid)，会丢信任标记与热度）。
-    """
+    """同键多行合并到一行（保留哪一行见 `find_duplicates` 的保留策略）。"""
     groups = find_duplicates(conn)
     removable = sum(row["n"] - 1 for row in groups)
+    has_fc = "frame_chain" in _table_columns(conn, "repairs")
     if apply and removable:
-        for row in groups:
-            conn.execute(
-                f"""DELETE FROM repairs
-                    WHERE original_selector = ? AND new_selector = ?
-                      AND {_DEDUPE_GROUP} = ? AND rowid != ?""",  # noqa: S608
-                (row["original_selector"], row["new_selector"], row["fp"], row["keep_rowid"]),
-            )
-        conn.commit()
+        with conn:
+            for row in groups:
+                if has_fc:
+                    conn.execute(
+                        f"""DELETE FROM repairs
+                            WHERE original_selector = ? AND new_selector = ?
+                              AND {_DEDUPE_GROUP} = ? AND COALESCE(frame_chain, '') = ?
+                              AND rowid != ?""",  # noqa: S608
+                        (
+                            row["original_selector"],
+                            row["new_selector"],
+                            row["fp"],
+                            row["fc"],
+                            row["keep_rowid"],
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        f"""DELETE FROM repairs
+                            WHERE original_selector = ? AND new_selector = ?
+                              AND {_DEDUPE_GROUP} = ? AND rowid != ?""",  # noqa: S608
+                        (
+                            row["original_selector"],
+                            row["new_selector"],
+                            row["fp"],
+                            row["keep_rowid"],
+                        ),
+                    )
     return {"groups": len(groups), "removable": removable, "applied": bool(apply and removable)}
 
 
 # ---------------------------------------------------------------------------
 # 导出
 # ---------------------------------------------------------------------------
+
+_EXPORT_COLUMNS: tuple[str, ...] = (
+    "original_selector",
+    "new_selector",
+    "strategy",
+    "confidence",
+    "page_url",
+    "dom_fingerprint",
+    "page_fingerprint",
+    "repair_key",
+    "semantic_text",
+    "embedding",
+    "embedding_version",
+    "hit_count",
+    "last_hit_at",
+    "is_verified",
+    "created_at",
+    "fail_count",
+    "last_fail_at",
+    "locator_kind",
+    "frame_chain",
+)
 
 
 def export_cases(conn: sqlite3.Connection) -> list[dict]:
@@ -246,13 +371,126 @@ def export_cases(conn: sqlite3.Connection) -> list[dict]:
     裸连接拿到的是 tuple，会抛 `ValueError: dictionary update sequence element #2 ...`。
     """
     conn = _ensure_row_factory(conn)
-    rows = conn.execute(
-        """SELECT original_selector, new_selector, strategy, confidence, page_url,
-                  dom_fingerprint, page_fingerprint, repair_key, embedding_version,
-                  hit_count, last_hit_at, is_verified, created_at
-           FROM repairs ORDER BY rowid"""
-    ).fetchall()
-    return [dict(row) for row in rows]
+    existing = {row["name"] for row in conn.execute("PRAGMA table_info(repairs)")}
+    cols = [col for col in _EXPORT_COLUMNS if col in existing]
+    if not cols:
+        return []
+    rows = conn.execute(f"SELECT {', '.join(cols)} FROM repairs ORDER BY rowid").fetchall()
+    exported: list[dict] = []
+    for row in rows:
+        item = dict(row)
+        raw_vec = item.get("embedding")
+        if isinstance(raw_vec, (bytes, bytearray, memoryview)):
+            item["embedding"] = bytes(raw_vec).hex()
+        exported.append(item)
+    return exported
+
+
+# ---------------------------------------------------------------------------
+# 向量重编码（WAL 并发安全短事务）
+# ---------------------------------------------------------------------------
+
+
+def reindex_embeddings(
+    db_path: str,
+    embedding: EmbeddingClient,
+    *,
+    batch_size: int = 200,
+    apply: bool = False,
+    busy_timeout_ms: int = 5000,
+) -> dict:
+    """按「事务外 200 条/批算向量 + BEGIN IMMEDIATE 短事务写入」升级历史案例 embedding。
+
+    - 仅依赖 SQLite 原生 WAL + `PRAGMA busy_timeout = 5000` 排锁，无应用层重试循环；
+    - 在线并发读库 `find_semantic` 按 `embedding_version` 分桶过滤，重索引期间读写零混算。
+    """
+    if batch_size < 1:
+        raise ValueError(f"batch_size 必须 >= 1: {batch_size}")
+    # 先确保库已完成 1 → 2 迁移并开启 WAL
+    store = SqliteKnowledgeStore(db_path)
+    store.close()
+
+    target_version = embedding.embedding_version
+    conn = sqlite3.connect(
+        db_path,
+        timeout=max(5.0, busy_timeout_ms / 1000.0),
+        isolation_level=None,
+    )
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)}")
+        conn.execute("PRAGMA journal_mode = WAL")
+
+        version_rows = conn.execute(
+            "SELECT COALESCE(embedding_version, '(none)') AS ver, COUNT(*) AS n"
+            " FROM repairs"
+            " WHERE semantic_text IS NOT NULL AND TRIM(semantic_text) != ''"
+            "   AND COALESCE(embedding_version, '') != ?"
+            " GROUP BY COALESCE(embedding_version, '(none)')",
+            (target_version,),
+        ).fetchall()
+        by_old_version = {row["ver"]: int(row["n"]) for row in version_rows}
+        candidates = sum(by_old_version.values())
+        if not apply or candidates == 0:
+            return {
+                "target_version": target_version,
+                "candidates": candidates,
+                "updated": 0,
+                "skipped": 0,
+                "batches": 0,
+                "applied": False,
+                "by_old_version": by_old_version,
+            }
+
+        last_rowid = 0
+        updated = 0
+        skipped = 0
+        batches = 0
+        while True:
+            rows = conn.execute(
+                "SELECT rowid AS _rid, semantic_text FROM repairs"
+                " WHERE rowid > ? AND semantic_text IS NOT NULL AND TRIM(semantic_text) != ''"
+                "   AND COALESCE(embedding_version, '') != ?"
+                " ORDER BY rowid LIMIT ?",
+                (last_rowid, target_version, int(batch_size)),
+            ).fetchall()
+            if not rows:
+                break
+            last_rowid = int(rows[-1]["_rid"])
+            texts = [str(row["semantic_text"]) for row in rows]
+            vectors = embedding.embed_many(texts)
+            updates: list[tuple[bytes, str, int]] = []
+            for row, vec in zip(rows, vectors, strict=False):
+                if embedding.is_comparable(vec):
+                    updates.append((vec, target_version, int(row["_rid"])))
+                else:
+                    skipped += 1
+            if updates:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.executemany(
+                        "UPDATE repairs SET embedding = ?, embedding_version = ? WHERE rowid = ?",
+                        updates,
+                    )
+                    conn.execute("COMMIT")
+                except Exception:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise
+                updated += len(updates)
+            batches += 1
+
+        return {
+            "target_version": target_version,
+            "candidates": candidates,
+            "updated": updated,
+            "skipped": skipped,
+            "batches": batches,
+            "applied": True,
+            "by_old_version": by_old_version,
+        }
+    finally:
+        conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -261,29 +499,102 @@ def export_cases(conn: sqlite3.Connection) -> list[dict]:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="知识库运维（统计 / 清理 / 去重 / 导出）")
+    parser = argparse.ArgumentParser(description="知识库运维（统计 / 清理 / 去重 / 导出 / 重编码）")
     parser.add_argument("--db", default=None, help="知识库路径（默认取 settings.knowledge.path）")
     parser.add_argument("--stats", action="store_true", help="显示统计（只读）")
     parser.add_argument("--prune", action="store_true", help="清理失效案例（默认仅预览）")
     parser.add_argument(
         "--older-than", type=int, default=30, help="--prune 的年龄门槛（天，默认 30）"
     )
+    parser.add_argument(
+        "--min-fail-count",
+        type=int,
+        default=None,
+        help="--prune 可选高失效门槛：额外清理未人审且 fail_count >= N 的案例",
+    )
     parser.add_argument("--dedupe", action="store_true", help="按 upsert 键去重（默认仅预览）")
     parser.add_argument("--export", default=None, help="导出为 JSON 文件路径")
+    parser.add_argument("--reindex", action="store_true", help="按目标向量后端分批重编码历史案例")
+    parser.add_argument(
+        "--batch-size", type=int, default=200, help="--reindex 每批重编码条数（默认 200）"
+    )
+    parser.add_argument(
+        "--embedding",
+        choices=["ngram", "fastembed"],
+        default=None,
+        help="--reindex 目标向量后端（缺省取 settings.embedding.method）",
+    )
+    parser.add_argument("--model-name", default=None, help="--reindex fastembed 模型名覆写")
+    parser.add_argument("--cache-dir", default=None, help="--reindex fastembed 缓存目录覆写")
+    parser.add_argument(
+        "--local-files-only",
+        action="store_true",
+        help="--reindex fastembed 强制仅用本地缓存（不联网）",
+    )
     parser.add_argument("--apply", action="store_true", help="真正执行写操作（默认 dry-run）")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     args = build_parser().parse_args(argv)
-    if not any([args.stats, args.prune, args.dedupe, args.export]):
+    if not any([args.stats, args.prune, args.dedupe, args.export, args.reindex]):
         build_parser().print_help()
         return 1
 
-    db_path = args.db or _default_db_path()
+    settings = load_settings()
+    db_path = args.db or settings.knowledge.path
     if not Path(db_path).exists():
         print(f"知识库不存在：{db_path}（先跑一次带自愈的用例）")
         return 1
+
+    if args.reindex:
+        if args.batch_size < 1:
+            print("--batch-size 必须 >= 1")
+            return 1
+        target_method = args.embedding or settings.embedding.method
+        if args.apply and args.embedding and args.embedding != settings.embedding.method:
+            msg = (
+                f"WARNING: --reindex --embedding {args.embedding!r} 与当前配置 "
+                f"settings.embedding.method={settings.embedding.method!r} 不一致，"
+                "重编码后请同步更新 config/settings.yaml，避免运行时按旧版本分桶读不到新向量。"
+            )
+            logger.warning(msg)
+            print(msg)
+        reindex_settings = Settings.model_validate(settings.model_dump())
+        reindex_settings.embedding.enabled = True
+        reindex_settings.embedding.method = target_method
+        if args.model_name:
+            reindex_settings.embedding.model_name = args.model_name
+        if args.cache_dir:
+            reindex_settings.embedding.cache_dir = args.cache_dir
+        if args.local_files_only:
+            reindex_settings.embedding.local_files_only = True
+        try:
+            embedding = get_embedding_for_settings(reindex_settings, allow_fallback=False)
+        except Exception as exc:  # noqa: BLE001
+            print(f"向量后端不可用：{exc}")
+            return 1
+        if embedding is None:
+            print("向量后端不可用（embedding 未启用或缺少 numpy）")
+            return 1
+        res = reindex_embeddings(
+            db_path,
+            embedding,
+            batch_size=args.batch_size,
+            apply=args.apply,
+        )
+        verb = "已重编码" if res["applied"] else "将重编码"
+        print(
+            f"{verb} {res['updated'] if res['applied'] else res['candidates']} / "
+            f"{res['candidates']} 条至 {res['target_version']}"
+            f"（批次={res['batches']}，跳过不可比较={res['skipped']}）"
+            + ("" if args.apply else "；加 --apply 才真写库")
+        )
+
+    if not any([args.stats, args.prune, args.dedupe, args.export]):
+        return 0
 
     conn = _connect(db_path)
     try:
@@ -294,10 +605,23 @@ def main(argv: list[str] | None = None) -> int:
             if args.older_than < 0:
                 print("--older-than 不能为负")
                 return 1
-            result = prune_stale(conn, older_than_days=args.older_than, apply=args.apply)
+            if args.min_fail_count is not None and args.min_fail_count < 1:
+                print("--min-fail-count 必须 >= 1")
+                return 1
+            result = prune_stale(
+                conn,
+                older_than_days=args.older_than,
+                apply=args.apply,
+                min_fail_count=args.min_fail_count,
+            )
             verb = "已删除" if result["applied"] else "将删除"
+            extra = (
+                f" 或未人审且 fail_count>={result['min_fail_count']}"
+                if result["min_fail_count"] is not None
+                else ""
+            )
             print(
-                f"{verb} {result['candidates']} 条（未人审 + 从未命中 + 早于 {result['cutoff']}）"
+                f"{verb} {result['candidates']} 条（未人审 + 从未命中 + 早于 {result['cutoff']}{extra}）"
                 + ("" if args.apply else "；加 --apply 才真删")
             )
 

@@ -1,0 +1,123 @@
+<!-- 本项目统一使用 UTF-8（无 BOM）编码。 -->
+<!--
+  阶段 2 双口径评测挑战页（自建本地页，零外部依赖，file:// 直接打开）。
+  - 口径 A（冷库零样本挑战）：
+    - A1-a 同义文案改版（内置同义词组内：立即结账 ↔ 确认支付，L2 必败、放行 L3 LLM）
+    - A1-b 同义文案改版（组外长尾同义词：导出明细 ↔ 下载表格，L2 必败、暴露闸门召回缺口）
+    - A2 无文案纯 SVG 图标按钮（3 个纯图形按钮，无文本/aria-label/title，L2 必败，测 L4 视觉）
+    - A3 多同类按钮列表项链式定位（3 张订单卡内均含同名「删除」按钮，扁平 L2 多命中非唯一）
+  - 口径 B（L3 跨版本二次漂移挑战）：
+    - 订单操作区：支持运行时给目标按钮外包 .v2-card-wrap 使 L1 repair_key 失效而 page_fingerprint 同桶
+    - 含正例按钮「提交订单」与干扰负例按钮「取消订单」
+-->
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>AutoAiSelfHeal 阶段 2 双口径挑战页</title>
+  <style>
+    body { font-family: sans-serif; margin: 32px; color: #1f2937; }
+    section { margin-bottom: 24px; padding: 16px; border: 1px solid #e5e7eb; border-radius: 8px; }
+    .toolbar { display: flex; gap: 12px; align-items: center; }
+    .icon-btn {
+      width: 44px; height: 44px; display: inline-flex; align-items: center; justify-content: center;
+      border: 1px solid #cbd5e1; border-radius: 8px; background: #fff; cursor: pointer;
+    }
+    .order-list { display: flex; flex-direction: column; gap: 10px; max-width: 420px; }
+    .order-card {
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 10px 14px; border: 1px solid #d1d5db; border-radius: 6px;
+    }
+    .pulse-dot {
+      display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: #22c55e;
+      animation: pulse 1.2s infinite ease-in-out;
+    }
+    @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.2; } }
+    #result { margin-top: 16px; font-weight: bold; color: #0f766e; }
+  </style>
+</head>
+<body>
+  <header class="toolbar">
+    <span class="pulse-dot" aria-hidden="true"></span>
+    <h1>双口径自愈挑战页</h1>
+    <!-- 隐私遮罩验证用密码输入框（browser.screenshot_mask_selectors 默认遮罩） -->
+    <input id="secret-pin" data-testid="secret-pin" type="password" value="987654" />
+  </header>
+
+  <!-- 口径 A1：同义文案改版（id/testid/文案与旧描述零字面/词元重叠） -->
+  <section id="caliber-a1">
+    <h2>口径 A1 · 同义文案</h2>
+    <button type="button" id="btn-alpha-9" data-testid="act-alpha-9">确认支付</button>
+    <button type="button" id="btn-beta-7" data-testid="act-beta-7">下载表格</button>
+  </section>
+
+  <!-- 口径 A2：无文案纯 SVG 图标按钮（无文本、无 aria-label、无 title、无语义 testid） -->
+  <section id="caliber-a2">
+    <h2>口径 A2 · 纯图标按钮</h2>
+    <div class="toolbar">
+      <button type="button" class="icon-btn" id="ico-btn-01" data-testid="ico-01">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#111827" stroke-width="2">
+          <circle cx="12" cy="12" r="3"></circle>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01A1.65 1.65 0 0 0 10 3.09V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+        </svg>
+      </button>
+      <button type="button" class="icon-btn" id="ico-btn-02" data-testid="ico-02">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#111827" stroke-width="2">
+          <path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"></path>
+          <path d="M13.73 21a2 2 0 0 1-3.46 0"></path>
+        </svg>
+      </button>
+      <button type="button" class="icon-btn" id="ico-btn-03" data-testid="ico-03">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#111827" stroke-width="2">
+          <circle cx="11" cy="11" r="8"></circle>
+          <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+        </svg>
+      </button>
+    </div>
+  </section>
+
+  <!-- 口径 A3：多同类按钮列表项链式定位（3 个同名「删除」按钮，无独立 id/testid，全局 count == 3） -->
+  <section id="caliber-a3">
+    <h2>口径 A3 · 多同类列表操作</h2>
+    <div class="order-list" id="order-list">
+      <div class="order-card" data-order="A">
+        <span>订单 A · 演唱会门票</span>
+        <button type="button" role="button" data-action="rm">删除</button>
+      </div>
+      <div class="order-card" data-order="B">
+        <span>订单 B · 音乐节门票</span>
+        <button type="button" role="button" data-action="rm">删除</button>
+      </div>
+      <div class="order-card" data-order="C">
+        <span>订单 C · 话剧门票</span>
+        <button type="button" role="button" data-action="rm">删除</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- 口径 B：L3 跨版本二次漂移区（正例「提交订单」+ 干扰负例「取消订单」） -->
+  <section id="order-panel">
+    <h2>口径 B · L3 二次漂移区</h2>
+    <button type="button" id="order-confirm-v2" data-testid="order-confirm-v2">提交订单</button>
+    <button type="button" id="order-cancel-v2" data-testid="order-cancel-v2">取消订单</button>
+  </section>
+
+  <div id="result" aria-live="polite"></div>
+
+  <script>
+    function setResult(text) { document.getElementById("result").textContent = text; }
+    document.getElementById("btn-alpha-9").addEventListener("click", () => setResult("a1a-paid"));
+    document.getElementById("btn-beta-7").addEventListener("click", () => setResult("a1b-exported"));
+    document.getElementById("ico-btn-01").addEventListener("click", () => setResult("a2-settings"));
+    document.getElementById("ico-btn-02").addEventListener("click", () => setResult("a2-bell"));
+    document.getElementById("ico-btn-03").addEventListener("click", () => setResult("a2-search"));
+    document.querySelectorAll(".order-card").forEach((card) => {
+      const code = card.getAttribute("data-order");
+      const btn = card.querySelector("button");
+      if (btn) btn.addEventListener("click", () => setResult("a3-deleted-" + code));
+    });
+    document.getElementById("order-confirm-v2").addEventListener("click", () => setResult("b-order-submitted"));
+    document.getElementById("order-cancel-v2").addEventListener("click", () => setResult("b-order-cancelled"));
+  </script>
+</body>
+</html>

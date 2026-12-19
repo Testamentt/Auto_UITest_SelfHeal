@@ -14,7 +14,7 @@ from dataclasses import dataclass
 
 from selfheal.contracts import PopupFeature
 
-__all__ = ["PopupFeature", "RepairCase", "RepairQuery"]
+__all__ = ["CaseRef", "PopupFeature", "RepairCase", "RepairQuery"]
 
 
 @dataclass
@@ -31,6 +31,8 @@ class RepairCase:
     - hit_count / last_hit_at: 命中次数与时间（热度与衰减）。
     - is_verified: 人工确认标记（防误修复自命中）。
     - created_at: 创建时间（新鲜度特权）。
+    - fail_count / last_fail_at: 复用失败计数与最近失败时间（阶段 3 保守负反馈与衰减）。
+    - locator_kind: 原定位器写法（阶段 1 DTO，阶段 3 随 1→2 迁移正式落库）。
     """
 
     original_selector: str
@@ -48,6 +50,31 @@ class RepairCase:
     last_hit_at: str | None = None
     is_verified: bool = False
     created_at: str | None = None
+    fail_count: int = 0
+    last_fail_at: str | None = None
+    locator_kind: str = "css"
+    frame_chain: str = ""
+
+
+@dataclass(frozen=True)
+class CaseRef:
+    """知识库单条修复案例的唯一引用（对齐 upsert 4 列唯一键，覆盖 repair_key 为 None 的 legacy 行）。"""
+
+    original_selector: str
+    new_selector: str
+    dom_fingerprint: str | None = None
+    repair_key: str | None = None
+    frame_chain: str = ""
+
+    @classmethod
+    def from_case(cls, case: RepairCase) -> CaseRef:
+        return cls(
+            original_selector=case.original_selector,
+            new_selector=case.new_selector,
+            dom_fingerprint=case.dom_fingerprint or None,
+            repair_key=case.repair_key,
+            frame_chain=case.frame_chain or "",
+        )
 
 
 @dataclass(frozen=True)
@@ -61,3 +88,4 @@ class RepairQuery:
     original_selector: str
     dom_fingerprint: str | None = None
     repair_key: str | None = None
+    frame_chain: str = ""

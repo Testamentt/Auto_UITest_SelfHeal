@@ -12,17 +12,30 @@
 from __future__ import annotations
 
 import logging
+import random
 import sqlite3
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from selfheal.knowledge.base import parse_utc_iso, utc_now_iso, utc_now_iso_if_missing
-from selfheal.knowledge.schema import PopupFeature, RepairCase, RepairQuery
+from selfheal.contracts import format_frame_chain
+from selfheal.knowledge.base import (
+    fail_decay_weight,
+    parse_utc_iso,
+    utc_now_iso,
+    utc_now_iso_if_missing,
+)
+from selfheal.knowledge.schema import CaseRef, PopupFeature, RepairCase, RepairQuery
 
 logger = logging.getLogger(__name__)
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS repairs (
+# 阶段 5 知识库 schema 版本：user_version 2 → 3（新增 frame_chain 并升级 idx_repairs_unique 为 4 列唯一索引）。
+SCHEMA_VERSION = 3
+
+_TABLE_DDL: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS repairs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     original_selector TEXT NOT NULL,
     new_selector TEXT NOT NULL,
@@ -38,31 +51,31 @@ CREATE TABLE IF NOT EXISTS repairs (
     hit_count INTEGER DEFAULT 0,
     last_hit_at TEXT,
     is_verified INTEGER DEFAULT 0,
-    -- 刻意不给 created_at 列默认值——CURRENT_TIMESTAMP 产出 "YYYY-MM-DD HH:MM:SS"
-    -- （空格分隔、无时区），与内存端的 UTC ISO 串不同格式，导致 L3 新鲜窗口两端判定漂移。
-    -- 写入侧统一用 base.utc_now_iso() 显式赋值（见 add_repair），旧库的默认值/旧值由读侧归一。
-    created_at TEXT
-);
-CREATE TABLE IF NOT EXISTS popups (
+    created_at TEXT,
+    fail_count INTEGER DEFAULT 0,
+    last_fail_at TEXT,
+    locator_kind TEXT DEFAULT 'css',
+    frame_chain TEXT DEFAULT ''
+)""",
+    """CREATE TABLE IF NOT EXISTS popups (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     signature TEXT NOT NULL,
     dismiss_selector TEXT NOT NULL,
     category TEXT DEFAULT 'generic'
-);
-"""
+)""",
+)
+# 保留 _SCHEMA 字符串供既有单元测试与诊断脚本使用；__init__ 内部严禁调用 executescript()。
+_SCHEMA = ";\n".join(_TABLE_DDL) + ";\n"
 
 # 索引在迁移之后统一创建：旧库缺列时 CREATE INDEX 会直接抛 OperationalError
-_INDEXES = """
-CREATE INDEX IF NOT EXISTS idx_repairs_selector ON repairs(original_selector);
-CREATE INDEX IF NOT EXISTS idx_repairs_key ON repairs(repair_key);
-CREATE INDEX IF NOT EXISTS idx_repairs_semantic
-    ON repairs(page_fingerprint, embedding_version);
--- 同 (原选择器, 新选择器, 指纹) 去重，避免记录无界增长
-CREATE UNIQUE INDEX IF NOT EXISTS idx_repairs_unique
-    ON repairs(original_selector, new_selector, dom_fingerprint);
--- signature 唯一（add_popup 走 upsert），复现弹窗不再无界追加重复行
-CREATE UNIQUE INDEX IF NOT EXISTS idx_popups_signature ON popups(signature);
-"""
+_INDEX_DDL: tuple[str, ...] = (
+    "CREATE INDEX IF NOT EXISTS idx_repairs_selector ON repairs(original_selector)",
+    "CREATE INDEX IF NOT EXISTS idx_repairs_key ON repairs(repair_key)",
+    "CREATE INDEX IF NOT EXISTS idx_repairs_semantic ON repairs(page_fingerprint, embedding_version)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_repairs_unique ON repairs(original_selector, new_selector, dom_fingerprint, frame_chain)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_popups_signature ON popups(signature)",
+)
+_INDEXES = ";\n".join(_INDEX_DDL) + ";\n"
 
 # 旧库平滑迁移——早期创建的持久库缺列时逐列补齐（ALTER TABLE ADD COLUMN），
 # 而不是让建索引直接炸掉整个会话（fixture 阶段报错且无降级）。补列后旧数据原样保留。
@@ -80,6 +93,10 @@ _REPAIR_COLUMNS: dict[str, str] = {
     "last_hit_at": "TEXT",
     "is_verified": "INTEGER DEFAULT 0",
     "created_at": "TEXT",
+    "fail_count": "INTEGER DEFAULT 0",
+    "last_fail_at": "TEXT",
+    "locator_kind": "TEXT DEFAULT 'css'",
+    "frame_chain": "TEXT DEFAULT ''",
 }
 _POPUP_COLUMNS: dict[str, str] = {
     "dismiss_selector": "TEXT",
@@ -193,7 +210,7 @@ def _has_duplicate_rows(conn: sqlite3.Connection, table: str, keys: str) -> bool
 _DEDUPE_RULES: tuple[tuple[str, str, str], ...] = (
     (
         "repairs",
-        "original_selector, new_selector, COALESCE(dom_fingerprint, '')",
+        "original_selector, new_selector, COALESCE(dom_fingerprint, ''), COALESCE(frame_chain, '')",
         "is_verified DESC, COALESCE(hit_count, 0) DESC, rowid ASC",
     ),
     ("popups", "signature", "rowid ASC"),
@@ -239,6 +256,59 @@ def _normalize_utc_iso(raw: str | None, field: str) -> str | None:
     return parsed.isoformat(timespec="seconds")
 
 
+def _normalize_legacy_null_fingerprints(conn: sqlite3.Connection) -> int:
+    """迁移期将历史 dom_fingerprint IS NULL 归一为 ''，与 idx_repairs_unique 及 CaseRef 对齐。"""
+    has_null = conn.execute(
+        "SELECT 1 FROM repairs WHERE dom_fingerprint IS NULL LIMIT 1"
+    ).fetchone()
+    if has_null is None:
+        return 0
+    cur = conn.execute("UPDATE repairs SET dom_fingerprint = '' WHERE dom_fingerprint IS NULL")
+    return max(cur.rowcount, 0)
+
+
+def _normalize_legacy_null_frame_chains(conn: sqlite3.Connection) -> int:
+    """迁移期将历史 frame_chain IS NULL 归一为 ''，确保主 frame 唯一键与隔离过滤一致。"""
+    has_null = conn.execute("SELECT 1 FROM repairs WHERE frame_chain IS NULL LIMIT 1").fetchone()
+    if has_null is None:
+        return 0
+    cur = conn.execute("UPDATE repairs SET frame_chain = '' WHERE frame_chain IS NULL")
+    return max(cur.rowcount, 0)
+
+
+def _is_memory_path(path: str) -> bool:
+    low = str(path).strip().lower()
+    return low == ":memory:" or "mode=memory" in low
+
+
+def _enable_wal_mode(conn: sqlite3.Connection, path: str, *, max_attempts: int = 5) -> str:
+    """在事务外开启 busy_timeout 与 WAL；对首次从 DELETE 切 WAL 的短暂锁冲突做短退避重试。
+
+    注意：SQLite 对 `:memory:` 库执行 `PRAGMA journal_mode = WAL` 会返回 `'memory'`，
+    绝不能强断言返回 `'wal'`。
+    """
+    conn.execute("PRAGMA busy_timeout = 30000")
+    last_exc: sqlite3.OperationalError | None = None
+    for attempt in range(max_attempts):
+        try:
+            row = conn.execute("PRAGMA journal_mode = WAL").fetchone()
+            mode = str(row[0]).lower() if row else ""
+            if not _is_memory_path(path) and mode and mode != "wal":
+                logger.debug("SQLite journal_mode=%s（path=%s，非 wal）", mode, path)
+            return mode
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if "locked" not in msg and "busy" not in msg:
+                raise
+            last_exc = exc
+            if attempt + 1 >= max_attempts:
+                raise
+            time.sleep(min(0.2, 0.02 * (2**attempt) + random.uniform(0.0, 0.02)))
+    if last_exc is not None:  # pragma: no cover
+        raise last_exc
+    return ""
+
+
 class SqliteKnowledgeStore:
     """基于 SQLite 的知识库实现（遵循 KnowledgeBackend 接口）。
 
@@ -250,31 +320,40 @@ class SqliteKnowledgeStore:
 
     def __init__(self, path: str):
         self._path = path
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        # 并行兼容：多进程共享同一知识库文件时（如 xdist 并行 / 多项目共用），
-        # 写冲突以 busy_timeout 排队等待（30s 上限）而非立即抛 "database is locked"；
-        # WAL 允许读写并发（默认 DELETE 模式整库锁）。临时库 / 单进程下同样无害。
-        self._conn = sqlite3.connect(path, timeout=30)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA busy_timeout = 30000")
-        self._conn.execute("PRAGMA journal_mode = WAL")
-        self._conn.executescript(_SCHEMA)
-        # 先迁移（补列 + 清历史重复行），再建索引——顺序反了旧库直接 OperationalError
-        # 迁移/去重都先探测后写入（无缺列、无重复行时不发写语句），新库打开不再白拿写锁
-        migration = _migrate_legacy_tables(self._conn)
-        # 忽略项（竞态）留字段级审计快照，供打开后排查 / 测试断言
-        self.last_migration_report = migration
-        deduped = _dedupe_legacy_rows(self._conn)
-        # 旧库的 idx_popups_signature 可能是非唯一索引：仅在它**确实不唯一**时才重建，
-        # 否则 add_popup 的 ON CONFLICT(signature) 找不到唯一约束会运行时报错。
-        #
-        # 为什么不能无条件 DROP+CREATE：DROP 立即生效、CREATE UNIQUE 是下一条语句，多进程
-        # （xdist / 多项目共享库）并发打开时，A 进程 DROP 完、B 进程还在写重复 signature →
-        # A 重建唯一索引时抛 IntegrityError → 工厂捕获后**降级 memory**：本会话所有沉淀丢失
-        # 且不再持久化。同时每次 open 都拿一次排他写锁重建索引，与 WAL 想解决的读写并发相悖。
-        self._ensure_unique_popup_index()
-        self._conn.executescript(_INDEXES)
-        self._conn.commit()
+        if not _is_memory_path(path) and not str(path).startswith("file:"):
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        # 显式事务控制（isolation_level=None）：消除 sqlite3 隐式 DDL 提交歧义，
+        # 全类写操作统一走 `_write_tx()`（显式 BEGIN IMMEDIATE / COMMIT / ROLLBACK）。
+        self._conn = sqlite3.connect(path, timeout=30, isolation_level=None)
+        migration = MigrationReport(added=[], ignored=[])
+        deduped = 0
+        try:
+            self._conn.row_factory = sqlite3.Row
+            _enable_wal_mode(self._conn, path)
+            current_ver = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
+            if current_ver >= SCHEMA_VERSION:
+                # 零写锁快路径：已升级到最新 schema 版本时直接返回
+                self.last_migration_report = migration
+                return
+            with self._write_tx():
+                # 双重检查：若另一进程在我们等待 BEGIN IMMEDIATE 期间已完成升级则跳过
+                ver = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
+                if ver < SCHEMA_VERSION:
+                    for stmt in _TABLE_DDL:
+                        self._conn.execute(stmt)
+                    migration = _migrate_legacy_tables(self._conn)
+                    _normalize_legacy_null_frame_chains(self._conn)
+                    deduped = _dedupe_legacy_rows(self._conn)
+                    _normalize_legacy_null_fingerprints(self._conn)
+                    self._ensure_unique_popup_index()
+                    self._ensure_unique_repair_index()
+                    for idx_stmt in _INDEX_DDL:
+                        self._conn.execute(idx_stmt)
+                    self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            self.last_migration_report = migration
+        except Exception:
+            self._conn.close()
+            raise
         if migration.added or deduped:
             # 迁移不是静默行为，留下审计日志（补了哪些列、清了几行重复）
             logger.warning(
@@ -290,6 +369,20 @@ class SqliteKnowledgeStore:
             logger.info(
                 "知识库 schema 迁移无本进程改动 path=%s 竞态忽略列=%s", path, migration.ignored
             )
+
+    @contextmanager
+    def _write_tx(self) -> Iterator[None]:
+        """全类统一写事务边界（isolation_level=None 下显式 BEGIN IMMEDIATE / COMMIT / ROLLBACK）。"""
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except Exception:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
+        else:
+            if self._conn.in_transaction:
+                self._conn.execute("COMMIT")
 
     def _ensure_unique_popup_index(self) -> None:
         """仅在 `idx_popups_signature` **存在且非唯一**时才 DROP（随后由 `_INDEXES` 重建）。
@@ -310,100 +403,99 @@ class SqliteKnowledgeStore:
                 logger.info("旧库 idx_popups_signature 非唯一，已删除待重建（path=%s）", self._path)
                 return
 
+    def _ensure_unique_repair_index(self) -> None:
+        """若旧库 `idx_repairs_unique` 缺少 `frame_chain` 列（3 列旧索引），删除待 `_INDEX_DDL` 重建为 4 列。"""
+        info_rows = self._conn.execute("PRAGMA index_info(idx_repairs_unique)").fetchall()
+        if not info_rows:
+            return
+        cols: list[str] = []
+        for row in info_rows:
+            try:
+                cols.append(str(row["name"]))
+            except (IndexError, TypeError):
+                cols.append(str(row[2]))
+        expected = ["original_selector", "new_selector", "dom_fingerprint", "frame_chain"]
+        if cols != expected:
+            self._conn.execute("DROP INDEX IF EXISTS idx_repairs_unique")
+            logger.info(
+                "旧库 idx_repairs_unique 仅含 %s，已删除待重建为 4 列（path=%s）",
+                cols,
+                self._path,
+            )
+
     def add_repair(self, case: RepairCase) -> None:
-        """沉淀一条修复案例（同键 upsert）。
-
-        时间契约：``created_at`` 缺席（``None``）时由本方法补 ``base.utc_now_iso()``，
-        不再依赖列默认值 ``CURRENT_TIMESTAMP``（空格分隔、无时区的历史格式），使两端
-        写出的 ``created_at`` 同格式、可被 ``_is_fresh`` 同口径解析。``created_at`` 刻意
-        不进 ``DO UPDATE`` 列——与内存端一致，保留首写时刻（不用末次沉淀刷新）。
-
-        置信度契约：写入值经 ``_normalize_confidence`` 归一（``NULL``/负值 → ``0.0``），
-        与内存端同一规则，保证两端落库值一致、读出可比较；``> 1.0`` 不夹取（由消费者的
-        fail-closed 门槛拒绝，见该函数 docstring）。
-        """
-        # upsert：同 (原,新,指纹) 已存在则更新，不重复插入。
-        # dom_fingerprint 归一化（None → ""）：SQLite UNIQUE 索引对 NULL 不生效（NULL ≠ NULL），
-        # 不归一化会使"无指纹"（页面无可交互元素）的重复修复绕过冲突检测、无界增长。
+        """沉淀一条修复案例（按 4 列键 (original_selector, new_selector, dom_fingerprint, frame_chain) upsert）。"""
         fp = case.dom_fingerprint or ""
-        self._conn.execute(
-            "INSERT INTO repairs"
-            " (original_selector, new_selector, strategy, confidence, page_url, dom_fingerprint,"
-            "  page_fingerprint, repair_key, semantic_text, embedding, embedding_version,"
-            "  is_verified, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-            " ON CONFLICT(original_selector, new_selector, dom_fingerprint)"
-            # is_verified 刻意不进 DO UPDATE 列——再次沉淀不覆盖人工审核标记，
-            # 否则 L3 防污染自动采纳（sim>0.92 且 is_verified）依赖的信任状态被静默清除。
-            # created_at 同样保留首写值（时间字段语义 = 首次沉淀时刻）。
-            " DO UPDATE SET strategy=excluded.strategy, confidence=excluded.confidence,"
-            "               page_url=excluded.page_url, page_fingerprint=excluded.page_fingerprint,"
-            "               repair_key=excluded.repair_key, semantic_text=excluded.semantic_text,"
-            "               embedding=excluded.embedding,"
-            "               embedding_version=excluded.embedding_version",
-            (
-                case.original_selector,
-                case.new_selector,
-                case.strategy,
-                _normalize_confidence(case.confidence),
-                case.page_url,
-                fp,
-                case.page_fingerprint,
-                case.repair_key,
-                case.semantic_text,
-                case.embedding,
-                case.embedding_version,
-                int(case.is_verified),
-                utc_now_iso_if_missing(case.created_at),
-            ),
-        )
-        self._conn.commit()
+        fc = format_frame_chain(case.frame_chain)
+        fail_count = max(0, int(case.fail_count or 0))
+        locator_kind = case.locator_kind or "css"
+        with self._write_tx():
+            self._conn.execute(
+                "INSERT INTO repairs"
+                " (original_selector, new_selector, strategy, confidence, page_url, dom_fingerprint,"
+                "  page_fingerprint, repair_key, semantic_text, embedding, embedding_version,"
+                "  is_verified, created_at, fail_count, last_fail_at, locator_kind, frame_chain)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT(original_selector, new_selector, dom_fingerprint, frame_chain)"
+                # is_verified / hit_count / last_hit_at / created_at 刻意保留原值；
+                # 经完整自愈闭环再次通过验证写回时清零 fail_count/last_fail_at，并更新 locator_kind。
+                " DO UPDATE SET strategy=excluded.strategy, confidence=excluded.confidence,"
+                "               page_url=excluded.page_url, page_fingerprint=excluded.page_fingerprint,"
+                "               repair_key=excluded.repair_key, semantic_text=excluded.semantic_text,"
+                "               embedding=excluded.embedding,"
+                "               embedding_version=excluded.embedding_version,"
+                "               fail_count=0, last_fail_at=NULL,"
+                "               locator_kind=excluded.locator_kind",
+                (
+                    case.original_selector,
+                    case.new_selector,
+                    case.strategy,
+                    _normalize_confidence(case.confidence),
+                    case.page_url,
+                    fp,
+                    case.page_fingerprint,
+                    case.repair_key,
+                    case.semantic_text,
+                    case.embedding,
+                    case.embedding_version,
+                    int(case.is_verified),
+                    utc_now_iso_if_missing(case.created_at),
+                    fail_count,
+                    case.last_fail_at,
+                    locator_kind,
+                    fc,
+                ),
+            )
 
     def add_popup(self, feature: PopupFeature) -> None:
         """按 signature upsert——复现弹窗每次成功关闭不再无界追加重复行。
 
         最新观察胜出（站点改版后关闭定位器随之更新）；依赖 idx_popups_signature 唯一索引。
         """
-        self._conn.execute(
-            "INSERT INTO popups (signature, dismiss_selector, category) VALUES (?, ?, ?)"
-            " ON CONFLICT(signature) DO UPDATE SET"
-            " dismiss_selector=excluded.dismiss_selector, category=excluded.category",
-            (feature.signature, feature.dismiss_selector, feature.category),
-        )
-        self._conn.commit()
+        with self._write_tx():
+            self._conn.execute(
+                "INSERT INTO popups (signature, dismiss_selector, category) VALUES (?, ?, ?)"
+                " ON CONFLICT(signature) DO UPDATE SET"
+                " dismiss_selector=excluded.dismiss_selector, category=excluded.category",
+                (feature.signature, feature.dismiss_selector, feature.category),
+            )
 
     def find_repair(
-        self, original_selector: str, dom_fingerprint: str | None = None
+        self,
+        original_selector: str,
+        dom_fingerprint: str | None = None,
+        *,
+        frame_chain: str = "",
     ) -> RepairCase | None:
-        """（旧知识优先）按原定位器精确匹配，指纹优先、其余按置信度。
-
-        既定次序（契约，勿依赖 SQLite 默认扫描顺序）：
-
-        1. 置信度降序——高置信度候选优先；
-        2. 置信度并列时按 ``rowid`` 升序——即**插入序先写入者优先**（与内存后端
-           ``sorted`` 稳定排序的列表序一致）；旧库去重保留 ``MIN(rowid)``，首写行仍在最前。
-        3. 给了 ``dom_fingerprint`` 时，在满足 1/2 的序列里取**首个指纹匹配者**（不因指纹
-           相同而跳过置信度更高者）；未给指纹或无匹配时取序列首个。
-
-        脏数据策略：``NULL`` 与负值在**写入侧**已归一为 ``0.0``；历史库里遗留的 ``NULL``
-        行，其排序键即列值 ``NULL``（SQLite 在 ``DESC`` 中把 NULL 排最末，故仅在候选项全部
-        同为 NULL 时才可能被选中），读出时由 ``_normalize_confidence`` 归零并记 debug
-        （会话内不写回库）。内存端排序用 ``_normalized_case``（``NULL``/负值 = ``0.0``），
-        与"归一后再比较"的结论一致；``> 1.0`` 保留原值，交给消费者 fail-closed 拒绝
-        （``agent/fix_generator.lookup_knowledge`` 的 ``0.0 <= conf <= 1.0`` 门槛）。
-        故"读出 0.0"既可能是真 0.0，也可能是 NULL/负值归一而来——两者语义等价（无有效置信度）。
-
-        边界：选择器无命中返回 ``None``；并列次序的稳定性由
-        ``test_find_repair_tie_break_stable_and_matches_memory`` 锁定，``NULL``/负值一致性由
-        ``test_dirty_confidence_ordering_parity`` 锁定。
-        """
+        """（旧知识优先）按原定位器精确匹配，指纹优先、其余按置信度，强制按 frame_chain 隔离。"""
+        fc = format_frame_chain(frame_chain)
         rows = self._conn.execute(
-            "SELECT * FROM repairs WHERE original_selector = ?"
-            # 排序键用**归一后**的值（与内存端 `_normalized_case` 同口径）：
-            # 直接按原始列值排序时 NULL 在 DESC 中排末位、负值排在 0.0 之后，
-            # 而内存端先归一再排序 —— 同一脏库两端会选出不同赢家（parity 破裂）。
-            " ORDER BY max(COALESCE(confidence, 0.0), 0.0) DESC, rowid ASC",
-            (original_selector,),
+            "SELECT * FROM repairs WHERE original_selector = ? AND COALESCE(frame_chain, '') = ?"
+            # 排序键用**归一后**的数值（与内存端 `_normalized_case` 同口径）：
+            # 排除文本/非数值脏值在 SQLite 亲和性下排到合法数值前面。
+            " ORDER BY CASE WHEN typeof(confidence) IN ('real', 'integer')"
+            " THEN max(confidence, 0.0) ELSE 0.0 END DESC, rowid ASC",
+            (original_selector, fc),
         ).fetchall()
         if not rows:
             return None
@@ -413,35 +505,25 @@ class SqliteKnowledgeStore:
                     return self._row_to_repair(row)
         return self._row_to_repair(rows[0])
 
-    def find_by_repair_key(self, repair_key: str) -> RepairCase | None:
-        """L1：按确定性 repair_key 精确命中。
-
-        ``idx_repairs_key`` **不是唯一索引**——同一元素多次自愈（不同 ``new_selector``）会
-        产生同键多行。没有 ORDER BY 时取哪一行由索引扫描顺序决定（旧行/新行不定），
-        可能返回已被淘汰的旧定位器。这里按"人审 > 命中次数 > 最新写入"取最优一行，
-        与 `knowledge_admin.find_duplicates` 的保留优先级一致。
-        """
+    def find_by_repair_key(self, repair_key: str, *, frame_chain: str = "") -> RepairCase | None:
+        """L1：按确定性 repair_key + frame_chain 精确命中。"""
+        fc = format_frame_chain(frame_chain)
         row = self._conn.execute(
-            "SELECT * FROM repairs WHERE repair_key = ?"
-            " ORDER BY is_verified DESC, COALESCE(hit_count, 0) DESC, rowid DESC LIMIT 1",
-            (repair_key,),
+            "SELECT * FROM repairs WHERE repair_key = ? AND COALESCE(frame_chain, '') = ?"
+            " ORDER BY is_verified DESC, COALESCE(fail_count, 0) ASC,"
+            " COALESCE(hit_count, 0) DESC, rowid DESC LIMIT 1",
+            (repair_key, fc),
         ).fetchone()
         return self._row_to_repair(row) if row else None
 
     def query(self, q: RepairQuery) -> list[tuple[RepairCase, str]]:
-        """按优先级返回候选（L1 精确命中优先，其次旧式 selector+指纹）；可能为空列表。
-
-        去重键 = **修复目标身份 (repair_key, new_selector)**，不再用
-        ``(new_selector, confidence)``：同一案例经 L1 与 legacy 两条路径取回时，
-        confidence 可能因重新沉淀而不同，旧键会把同一目标判成两个案例重复追加，
-        导致重复校验与 ``bump_hit`` 重复累加热度。
-        """
+        """按优先级返回候选（L1 精确命中优先，其次旧式 selector+指纹）；严格按 q.frame_chain 隔离。"""
         results: list[tuple[RepairCase, str]] = []
         if q.repair_key:
-            case = self.find_by_repair_key(q.repair_key)
+            case = self.find_by_repair_key(q.repair_key, frame_chain=q.frame_chain)
             if case is not None:
                 results.append((case, "l1"))
-        legacy = self.find_repair(q.original_selector, q.dom_fingerprint)
+        legacy = self.find_repair(q.original_selector, q.dom_fingerprint, frame_chain=q.frame_chain)
         if legacy is not None and not any(
             (c.repair_key, c.new_selector) == (legacy.repair_key, legacy.new_selector)
             for c, _s in results
@@ -456,14 +538,19 @@ class SqliteKnowledgeStore:
         embedding_version: str,
         k: int = 1,
         threshold: float = 0.75,
+        *,
+        frame_chain: str = "",
     ) -> list[tuple[RepairCase, float]]:
-        """L3：按 page_fingerprint 分桶 → 桶内 numpy 余弦，返回 top-k（sim >= threshold）。"""
+        """L3：按 (page_fingerprint, frame_chain, embedding_version) 分桶 → 桶内 numpy 余弦。"""
+        if not query_vec or len(query_vec) % 4 != 0 or k <= 0:
+            return []
         import numpy as np
 
+        fc = format_frame_chain(frame_chain)
         rows = self._conn.execute(
             "SELECT * FROM repairs WHERE page_fingerprint = ? AND embedding_version = ?"
-            " AND embedding IS NOT NULL",
-            (page_fingerprint, embedding_version),
+            " AND COALESCE(frame_chain, '') = ? AND embedding IS NOT NULL",
+            (page_fingerprint, embedding_version, fc),
         ).fetchall()
         if not rows:
             return []
@@ -476,10 +563,17 @@ class SqliteKnowledgeStore:
         if not valid:
             return []
         matrix = np.stack([np.frombuffer(r["embedding"], dtype=np.float32) for r in valid])
-        sims = matrix @ qv  # 向量已归一化 → 余弦
+        raw_sims = matrix @ qv  # 向量已归一化 → 余弦
+        eff_sims = np.array(
+            [
+                float(raw_sims[i]) * fail_decay_weight(valid[i]["fail_count"])
+                for i in range(len(valid))
+            ],
+            dtype=np.float64,
+        )
         results: list[tuple[RepairCase, float]] = []
-        for idx in np.argsort(-sims):
-            sim = float(sims[idx])
+        for idx in np.argsort(-eff_sims, kind="stable"):
+            sim = float(eff_sims[idx])
             if sim < threshold:
                 break
             results.append((self._row_to_repair(valid[idx]), sim))
@@ -503,22 +597,70 @@ class SqliteKnowledgeStore:
         """
         if not repair_key:
             return
-        self._conn.execute(
-            "UPDATE repairs SET hit_count = COALESCE(hit_count, 0) + 1, last_hit_at = ?"
-            " WHERE repair_key = ?",
-            (utc_now_iso(), repair_key),
-        )
-        self._conn.commit()
+        with self._write_tx():
+            self._conn.execute(
+                "UPDATE repairs SET hit_count = COALESCE(hit_count, 0) + 1, last_hit_at = ?"
+                " WHERE repair_key = ?",
+                (utc_now_iso(), repair_key),
+            )
 
     def set_verified(self, repair_key: str | None, verified: bool) -> None:
         """人工审核标记（人审队列确认后置 True）；键为空时不匹配任何行。"""
         if not repair_key:
             return
-        self._conn.execute(
-            "UPDATE repairs SET is_verified = ? WHERE repair_key = ?",
-            (int(verified), repair_key),
-        )
-        self._conn.commit()
+        with self._write_tx():
+            self._conn.execute(
+                "UPDATE repairs SET is_verified = ? WHERE repair_key = ?",
+                (int(verified), repair_key),
+            )
+
+    def record_reuse_failure(self, ref: CaseRef) -> RepairCase | None:
+        """记录一次复用失败：fail_count + 1、写 last_fail_at；>= 2 自动撤销 is_verified。"""
+        fp = ref.dom_fingerprint or ""
+        fc = format_frame_chain(ref.frame_chain)
+        now = utc_now_iso()
+        with self._write_tx():
+            row = self._conn.execute(
+                "SELECT * FROM repairs"
+                " WHERE original_selector = ? AND new_selector = ?"
+                "   AND COALESCE(dom_fingerprint, '') = ? AND COALESCE(frame_chain, '') = ? LIMIT 1",
+                (ref.original_selector, ref.new_selector, fp, fc),
+            ).fetchone()
+            if row is None:
+                return None
+            new_fail = max(0, int(row["fail_count"] or 0)) + 1
+            new_verified = 0 if new_fail >= 2 else int(bool(row["is_verified"]))
+            self._conn.execute(
+                "UPDATE repairs SET fail_count = ?, last_fail_at = ?, is_verified = ? WHERE id = ?",
+                (new_fail, now, new_verified, row["id"]),
+            )
+            updated = self._conn.execute(
+                "SELECT * FROM repairs WHERE id = ?", (row["id"],)
+            ).fetchone()
+        return self._row_to_repair(updated) if updated is not None else None
+
+    def record_reuse_success(self, ref: CaseRef) -> RepairCase | None:
+        """记录一次复用成功：fail_count = max(0, fail_count - 1) 正向衰减恢复。"""
+        fp = ref.dom_fingerprint or ""
+        fc = format_frame_chain(ref.frame_chain)
+        with self._write_tx():
+            row = self._conn.execute(
+                "SELECT * FROM repairs"
+                " WHERE original_selector = ? AND new_selector = ?"
+                "   AND COALESCE(dom_fingerprint, '') = ? AND COALESCE(frame_chain, '') = ? LIMIT 1",
+                (ref.original_selector, ref.new_selector, fp, fc),
+            ).fetchone()
+            if row is None:
+                return None
+            new_fail = max(0, int(row["fail_count"] or 0) - 1)
+            self._conn.execute(
+                "UPDATE repairs SET fail_count = ? WHERE id = ?",
+                (new_fail, row["id"]),
+            )
+            updated = self._conn.execute(
+                "SELECT * FROM repairs WHERE id = ?", (row["id"],)
+            ).fetchone()
+        return self._row_to_repair(updated) if updated is not None else None
 
     def find_popup(self, signature: str) -> PopupFeature | None:
         row = self._conn.execute(
@@ -553,6 +695,11 @@ class SqliteKnowledgeStore:
         - last_hit_at / created_at：归一为 UTC ISO 串（旧库 ``CURRENT_TIMESTAMP`` /
           ``datetime('now')`` 的空格格式兼容读出；格式契约见 base 模块 docstring）。
         """
+        keys = set(row.keys())
+        raw_fail = row["fail_count"] if "fail_count" in keys else 0
+        raw_last_fail = row["last_fail_at"] if "last_fail_at" in keys else None
+        raw_kind = row["locator_kind"] if "locator_kind" in keys else "css"
+        raw_frame = row["frame_chain"] if "frame_chain" in keys else ""
         return RepairCase(
             original_selector=row["original_selector"],
             new_selector=row["new_selector"],
@@ -570,6 +717,10 @@ class SqliteKnowledgeStore:
             last_hit_at=_normalize_utc_iso(row["last_hit_at"], "last_hit_at"),
             is_verified=bool(row["is_verified"]),
             created_at=_normalize_utc_iso(row["created_at"], "created_at"),
+            fail_count=max(0, int(raw_fail or 0)),
+            last_fail_at=_normalize_utc_iso(raw_last_fail, "last_fail_at"),
+            locator_kind=raw_kind or "css",
+            frame_chain=raw_frame or "",
         )
 
     @staticmethod

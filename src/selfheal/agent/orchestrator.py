@@ -14,6 +14,7 @@ ContextAssembler 组装上下文 → FixGenerator 生成提案 → PersistenceHa
 from __future__ import annotations
 
 import logging
+from collections.abc import Collection
 from typing import TYPE_CHECKING
 
 from selfheal.agent.context import (
@@ -25,11 +26,11 @@ from selfheal.agent.context import (
 from selfheal.agent.diagnose import Diagnoser, FailureContext
 from selfheal.agent.diagnose_llm import LLMDiagnoser
 from selfheal.agent.fix_generator import FixGenerator, counting_proxy
-from selfheal.agent.persistence import PersistenceHandler
+from selfheal.agent.persistence import PersistenceHandler, ReuseFeedbackResult
 from selfheal.agent.strategies import HeuristicStrategy, SemanticStrategy, VisualStrategy
 from selfheal.agent.strategies.base import RepairStrategy
 from selfheal.config import Settings
-from selfheal.contracts import TraceActiveProvider
+from selfheal.contracts import CallSite, LocatorSpec, TraceActiveProvider, format_frame_chain
 from selfheal.knowledge.base import KnowledgeBackend
 from selfheal.knowledge.factory import build_knowledge_store
 from selfheal.llm import get_embedding_for_settings
@@ -70,6 +71,8 @@ class SelfHealOrchestrator:
     close() 级联收口采集器监听。
     """
 
+    supports_attribution_kwargs = True
+
     def __init__(
         self,
         page: Page | None,
@@ -88,6 +91,8 @@ class SelfHealOrchestrator:
         self._vision_client = None
         self._assembler = None
         self._owns_knowledge = self._owns_llm = self._owns_vision = False
+        # 一次性承接非豁免失败现场（供紧随其后的 record_escalation 消费；run() 入口与 except 必清空）
+        self._last_failure_evidence: tuple[bytes | None, str | None] | None = None
         try:
             self._knowledge = knowledge or build_knowledge_store(settings)
             self._owns_knowledge = knowledge is None  # 注入的资源由注入方负责关闭
@@ -133,7 +138,21 @@ class SelfHealOrchestrator:
                 _STRATEGY_REGISTRY,
             )
             self._persister = PersistenceHandler(
-                settings, self._knowledge, self._reporter, self._embedding, page
+                settings,
+                self._knowledge,
+                self._reporter,
+                self._embedding,
+                page,
+                network_error_cursor_provider=getattr(
+                    self._assembler, "network_error_cursor", None
+                ),
+                network_errors_since_provider=getattr(
+                    self._assembler, "network_errors_since", None
+                ),
+                dom_provider=getattr(self._assembler, "capture_dom", None),
+                url_provider=getattr(self._assembler, "capture_url", None),
+                after_clip_provider=getattr(self._assembler, "capture_after_clip", None),
+                rule_diagnoser=rule_diagnoser,
             )
         except Exception:
             # 只清理 owns 标记为 True 的已建资源（幂等），随后原样上抛构造异常
@@ -147,44 +166,94 @@ class SelfHealOrchestrator:
         failure: FailureContext | None = None,
         use_knowledge: bool = True,
         action: str | None = None,
+        *,
+        defined_at: CallSite | None = None,
+        invoked_at: CallSite | None = None,
+        test_nodeid: str | None = None,
+        locator_spec: LocatorSpec | None = None,
+        excluded_selectors: Collection[str] | None = None,
+        frame_chain: Collection[str] | str | None = None,
     ) -> HealOutcome:
         """执行一次完整自愈闭环（Router：组装 → 生成 → 路由）。
 
         action：触发自愈的动作名（如 `click` / `set_input_files`），用于候选的可交互性取舍
         （见 `fix_generator._select_candidates`）；未知 / None 时按既有行为处理。
         """
-        context = self._assembler.assemble(original_selector, description)
-        # 高风险页豁免——URL 命中 exclude_url_patterns 则不触发自愈（只报告，不动作）。
-        # 豁免事件也记审计："只报告"的落点，供看板/审计追溯。
-        if context.excluded:
-            self._reporter.record(
-                HealingRecord(
-                    original_selector=original_selector,
-                    new_selector=None,
-                    strategy=None,
-                    confidence=0.0,
-                    root_cause="high_risk_page_excluded",
-                    success=False,
-                    verified=False,  # 豁免不是修复，勿计入"真自愈"指标
+        # 入口第一时间清空旧现场缓存：防止高风险页豁免或跨用例把上一次失败截图串入 record_escalation
+        self._last_failure_evidence = None
+        try:
+            extra_kwargs: dict = {}
+            if any(x is not None for x in (defined_at, invoked_at, test_nodeid, locator_spec)):
+                extra_kwargs.update(
+                    defined_at=defined_at,
+                    invoked_at=invoked_at,
+                    test_nodeid=test_nodeid,
+                    locator_spec=locator_spec,
                 )
-            )
-            return HealOutcome(success=False, root_cause="high_risk_page_excluded")
-        proposal = self._fix_gen.generate(context, failure, use_knowledge, action=action)
-        return self._persister.resolve(context, proposal)
+            if excluded_selectors:
+                extra_kwargs["excluded_selectors"] = excluded_selectors
+            if frame_chain:
+                extra_kwargs["frame_chain"] = frame_chain
+            if extra_kwargs:
+                context = self._assembler.assemble(original_selector, description, **extra_kwargs)
+            else:
+                context = self._assembler.assemble(original_selector, description)
+            locator_kind = locator_spec.kind if locator_spec is not None else "css"
+            # 高风险页豁免——URL 命中 exclude_url_patterns 则不触发自愈（只报告，不动作）；
+            # 隐私护栏：支付/强授权/审计页明确不把截图与 trace 落盘进取证目录。
+            if context.excluded:
+                self._reporter.record(
+                    HealingRecord(
+                        original_selector=original_selector,
+                        new_selector=None,
+                        strategy=None,
+                        confidence=0.0,
+                        root_cause="high_risk_page_excluded",
+                        success=False,
+                        verified=False,  # 豁免不是修复，勿计入"真自愈"指标
+                        defined_at=defined_at,
+                        invoked_at=invoked_at,
+                        test_nodeid=test_nodeid,
+                        locator_kind=locator_kind,
+                        frame_chain=getattr(context, "frame_chain_key", ""),
+                    )
+                )
+                return HealOutcome(
+                    success=False, root_cause="high_risk_page_excluded", locator_kind=locator_kind
+                )
+            proposal = self._fix_gen.generate(context, failure, use_knowledge, action=action)
+            outcome = self._persister.resolve(context, proposal)
+            if not outcome.success and outcome.root_cause != "dry_run":
+                self._last_failure_evidence = (context.scene.screenshot, context.scene.trace_path)
+            return outcome
+        except Exception:
+            self._last_failure_evidence = None
+            raise
 
     def commit_pending(self, attempt_id: str) -> None:
         """验证成功后沉淀知识 + 审计（委托 PersistenceHandler；幂等防重复提交）。"""
         self._persister.commit_pending(attempt_id)
 
     def record_escalation(
-        self, original_selector: str, description: str | None = None, round_no: int = 1
+        self,
+        original_selector: str,
+        description: str | None = None,
+        round_no: int = 1,
+        *,
+        defined_at: CallSite | None = None,
+        invoked_at: CallSite | None = None,
+        test_nodeid: str | None = None,
+        locator_kind: str = "css",
+        frame_chain: Collection[str] | str | None = None,
     ) -> None:
-        """轮次耗尽仍修不回：记一条「需人工接手」的失败审计（engine 在抛错前调用）。
-
-        - `success=False` → 不计入成功数与"真自愈/flaky"口径；
-        - `escalate=True` → 看板/简报据此统计"达上限升人工"，与"自愈失败"区分开；
-        - `round` 记录耗尽时的轮次，便于回答"试了几轮才交给人"。
-        """
+        """轮次耗尽仍修不回：记一条「需人工接手」的失败审计（engine 在抛错前调用）。"""
+        failure_ev = self._last_failure_evidence
+        self._last_failure_evidence = None
+        saved = (
+            self._persister.persist_escalation_evidence(failure_ev[0], failure_ev[1])
+            if failure_ev is not None
+            else None
+        )
         self._reporter.record(
             HealingRecord(
                 original_selector=original_selector,
@@ -196,12 +265,30 @@ class SelfHealOrchestrator:
                 verified=False,
                 round=round_no,
                 escalate=True,
+                defined_at=defined_at,
+                invoked_at=invoked_at,
+                test_nodeid=test_nodeid,
+                locator_kind=locator_kind,
+                before_image=saved.before_image if saved is not None else None,
+                after_image=None,
+                trace_path=saved.trace_path if saved is not None else None,
+                frame_chain=format_frame_chain(frame_chain),
             )
         )
 
     def discard_pending(self, attempt_id: str | None) -> None:
         """显式丢弃一条不会被 commit 的暂存（委托 PersistenceHandler；未知 id 安全 no-op）。"""
         self._persister.discard_pending(attempt_id)
+
+    def confirm_reuse_success(self, reuse_id: str | None) -> None:
+        """复用重试成功回执：正向衰减 fail_count（委托 PersistenceHandler；幂等）。"""
+        self._persister.confirm_reuse_success(reuse_id)
+
+    def report_reuse_failure(
+        self, reuse_id: str | None, failure: FailureContext | None = None
+    ) -> ReuseFeedbackResult:
+        """复用重试失败回执：进入 4 重保守负反馈裁决（委托 PersistenceHandler）。"""
+        return self._persister.handle_reuse_failure(reuse_id, failure=failure)
 
     def close(self) -> None:
         """释放本实例**自建**的资源（知识库连接 / LLM / VLM 客户端）。

@@ -16,8 +16,9 @@ import re
 
 from selfheal.dom.parser import Element
 
-# 可安全用作 CSS id 选择器的字符集（其余走属性选择器，防特殊字符破坏 CSS）
-_SAFE_ID_RE = re.compile(r"[\w-]+")
+# 可安全用作 CSS `#id` 选择器的标识符：须以字母或下划线开头，后接字母/数字/下划线/连字符。
+# 数字或连字符加数字开头的 id（如 `123`、`-1`）在 CSS `#id` 语法中非法，必须走 `[id="..."]` 属性选择器。
+_SAFE_ID_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
 
 
 def _escape(value: str) -> str:
@@ -25,8 +26,22 @@ def _escape(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ").replace("\r", " ")
 
 
+def is_xpath_selector(selector: str | None) -> bool:
+    """判断定位器是否包含 XPath 语法（Shadow DOM 内禁止使用，因 Playwright XPath 不穿透 shadowRoot）。"""
+    s = (selector or "").strip()
+    if not s:
+        return False
+    low = s.lower()
+    return (
+        s.startswith(("//", "..", "(//", ".//"))
+        or low.startswith("xpath=")
+        or ">> xpath=" in low
+        or ">> //" in s
+    )
+
+
 def build_stable_selector(el: Element) -> str | None:
-    """由候选元素生成稳定的 Playwright 定位器。"""
+    """由候选元素生成稳定的 Playwright 定位器（Shadow DOM 强制零 XPath，仅产可穿透 CSS/属性/文本）。"""
     if testid := el.attr("data-testid"):
         return f'[data-testid="{_escape(testid)}"]'
     if el_id := el.attr("id"):
@@ -36,4 +51,9 @@ def build_stable_selector(el: Element) -> str | None:
         return f'text="{_escape(text)}"'
     if aria := el.attr("aria-label"):
         return f'[aria-label="{_escape(aria)}"]'
+    if getattr(el, "in_shadow", False):
+        tag = el.tag or "*"
+        for attr_name in ("name", "placeholder", "title"):
+            if val := el.attr(attr_name):
+                return f'{tag}[{attr_name}="{_escape(val)}"]'
     return None

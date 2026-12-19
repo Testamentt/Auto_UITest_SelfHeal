@@ -9,6 +9,10 @@ browser:
   viewport: { width: 1280, height: 800 }   # 仅支持 width / height；未知键、拼错键或非正尺寸会在加载期报错
   trace: false             # 录制 Playwright trace（Phase 4 视频回放选型）；用 playwright show-trace 回放
   trace_dir: reports/traces   # 相对路径在加载期解析为项目根下的绝对路径（不受启动时 CWD 影响）
+  screenshot_mask_selectors:   # 截图脱敏遮罩选择器（须为独立稳定选择器；阶段 2 录放与阶段 4/5 取证共用）
+    - "input[type='password']"
+  evidence_screenshots: true   # 阶段 4：Before/After 脱敏视觉取证开关（false 时零图像落盘开销）
+  evidence_dir: reports/evidence   # 阶段 4：取证 WebP 输出目录（相对路径按项目根解析）
 
 # LLM（已定选型，见 docs/architecture.md「已定选型」）：DeepSeek OpenAI 兼容端点
 # 注意：base_url 与 model 必须与 api_key_env 指向的密钥**属同一平台**，否则一律 401
@@ -95,10 +99,24 @@ healing:
   probe:
     enabled: true
     timeout_ms: 2500
+  # L2.5 零样本候选语义打分（阶段 3；硬绑真实语义向量后端，默认 ngram 下完全不触发）
+  zero_shot_semantic:
+    enabled: true
+    min_sim: 0.80          # 保守门槛：高于实测同域反义词区间（0.684–0.792），跨词同义交 LLM 判别
+    min_margin: 0.05       # top1 - top2 最小余弦间隔（拦截反义/同名按钮聚集）
+  # 阶段 5：按 (calibration_key, embedding_version) 分桶的三档防过拟合置信度校准（默认关闭零回归）
+  # 可由 scripts/calibrate_confidence.py --out-yaml 导出各桶参数填入 buckets
+  calibration:
+    enabled: false
+    prob_threshold: 0.65       # 已校准概率空间的全局采纳门槛（与上方原始分阈值严格双轨拆分）
+    prob_early_accept: 0.85    # 已校准概率空间的全局早接受短路门槛（须 > prob_threshold）
+    uncalibrated_prob_cap: 0.75   # 未校准（<50 样本）降级通道的对外展示置信度封顶
+    buckets: {}                # 非向量用 "<calibration_key>"，向量用 "<calibration_key>@<embedding_version>"
 
 knowledge:
   backend: sqlite          # sqlite=持久化（默认）/ memory=进程内
   path: .cache/knowledge.db
+  write_negative_feedback: true   # L1/L3 复用失败经保守 4 重门控确认后是否回写 fail_count（CI 可用 SELFHEAL_WRITE_NEGATIVE_FEEDBACK=false 覆写）
   # L3 语义检索阈值（可按被测系统标定，不必改代码）。
   # 层级约束：min_sim <= fresh_sim <= verified_sim（倒挂在加载期报错）。
   semantic:
@@ -107,11 +125,21 @@ knowledge:
     verified_sim: 0.92     # 已人审案例的自动采纳阈值
     fresh_days: 7          # 新鲜窗口天数
 
-# 本地确定性 Embedding（知识库语义化 A）：n-gram，零网络/零费用/<10ms；v2 fastembed 见文档
+# 本地 Embedding（知识库语义化）：默认 ngram（零网络/零费用/<10ms）；可选 fastembed（需 pip install -e ".[semantic]"）
 embedding:
   enabled: true
-  method: ngram             # 仅 ngram / fastembed 两个合法值；fastembed 为 v2 预留，写了会在加载期报错（避免静默失效）
+  method: ngram             # ngram | fastembed（fastembed 缺包/断网无缓存时运行时自动降级回 ngram）
   dim: 512
+  model_name: BAAI/bge-small-zh-v1.5   # 仅 fastembed 生效
+  cache_dir: null           # 仅 fastembed 生效（null=走 fastembed 默认缓存目录；相对路径按项目根解析）
+  local_files_only: false   # true=离线 CI 强制仅用本地缓存、绝不联网下载
+
+# LLM / VLM 确定性录制与回放缓存（阶段 2；回放仅保证调用可复现，不代表正确性标签）
+replay:
+  mode: "off"               # "off" | "record" | "replay"（可用 SELFHEAL_LLM_REPLAY_MODE 覆写；注意 YAML 1.1 中建议给 "off" 加引号）
+  cache_dir: .cache/llm-replay   # 已 gitignore，相对路径按项目根解析
+  key_mode: snapshot        # snapshot（离线固定快照） | scenario（在线 E2E，须经 replay_scenario_scope 注入 ID）
+  overwrite: false          # record 模式下是否覆盖同键已有条目
 
 # 被测系统（票多星票务平台）：UI 测试目标为前端；后端 API 仅用于测试数据造数/清理与
 # 落库校验（非被测对象）。管理端与客户端商城同源部署（/login 与 /shop）。

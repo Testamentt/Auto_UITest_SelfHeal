@@ -84,11 +84,12 @@ def test_dry_run_reports_proposal_but_does_not_apply(dry_run_page):
     # 未沉淀知识库（dry_run 不得写库）
     assert dry_run_page._dry_run_store.count_repairs() == 0
     # 审计记录必须自解释：dry_run 的修复建议不得被当成"真修好了"，
-    # 且失败要能看出是"达轮次上限升人工"（引擎两轮闭环都拿不到可用定位器）
+    # 且审计明确记为 dry_run（主动拦截未应用），不得误标成 rounds_exhausted/escalate
     roots = {record.root_cause for record in dry_run_page.reporter.records}
-    assert "rounds_exhausted" in roots
+    assert "dry_run" in roots
+    assert "rounds_exhausted" not in roots
     assert not [record for record in dry_run_page.reporter.records if record.success]
-    assert any(record.escalate for record in dry_run_page.reporter.records)
+    assert not any(record.escalate for record in dry_run_page.reporter.records)
 
 
 def test_dry_run_does_not_reuse_cached_knowledge(context, tmp_path, monkeypatch):

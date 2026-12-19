@@ -78,21 +78,37 @@ class _FakeCollector:
 
 
 class _FixedStrategy:
-    """返回类属性 candidate 的假策略（注册进 _STRATEGY_REGISTRY，_build_strategy 无参实例化）。"""
+    """返回类属性 candidate（或候选队列）的假策略（注册进 _STRATEGY_REGISTRY，_build_strategy 无参实例化）。"""
 
     name = "fixed"
     candidate = None
+    candidates: list[RepairCandidate] | None = None
 
     def repair(self, scene, selector, description):
+        queue = type(self).candidates
+        if queue is not None:
+            return queue.pop(0) if queue else None
         return type(self).candidate
 
 
 def _use_fixed_strategy(monkeypatch, selector, confidence=0.9):
-    monkeypatch.setattr(
-        _FixedStrategy,
-        "candidate",
-        RepairCandidate(selector=selector, confidence=confidence, strategy="heuristic"),
-    )
+    if isinstance(selector, (list, tuple)):
+        monkeypatch.setattr(
+            _FixedStrategy,
+            "candidates",
+            [
+                RepairCandidate(selector=sel, confidence=confidence, strategy="heuristic")
+                for sel in selector
+            ],
+        )
+        monkeypatch.setattr(_FixedStrategy, "candidate", None)
+    else:
+        monkeypatch.setattr(_FixedStrategy, "candidates", None)
+        monkeypatch.setattr(
+            _FixedStrategy,
+            "candidate",
+            RepairCandidate(selector=selector, confidence=confidence, strategy="heuristic"),
+        )
     monkeypatch.setitem(orch_mod._STRATEGY_REGISTRY, "fixed", _FixedStrategy)
 
 
@@ -154,7 +170,8 @@ def test_engine_retry_success_commits(monkeypatch):
     """自愈后重试成功 → 引擎触发 commit_pending，修复落入知识库。"""
     settings = Settings()
     settings.healing.strategy_order = ["fixed"]
-    _use_fixed_strategy(monkeypatch, "#new")
+    # 阶段 3 跨轮去重会排除首轮失败的 "#new"，故两轮分别产出 "#new" 与 "#new2" 验证两轮重试均失败不沉淀
+    _use_fixed_strategy(monkeypatch, ["#new", "#new2"])
     store = KnowledgeStore()
     page = _Page(broken={"#old"}, missing={"#old"}, handlers={"#new": lambda: "ok"})
     orch = _orch(page=page, store=store, settings=settings)
@@ -169,7 +186,8 @@ def test_engine_all_retries_fail_no_commit(monkeypatch):
     """全部重试（含二次自愈）失败 → 不沉淀成功修复；只留一条「需人工」审计。"""
     settings = Settings()
     settings.healing.strategy_order = ["fixed"]
-    _use_fixed_strategy(monkeypatch, "#new")
+    # 阶段 3 跨轮去重会排除首轮失败的 "#new"，故两轮分别产出 "#new" 与 "#new2" 验证两轮重试均失败不沉淀
+    _use_fixed_strategy(monkeypatch, ["#new", "#new2"])
     store = KnowledgeStore()
     # "#old" 已不存在；"#new"/"#new2" 存在但点击始终超时 → 重试验证失败，不得沉淀
     page = _Page(broken={"#old", "#new", "#new2"}, missing={"#old"})

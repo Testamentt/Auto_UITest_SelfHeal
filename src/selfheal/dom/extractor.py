@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import re
 from dataclasses import dataclass, field
 
 # live evaluate 提取失败时的 JS 兜底：取兄弟文本上限 / 标签路径深度
@@ -17,12 +19,17 @@ from dataclasses import dataclass, field
 _MAX_SIBLINGS = 5
 _MAX_PATH_DEPTH = 8
 
-_LIVE_JS = (
-    (
-        """(sel) => {
+_TEXT_SELECTOR_RE = re.compile(
+    r'(?:^|>>\s*)text\s*=\s*(?:["\']([^"\']+)["\']|([^\s>]+))'
+    r'|:has-text\(\s*["\']([^"\']+)["\']\s*\)'
+)
+_NON_VISUAL_TAGS = frozenset(
+    {"[document]", "head", "script", "style", "title", "meta", "link", "noscript"}
+)
+
+_LIVE_EL_JS = """(el) => {
   try {
-    const el = document.querySelector(sel);
-    if (!el) return null;
+    if (!el || !el.tagName) return null;
     const path = [];
     let node = el;
     while (node && node.tagName && path.length < _MAX_DEPTH) {
@@ -35,7 +42,7 @@ _LIVE_JS = (
         sib = sib.previousElementSibling;
       }
       path.unshift(`${tag}:nth-of-type(${index})`);
-      node = node.parentElement;
+      node = node.parentElement || (node.getRootNode && node.getRootNode().host) || null;
     }
     const siblings = [];
     const parent = el.parentElement;
@@ -65,11 +72,16 @@ _LIVE_JS = (
   } catch (e) {
     return null;
   }
-}"""
-    )
-    .replace("_MAX_DEPTH", str(_MAX_PATH_DEPTH))
-    .replace("_MAX_SIB", str(_MAX_SIBLINGS))
-)
+}""".replace("_MAX_DEPTH", str(_MAX_PATH_DEPTH)).replace("_MAX_SIB", str(_MAX_SIBLINGS))
+
+_LIVE_JS = f"""(sel) => {{
+  try {{
+    const el = document.querySelector(sel);
+    return el ? ({_LIVE_EL_JS})(el) : null;
+  }} catch (e) {{
+    return null;
+  }}
+}}"""
 
 
 @dataclass
@@ -88,11 +100,12 @@ class ElementContext:
     siblings: list[str] = field(default_factory=list)
     attrs: dict[str, str] = field(default_factory=dict)
     source: str = ""
+    accessible_name: str = ""
 
     @property
     def is_empty(self) -> bool:
         """查询上下文是否为空（为空则跳过 L1 精确键与 L3 语义检索，降级 L4）。"""
-        return not self.query_text.strip()
+        return not (self.query_text.strip() or self.accessible_name.strip())
 
     @property
     def query_text(self) -> str:
@@ -116,33 +129,64 @@ class ElementContext:
         元素自身没有任何语义字段时（如无文本的纯图标按钮）返回空串 → L3 跳过、降级 L4，
         这是诚实的降级：没有语义依据就不该做语义匹配。
         """
-        parts = [self.text]
+        parts: list[str] = []
+        seen: set[str] = set()
+
+        def _push(raw: str | None) -> None:
+            norm = " ".join((raw or "").split())
+            if not norm:
+                return
+            key = norm.lower()
+            if key in seen:
+                return
+            seen.add(key)
+            parts.append(norm)
+
+        _push(self.text)
+        _push(self.accessible_name)
         for name in ("aria-label", "placeholder", "name", "title", "data-testid", "id"):
-            value = (self.attrs or {}).get(name) or ""
-            if value:
-                parts.append(value)
-        return " ".join(filter(None, parts)).strip()
+            _push((self.attrs or {}).get(name))
+        return " ".join(parts).strip()
 
 
-def _live_element_context(page, failed_selector: str) -> dict | None:
-    """活体提取：page.evaluate 一次拿到 {text, path, siblings}；失败返回 None（不炸）。"""
-    if page is None:
+def _live_element_context(page, failed_selector: str, *, scope=None) -> dict | None:
+    """活体提取：优先在目标 scope（Frame / FrameLocator / Page）拿 {text, path, siblings}；失败返回 None。"""
+    target = scope if scope is not None else page
+    if target is None:
         return None
+    evaluate = getattr(target, "evaluate", None)
+    if callable(evaluate):
+        try:
+            res = evaluate(_LIVE_JS, failed_selector)
+            if res is not None:
+                return res
+        except Exception:  # noqa: BLE001 - 活体提取失败降级到 Playwright locator / 快照 / 静态
+            pass
+    # 兼容 Playwright 非 CSS 选择器（如 text="..."、xpath=...、role=...）与 FrameLocator（无 evaluate）
     try:
-        return page.evaluate(_LIVE_JS, failed_selector)
-    except Exception:  # noqa: BLE001 - 活体提取失败降级到快照/静态
+        locator = getattr(target, "locator", None)
+        if callable(locator):
+            loc = locator(failed_selector)
+            if loc.count() == 1 and hasattr(loc, "first") and hasattr(loc.first, "evaluate"):
+                try:
+                    return loc.first.evaluate(_LIVE_EL_JS, timeout=500)
+                except TypeError:
+                    return loc.first.evaluate(_LIVE_EL_JS)
+    except Exception:  # noqa: BLE001 - 降级到快照/静态
         return None
+    return None
 
 
 def _snapshot_element_context(dom_snapshot: str, failed_selector: str) -> dict | None:
     """DOM 快照离线提取（BeautifulSoup，~20ms 稳定兜底，不依赖 live 页面）。
 
-    优先按 CSS 选择器匹配；`text="..."` 风格（Playwright 语法、非 CSS）按文本包含匹配。
+    优先按 CSS 选择器匹配；仅当选择器显式使用 `text="..."` / `:has-text(...)` 语法时
+    才按文本包含匹配，避免已失效的 CSS 选择器误匹配注释 / script / style。
     """
     if not dom_snapshot:
         return None
     try:
-        from bs4 import BeautifulSoup
+        from bs4 import BeautifulSoup, Comment
     except ImportError:  # pragma: no cover - beautifulsoup4 为核心依赖
         return None
     try:
@@ -151,20 +195,22 @@ def _snapshot_element_context(dom_snapshot: str, failed_selector: str) -> dict |
         return None
 
     el = None
-    try:
-        if soup.select_one(failed_selector):
-            el = soup.select_one(failed_selector)
-    except Exception:  # noqa: BLE001 - 非法 CSS（如 text=）走文本匹配
-        pass
+    with contextlib.suppress(Exception):  # 非法 CSS（如 text=）走文本匹配
+        el = soup.select_one(failed_selector)
     if el is None:
-        # text="xxx" 风格：取引号内文本，找含该文本的可交互元素
-        import re
-
-        m = re.search(r'text\s*=\s*["\']([^"\']+)["\']', failed_selector)
-        target = m.group(1) if m else failed_selector.strip("#. ")
-        el = soup.find(string=lambda s: s and target and target in s)
-        el = el.parent if el is not None else None
-    if el is None:
+        m = _TEXT_SELECTOR_RE.search(failed_selector or "")
+        target = next((g for g in m.groups() if g), "") if m else ""
+        if target:
+            found_str = soup.find(
+                string=lambda s: (
+                    s is not None
+                    and not isinstance(s, Comment)
+                    and target in str(s)
+                    and getattr(s.parent, "name", None) not in _NON_VISUAL_TAGS
+                )
+            )
+            el = found_str.parent if found_str is not None else None
+    if el is None or getattr(el, "name", None) in _NON_VISUAL_TAGS:
         return None
 
     # 标签路径摘要：手动向上走，最多 _MAX_PATH_DEPTH 层（跳过 bs4 的 [document] 根）
@@ -205,15 +251,20 @@ def _snapshot_element_context(dom_snapshot: str, failed_selector: str) -> dict |
 
 
 def extract_element_context(
-    page, dom_snapshot: str | None, failed_selector: str, description: str | None = None
+    page,
+    dom_snapshot: str | None,
+    failed_selector: str,
+    description: str | None = None,
+    *,
+    scope=None,
 ) -> ElementContext:
-    """三级回退提取元素上下文（L1/L3 查询输入源）。
+    """三级回退提取元素上下文（L1/L3 查询输入源；支持传入目标 iframe scope）。
 
-    1. **live**：page.evaluate 从活动页面取「元素文本 + 附近5兄弟 + 标签路径 + 自身属性」；
+    1. **live**：在目标 scope / page 上取「元素文本 + 附近5兄弟 + 标签路径 + 自身属性」；
     2. **snapshot**：DOM 快照 + BeautifulSoup 离线解析（~20ms，页面不可交互时兜底）；
     3. **static**：静态属性/描述兜底（description 或失败 selector 末段），保证查询可进行。
     """
-    raw = _live_element_context(page, failed_selector)
+    raw = _live_element_context(page, failed_selector, scope=scope)
     source = "live"
     if raw is None:
         raw = _snapshot_element_context(dom_snapshot or "", failed_selector)
@@ -225,6 +276,7 @@ def extract_element_context(
             siblings=[s for s in (raw.get("siblings") or []) if s],
             attrs={k: v for k, v in (raw.get("attrs") or {}).items() if v},
             source=source,
+            accessible_name=(raw.get("accessible_name") or "").strip(),
         )
     text = (description or "").strip() or failed_selector.strip()
     return ElementContext(text=text, source="static")

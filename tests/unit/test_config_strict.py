@@ -103,13 +103,19 @@ def test_embedding_method_literal_rejects_unknown_spelling():
         Settings.model_validate({"embedding": {"method": "text-embedding-3"}})
 
 
-def test_embedding_fastembed_rejected_until_implemented():
-    """fastembed 是预留值——Literal 放行但**加载期报错**（否则语义检索会静默失效）。"""
+def test_embedding_fastembed_enabled_in_stage3():
+    """阶段 3 解锁 fastembed：接受 ngram / fastembed 与 model_name/cache_dir/local_files_only。"""
     assert EmbeddingConfig(method="ngram").method == "ngram"
-    with pytest.raises(ValidationError, match="尚未实现"):
-        EmbeddingConfig(method="fastembed")
-    with pytest.raises(ValidationError, match="尚未实现"):
-        Settings.model_validate({"embedding": {"method": "fastembed"}})
+    cfg = EmbeddingConfig(method="fastembed")
+    assert cfg.method == "fastembed"
+    assert cfg.model_name == "BAAI/bge-small-zh-v1.5"
+    assert cfg.cache_dir is None
+    assert cfg.local_files_only is False
+    loaded = Settings.model_validate(
+        {"embedding": {"method": "fastembed", "local_files_only": True}}
+    )
+    assert loaded.embedding.method == "fastembed"
+    assert loaded.embedding.local_files_only is True
 
 
 # --- 相对路径以项目根解析（换 CWD 不分叉） ---

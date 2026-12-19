@@ -34,24 +34,34 @@ LLM 段的既有护栏只保证"selector 真实存在 + 置信度合法"，**不
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from selfheal.agent.confidence import KEY_SEMANTIC_L3, KEY_SEMANTIC_LLM, calibrate
+import numpy as np
+
+from selfheal.agent.confidence import (
+    KEY_SEMANTIC_L3,
+    KEY_SEMANTIC_L25,
+    KEY_SEMANTIC_LLM,
+    calibrate,
+)
 from selfheal.agent.strategies.base import RepairCandidate, RepairStrategy
 from selfheal.agent.strategies.heuristic import _FIELDS, _tokenize
 from selfheal.collect.collector import Scene
+from selfheal.config import ZeroShotSemanticConfig
 from selfheal.dom import (
     Element,
     ElementContext,
     build_compact_dom,
     build_stable_selector,
     interactive_candidates,
+    is_native_control,
 )
 from selfheal.knowledge.base import KnowledgeBackend, parse_utc_iso
+from selfheal.knowledge.schema import CaseRef
 from selfheal.llm.base import ChatMessage, LLMClient
-from selfheal.llm.embedding import EmbeddingClient
+from selfheal.llm.embedding import EmbeddingClient, comparable_embedding
 from selfheal.llm.io import extract_json, safe_float, safe_str
 
 # L3 语义检索：最低相似度 / 自动采纳阈值 / 新鲜窗口
@@ -92,6 +102,31 @@ class L3Thresholds:
 # 意图依据闸门：子串口径的最短有效匹配长度。
 # 单字符子串（如候选文本"登"落在描述"登录按钮"里）是噪声，不构成"意图依据"。
 INTENT_BASIS_MIN_SPAN = 2
+
+# 常见 UI 交互同义词组：支撑"描述与候选文案无字面重叠但语义等价"（如 确认支付 ↔ 立即下单）
+_UI_SYNONYM_GROUPS: tuple[frozenset[str], ...] = (
+    frozenset({"登录", "登入", "login", "signin"}),
+    frozenset({"注册", "signup", "register"}),
+    frozenset({"退出", "登出", "注销", "logout", "signout"}),
+    frozenset({"提交", "确认", "确定", "保存", "submit", "confirm", "save"}),
+    frozenset({"支付", "付款", "结账", "下单", "购买", "pay", "checkout", "buy"}),
+    frozenset({"取消", "放弃", "cancel"}),
+    frozenset({"关闭", "关掉", "close", "dismiss"}),
+    frozenset({"删除", "移除", "delete", "remove"}),
+    frozenset({"搜索", "查询", "查找", "search", "query"}),
+    frozenset({"添加", "新增", "创建", "add", "create"}),
+)
+
+
+def _matched_synonym_groups(text: str, tokens: set[str]) -> set[int]:
+    """返回文本命中的同义词组索引集合（按词元或长度 >= 2 子串匹配）。"""
+    hits: set[int] = set()
+    for idx, group in enumerate(_UI_SYNONYM_GROUPS):
+        if tokens & group or any(
+            len(term) >= INTENT_BASIS_MIN_SPAN and term in text for term in group
+        ):
+            hits.add(idx)
+    return hits
 
 
 def _normalize_semantic_text(text: str | None) -> str:
@@ -154,44 +189,56 @@ def _description_has_basis(description: str, elements: Iterable[Element]) -> boo
     if not desc:
         return False
     desc_tokens = _tokenize(desc)
+    desc_groups = _matched_synonym_groups(desc, desc_tokens)
     for el in elements:
         for name in _FIELDS:
             value = (el.field(name) or "").strip().lower()
             if not value:
                 continue
-            if desc_tokens & _tokenize(value):
+            val_tokens = _tokenize(value)
+            if desc_tokens & val_tokens:
                 return True
             span = len(value) if value in desc else len(desc) if desc in value else 0
             if span >= INTENT_BASIS_MIN_SPAN:
+                return True
+            if desc_groups and (desc_groups & _matched_synonym_groups(value, val_tokens)):
                 return True
     return False
 
 
 def _comparable_embedding(embedding, text: str) -> bytes | None:
-    """把文本向量化为「可比较」的 bytes；不可比较 → None（跳过检索 / 不落库）。
+    """把文本向量化为「可比较」的 bytes；不可比较 → None（委托 embedding.comparable_embedding）。"""
+    return comparable_embedding(embedding, text, log=logger)
 
-    契约（与 `agent/persistence.py` 的同名助手一致）：
-    - 文本为空/纯空白 → 不向量化直接 None（省一次无意义计算）；
-    - `embed()` 返回空 bytes（"不可比较"标记）→ None，无论客户端自报什么；
-    - 客户端自报 `is_comparable(data)` 为假 → None（`llm/embedding.py` 的正式口径）；
-      签名不符（如无参）时记 debug 并退化为本地判据，不让调用方炸在半路；
-    - 客户端尚无 `is_comparable()`（当前 `NgramEmbedding`）→ 本地判据：**全零向量**也不可比较
-      （余弦未定义；纯标点文本如 "×" 即产出全零向量）。
-    """
-    if not (text or "").strip():
-        return None
-    data = embedding.embed(text)
-    if not data:
-        return None
-    checker = getattr(embedding, "is_comparable", None)
-    if callable(checker):
-        try:
-            return data if checker(data) else None
-        except TypeError:  # 期望 is_comparable(bytes) -> bool；不符则退化为本地判据（不静默）
-            logger.debug(
-                "is_comparable() 签名不符（期望 is_comparable(bytes)->bool），退化本地判据"
-            )
-    return data if any(data) else None
+
+def _element_zero_shot_text(el: Element) -> str:
+    """为 L2.5 零样本候选构造元素自身语义文本（按序去重，纯图标元素返回空串）。"""
+    parts: list[str] = []
+    seen: set[str] = set()
+    for raw in (
+        el.field("text"),
+        el.field("accessible_name"),
+        el.attr("aria-label"),
+        el.attr("placeholder"),
+        el.attr("title"),
+    ):
+        val = " ".join((raw or "").split()).strip()
+        if not val:
+            continue
+        low = val.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        parts.append(val)
+    return " ".join(parts)
+
+
+def _embed_batch(embedding: EmbeddingClient, texts: list[str]) -> list[bytes]:
+    """兼容仅实现 embed() 的测试替身与支持 embed_many() 批量 ONNX 推理的真实客户端。"""
+    embed_many = getattr(embedding, "embed_many", None)
+    if callable(embed_many):
+        return list(embed_many(texts))
+    return [embedding.embed(t) for t in texts]
 
 
 class SemanticStrategy(RepairStrategy):
@@ -206,9 +253,13 @@ class SemanticStrategy(RepairStrategy):
         page_fingerprint: str | None = None,
         element_context: ElementContext | None = None,
         review_writer: Callable | None = None,
-        page=None,  # 页面引用（L3 采纳前验证候选 selector 仍唯一命中）；None=页面不可用，视为可用
+        page=None,  # 页面引用（兼容既有调用方；推荐显式注入 selector_validator 解耦）
         shrink_self_reported: bool = False,  # LLM 自报段保守收缩开关（见 agent/confidence.py）
         thresholds: L3Thresholds | None = None,  # 阈值可配；None=用模块默认常量
+        zero_shot_cfg: ZeroShotSemanticConfig | None = None,  # L2.5 零样本配置
+        excluded_selectors: Collection[str] = (),  # 单动作跨轮已失败定位器集合
+        selector_validator: Callable[[str], bool]
+        | None = None,  # 唯一性校验注入点（在线/离线同源）
     ):
         self._client = client
         self._knowledge = knowledge
@@ -221,47 +272,88 @@ class SemanticStrategy(RepairStrategy):
         self._review_writer = review_writer
         # 阈值外置（配置注入），未注入时回退模块常量（零回归）
         self._thresholds = thresholds or L3Thresholds()
+        self._zero_shot_cfg = zero_shot_cfg or ZeroShotSemanticConfig()
+        self._excluded_selectors = frozenset(s for s in excluded_selectors if s)
+        self._selector_validator = selector_validator
+
+    def _validate_selector(
+        self,
+        selector: str,
+        override: Callable[[str], bool] | None = None,
+        *,
+        frame_chain: str = "",
+    ) -> bool:
+        """统一唯一性校验入口：优先显式注入的 selector_validator，缺省回退 selector_exists(page)。"""
+        validator = override or self._selector_validator
+        if validator is not None:
+            return bool(validator(selector))
+        from selfheal.agent.context import selector_exists
+
+        return selector_exists(self._page, selector, frame_chain=frame_chain)
 
     def repair(self, scene: Scene, original_selector: str, description: str | None = None):
-        # L3 知识语义向量检索——优先；未命中再退回 LLM 语义定位
+        frame_chain = getattr(scene, "frame_chain", "") or ""
+        # 1) L3 知识语义向量检索——优先（直接从 scene.frame_chain 读帧链，不污染 __init__）
         if (
             self._knowledge is not None
             and self._embedding is not None
             and self._element_context is not None
             and not self._element_context.is_empty
-            and (candidate := self._knowledge_semantic(original_selector)) is not None
+            and (candidate := self._knowledge_semantic(original_selector, frame_chain=frame_chain))
+            is not None
         ):
             return candidate
-        # LLM 语义定位（防幻觉护栏保留）
+        # 2) L2.5 零样本候选语义打分——仅真实语义向量后端（is_semantic=True）激活，命中则免调 LLM
+        if (
+            candidate := self._zero_shot_semantic(scene, original_selector, description)
+        ) is not None:
+            return candidate
+        # 3) LLM 语义定位（防幻觉护栏保留）
         return self._llm_semantic(scene, original_selector, description)
 
-    def _knowledge_semantic(self, original_selector: str) -> RepairCandidate | None:
-        """L3：知识库向量检索 → 采纳或建议（不采纳返回 None，由编排继续 L4）。"""
-        # 查询向量不可比较（空文本 / 不可比较标记 / 全零向量）→ 直接跳过 L3。
-        # 上游 is_empty 已挡过"完全空上下文"，此处挡的是"文本非空但向量退化"（纯标点等），
-        # 以及 `llm/embedding.py` 的显式不可比较标记——不必白跑一次检索。
-        # **输入只用元素自身的语义字段**（semantic_text），不含兄弟文本与标签路径：
-        # 后者是结构信号（由 L1 repair_key 承担），混进向量会让同页不同元素相似度 0.9+。
+    def _knowledge_semantic(
+        self, original_selector: str, *, frame_chain: str = ""
+    ) -> RepairCandidate | None:
+        """L3：知识库向量检索 → 采纳或建议（不采纳返回 None，由编排继续 L2.5/LLM/L4）。"""
         query_vec = _comparable_embedding(self._embedding, self._element_context.semantic_text)
         if query_vec is None:
             logger.debug("L3 跳过：元素自身无语义字段或向量不可比较（不进入知识库检索）")
             return None
-        hits = self._knowledge.find_semantic(
-            query_vec,
-            self._page_fingerprint,
-            self._embedding.embedding_version,
-            k=1,
-            threshold=self._thresholds.min_sim,
-        )
+        fetch_k = max(1, 1 + len(self._excluded_selectors))
+        if frame_chain:
+            hits = self._knowledge.find_semantic(
+                query_vec,
+                self._page_fingerprint,
+                self._embedding.embedding_version,
+                k=fetch_k,
+                threshold=self._thresholds.min_sim,
+                frame_chain=frame_chain,
+            )
+        else:
+            hits = self._knowledge.find_semantic(
+                query_vec,
+                self._page_fingerprint,
+                self._embedding.embedding_version,
+                k=fetch_k,
+                threshold=self._thresholds.min_sim,
+            )
         if not hits:
             return None
-        case, sim = hits[0]
+        # 单动作跨轮去重 + 帧链强隔离：跳过首轮已失败或帧链不匹配的复用定位器
+        selected = next(
+            (
+                (c, s)
+                for c, s in hits
+                if c.new_selector not in self._excluded_selectors
+                and (getattr(c, "frame_chain", "") or "") == frame_chain
+            ),
+            None,
+        )
+        if selected is None:
+            return None
+        case, sim = selected
         # 身份护栏（与 L1 对称）：L3 只回答"文案是否同义"，回答不了"是不是同一个元素"。
-        # 同一父节点下两个不同控件文案相近（或同为空）时，语义相似度仍可能很高；
-        # 采纳前要求结构身份也对得上（repair_key 相同，或用元素自身文本归一后相等），
-        # 否则只写人审清单、不采纳（交 L4 重定位）。selector_exists 只能校验"唯一命中"，
-        # 校验不了"点的是不是同一个控件"——点错元素的代价远高于放弃这次复用。
-        if not self._identity_matches(case):
+        if not self._identity_matches(case, frame_chain=frame_chain):
             if self._review_writer is not None:
                 self._review_writer(
                     original_selector=original_selector,
@@ -272,15 +364,8 @@ class SemanticStrategy(RepairStrategy):
                     reason="semantic_identity_mismatch",
                 )
             return None
-        # 护栏（与 L1 对称）：知识库候选可能已再次失效（页面又改版）——
-        # 采纳前验证 new_selector 仍**唯一命中**（多命中时重试会 strict-mode 失败）；
-        # 可见 / enabled 属瞬态且与动作相关，不作为淘汰条件。
-        # 不可用则写人审清单、不采纳（交 L4 重定位）。
-        # page=None（页面不可用）时视为可用，与 selector_exists 语义一致。
-        # selector_exists 惰性导入：context ↔ strategies 包存在导入环（orchestrator → context → strategies）。
-        from selfheal.agent.context import selector_exists
-
-        if not selector_exists(self._page, case.new_selector):
+        # 护栏（与 L1 对称）：采纳前验证 new_selector 仍唯一命中
+        if not self._validate_selector(case.new_selector, frame_chain=frame_chain):
             if self._review_writer is not None:
                 self._review_writer(
                     original_selector=original_selector,
@@ -298,9 +383,10 @@ class SemanticStrategy(RepairStrategy):
                 # L3 相似度段统一标尺出口（恒等，契约见 agent/confidence.py）
                 confidence=calibrate(KEY_SEMANTIC_L3, sim),
                 strategy=self.name,
+                reused_case=CaseRef.from_case(case),
+                reused_source="l3",
+                calibration_key=KEY_SEMANTIC_L3,
             )
-        # 未达自动采纳：写人审清单（经编排侧注入的 review_writer 收敛出口），
-        # 不采纳（继续 L4）、不阻塞流水线；writer 未注入则跳过（不写不炸）。
         if self._review_writer is not None:
             self._review_writer(
                 original_selector=original_selector,
@@ -312,50 +398,124 @@ class SemanticStrategy(RepairStrategy):
             )
         return None
 
-    def _identity_matches(self, case) -> bool:
-        """L3 候选的身份护栏：**只在能证明"不是同一个元素"时拒绝**。
+    def _zero_shot_semantic(
+        self,
+        scene: Scene,
+        original_selector: str,
+        description: str | None = None,
+        *,
+        selector_validator: Callable[[str], bool] | None = None,
+    ) -> RepairCandidate | None:
+        """L2.5 零样本候选语义打分：仅真实语义后端（is_semantic=True）激活，含 min_sim + min_margin 防护。"""
+        if not self._zero_shot_cfg.enabled:
+            return None
+        if self._embedding is None or not getattr(self._embedding, "is_semantic", False):
+            return None
+        query_text = (description or "").strip()
+        if not query_text:
+            return None
 
-        这是"误采纳同页其他元素"缺陷的纵深防御：向量输入已改为只用元素自身语义字段
-        （见 `semantic_text`），但"文案相近的不同控件"（如两个都叫「确定」的按钮）
-        仍可能相似度很高，而 `selector_exists` 只能校验"唯一命中"，校验不了
-        "点的是不是同一个控件"。
+        elements = interactive_candidates(scene)
+        candidates: list[tuple[Element, str, str]] = []
+        for el in elements:
+            text = _element_zero_shot_text(el)
+            if not text:
+                continue  # 跳过无文本纯图标按钮（交 L4 VLM）
+            sel = build_stable_selector(el)
+            if not sel or sel in self._excluded_selectors:
+                continue
+            candidates.append((el, sel, text))
+        if not candidates:
+            return None
 
-        判定（按证据强度）：
-        1. **repair_key 相同** → 同一位置，放行；
-        2. **元素自身语义文本归一后相等** → 文案相同（结构可能变），放行；
-        3. 上述任一**在两侧都有值但不相等** → 证明不是同一元素，**拒绝**；
-        4. 两侧都没有可比对的证据（历史案例 `semantic_text` 为空、上下文无 tag_path）
-           → 无法证明错，放行（否则升级后旧库的 L3 复用会整体失效）。
+        raw_vecs = _embed_batch(self._embedding, [query_text, *(c[2] for c in candidates)])
+        if not raw_vecs:
+            return None
+        q_bytes = raw_vecs[0]
+        if not self._embedding.is_comparable(q_bytes):
+            return None
+        qv = self._embedding.to_vector(q_bytes)
 
-        条件 3 是这道护栏的全部价值：有证据且对不上才拦。
-        """
+        valid_entries: list[tuple[Element, str]] = []
+        valid_vecs: list[np.ndarray] = []
+        for (el, sel, _text), vec_bytes in zip(candidates, raw_vecs[1:], strict=False):
+            if not self._embedding.is_comparable(vec_bytes):
+                continue
+            valid_entries.append((el, sel))
+            valid_vecs.append(self._embedding.to_vector(vec_bytes))
+        if not valid_entries:
+            return None
+
+        matrix = np.stack(valid_vecs)
+        sims = matrix @ qv
+        scored = [
+            (
+                float(sims[i]),
+                is_native_control(valid_entries[i][0]),
+                -len(valid_entries[i][0].field("text")),
+                valid_entries[i][1],
+            )
+            for i in range(len(valid_entries))
+        ]
+        scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+
+        top1_sim, _, _, top1_sel = scored[0]
+        if top1_sim < self._zero_shot_cfg.min_sim:
+            return None
+        if len(scored) >= 2:
+            top2_sim = scored[1][0]
+            if (top1_sim - top2_sim) < self._zero_shot_cfg.min_margin:
+                logger.debug(
+                    "L2.5 零样本间隔不足跳过（orig=%r top1=%s:%.3f top2=%s:%.3f margin<%.3f）",
+                    original_selector,
+                    top1_sel,
+                    top1_sim,
+                    scored[1][3],
+                    top2_sim,
+                    self._zero_shot_cfg.min_margin,
+                )
+                return None
+        frame_chain = getattr(scene, "frame_chain", "") or ""
+        if not self._validate_selector(
+            top1_sel, override=selector_validator, frame_chain=frame_chain
+        ):
+            return None
+        return RepairCandidate(
+            selector=top1_sel,
+            confidence=calibrate(KEY_SEMANTIC_L25, round(top1_sim, 3)),
+            strategy=self.name,
+            calibration_key=KEY_SEMANTIC_L25,
+        )
+
+    def _identity_matches(self, case, *, frame_chain: str = "") -> bool:
+        """L3 候选的身份护栏：**只在能证明"不是同一个元素"时拒绝**。"""
         current = self._element_context
         if current is None or current.is_empty:
             return True  # 当前上下文为空：无从比对，交调用方既有路径
 
         case_key = getattr(case, "repair_key", None)
-        current_key = self._current_repair_key()
-        if case_key and current_key:
-            # ① 结构身份一致 → 放行；③ 都有但对不上 → 不是同一元素（最强反证）
-            return case_key == current_key
+        current_key = self._current_repair_key(frame_chain=frame_chain)
+        if case_key and current_key and case_key == current_key:
+            # ① 结构身份一致 → 放行
+            return True
 
         cached_text = _normalize_semantic_text(getattr(case, "semantic_text", None) or "")
         current_text = _normalize_semantic_text(current.semantic_text)
         if cached_text and current_text:
-            # ② 语义身份一致 → 放行；③ 都有但对不上 → 不是同一元素
+            # ② 结构不同但语义文本一致（如按钮被新容器包裹）→ 放行；③ 语义文本对不上 → 拒绝
             return cached_text == current_text
 
-        # ④ 至少一侧缺证据（历史案例 / 无语义字段的图标按钮）：无从证明错，放行
-        return True
+        # 缺少可比语义文本且结构键不同 → 无法证明同一元素，保守拒绝；至少一侧缺证据则放行
+        return not (case_key and current_key)
 
-    def _current_repair_key(self) -> str | None:
+    def _current_repair_key(self, *, frame_chain: str = "") -> str | None:
         """当前失败元素的 repair_key（与沉淀侧同一公式；tag_path 为空则不产键）。"""
         current = self._element_context
         if current is None or not current.tag_path:
             return None
         from selfheal.dom import compute_repair_key
 
-        return compute_repair_key(self._page_fingerprint, current.tag_path)
+        return compute_repair_key(self._page_fingerprint, current.tag_path, frame_chain=frame_chain)
 
     def _accept(self, case, sim: float) -> bool:
         """L3 采纳规则：已 verified 高相似 / 新鲜窗口内高相似 → 自动采纳（阈值来自配置）。"""
@@ -374,15 +534,19 @@ class SemanticStrategy(RepairStrategy):
     def _llm_semantic(
         self, scene: Scene, original_selector: str, description: str | None = None
     ) -> RepairCandidate | None:
-        if self._client is None or not description or not scene.dom_snapshot:
+        if self._client is None or not description:
             return None
         # 护栏白名单：页面中真实存在、可由 build_stable_selector 生成的稳定定位器。
         # 候选来源优先 Playwright 原生解析（有 page 采集），静态 DOM 快照解析兜底。
         candidates = interactive_candidates(scene)
-        real_selectors = {s for el in candidates if (s := build_stable_selector(el))}
+        real_selectors = {
+            s
+            for el in candidates
+            if (s := build_stable_selector(el)) and s not in self._excluded_selectors
+        }
         if not real_selectors:
             return None
-        # 意图依据闸门（见模块 docstring）：描述与页面候选毫无词元/子串交集 → 拒绝。
+        # 意图依据闸门（见模块 docstring）：描述与页面候选毫无词元/子串/同义词交集 → 拒绝。
         # 位置在模型调用**之前**：拒绝与否只取决于描述与页面，不依赖模型输出，
         # 既然"无依据"必然不采纳，就不必为它付一次模型调用与延迟。
         if not _description_has_basis(description, candidates):
@@ -393,7 +557,7 @@ class SemanticStrategy(RepairStrategy):
             )
             return None
 
-        rows = build_compact_dom(scene.dom_snapshot)
+        rows = build_compact_dom(scene.dom_snapshot, elements=candidates)
         prompt = _PROMPT_TEMPLATE.format(
             selector=original_selector,
             description=description,
@@ -421,4 +585,5 @@ class SemanticStrategy(RepairStrategy):
                 shrink_self_reported=self._shrink_self_reported,
             ),
             strategy=self.name,
+            calibration_key=KEY_SEMANTIC_LLM,
         )

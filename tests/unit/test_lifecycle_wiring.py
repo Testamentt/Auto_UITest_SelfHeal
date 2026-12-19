@@ -201,29 +201,31 @@ def test_l3_healing_page_close_detaches_network_listeners():
     """HealingPage.close() 后页面监听已摘除；重复 close 幂等（不重复摘除、不抛错）。"""
     page = _FakePage()
     healing = HealingPage(page, _settings(), knowledge=KnowledgeStore())
-    assert set(page.handlers) == {"request", "response"}, "自愈开启时采集器应挂上两类监听"
+    assert set(page.handlers) == {"request", "response", "requestfailed"}, (
+        "自愈开启时采集器应挂上三类网络监听"
+    )
 
     healing.close()
 
     assert page.handlers == {}, "close() 后监听必须已摘除（否则仍挂在页面上）"
-    assert [event for event, _ in page.removed] == ["request", "response"]
+    assert [event for event, _ in page.removed] == ["request", "requestfailed", "response"]
     assert dict(page.removed) == page.attached, "摘除的必须是挂载时同一绑定方法（collector 契约）"
 
     healing.close()  # 幂等：二次调用不抛错、不重复摘除
-    assert len(page.removed) == 2
+    assert len(page.removed) == 3
 
 
 def test_l3_orchestrator_close_detaches_and_is_idempotent():
     """编排器 close() 直接关闭采集器监听（不依赖 HealingPage），且幂等。"""
     page = _FakePage()
     orch = SelfHealOrchestrator(page, _settings(), knowledge=KnowledgeStore())
-    assert set(page.handlers) == {"request", "response"}
+    assert set(page.handlers) == {"request", "response", "requestfailed"}
 
     orch.close()
     orch.close()  # 幂等
 
     assert page.handlers == {}
-    assert [event for event, _ in page.removed] == ["request", "response"]
+    assert [event for event, _ in page.removed] == ["request", "requestfailed", "response"]
 
 
 def test_l3_close_without_page_is_safe():

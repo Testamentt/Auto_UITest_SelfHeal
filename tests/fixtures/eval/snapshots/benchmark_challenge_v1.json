@@ -1,0 +1,128 @@
+{
+  "schema_version": 1,
+  "snapshot_id": "benchmark_challenge_v1",
+  "url": "file:///tests/e2e/pages/benchmark_challenge_page.html",
+  "captured_at": "2026-12-19T04:51:02+00:00",
+  "capture_source": "browser_native_js",
+  "elements": [
+    {
+      "tag": "input",
+      "attrs": {
+        "data-testid": "secret-pin",
+        "id": "secret-pin",
+        "type": "password",
+        "value": "987654"
+      },
+      "text": "",
+      "accessible_name": "",
+      "tag_path": "html:nth-of-type(1)>body:nth-of-type(1)>header:nth-of-type(1)>input:nth-of-type(1)"
+    },
+    {
+      "tag": "button",
+      "attrs": {
+        "data-testid": "act-alpha-9",
+        "id": "btn-alpha-9",
+        "type": "button"
+      },
+      "text": "确认支付",
+      "accessible_name": "",
+      "tag_path": "html:nth-of-type(1)>body:nth-of-type(1)>section:nth-of-type(1)>button:nth-of-type(1)"
+    },
+    {
+      "tag": "button",
+      "attrs": {
+        "data-testid": "act-beta-7",
+        "id": "btn-beta-7",
+        "type": "button"
+      },
+      "text": "下载表格",
+      "accessible_name": "",
+      "tag_path": "html:nth-of-type(1)>body:nth-of-type(1)>section:nth-of-type(1)>button:nth-of-type(2)"
+    },
+    {
+      "tag": "button",
+      "attrs": {
+        "data-testid": "ico-01",
+        "id": "ico-btn-01",
+        "type": "button"
+      },
+      "text": "",
+      "accessible_name": "",
+      "tag_path": "html:nth-of-type(1)>body:nth-of-type(1)>section:nth-of-type(2)>div:nth-of-type(1)>button:nth-of-type(1)"
+    },
+    {
+      "tag": "button",
+      "attrs": {
+        "data-testid": "ico-02",
+        "id": "ico-btn-02",
+        "type": "button"
+      },
+      "text": "",
+      "accessible_name": "",
+      "tag_path": "html:nth-of-type(1)>body:nth-of-type(1)>section:nth-of-type(2)>div:nth-of-type(1)>button:nth-of-type(2)"
+    },
+    {
+      "tag": "button",
+      "attrs": {
+        "data-testid": "ico-03",
+        "id": "ico-btn-03",
+        "type": "button"
+      },
+      "text": "",
+      "accessible_name": "",
+      "tag_path": "html:nth-of-type(1)>body:nth-of-type(1)>section:nth-of-type(2)>div:nth-of-type(1)>button:nth-of-type(3)"
+    },
+    {
+      "tag": "button",
+      "attrs": {
+        "role": "button",
+        "type": "button"
+      },
+      "text": "删除",
+      "accessible_name": "",
+      "tag_path": "html:nth-of-type(1)>body:nth-of-type(1)>section:nth-of-type(3)>div:nth-of-type(1)>div:nth-of-type(1)>button:nth-of-type(1)"
+    },
+    {
+      "tag": "button",
+      "attrs": {
+        "role": "button",
+        "type": "button"
+      },
+      "text": "删除",
+      "accessible_name": "",
+      "tag_path": "html:nth-of-type(1)>body:nth-of-type(1)>section:nth-of-type(3)>div:nth-of-type(1)>div:nth-of-type(2)>button:nth-of-type(1)"
+    },
+    {
+      "tag": "button",
+      "attrs": {
+        "role": "button",
+        "type": "button"
+      },
+      "text": "删除",
+      "accessible_name": "",
+      "tag_path": "html:nth-of-type(1)>body:nth-of-type(1)>section:nth-of-type(3)>div:nth-of-type(1)>div:nth-of-type(3)>button:nth-of-type(1)"
+    },
+    {
+      "tag": "button",
+      "attrs": {
+        "data-testid": "order-confirm-v2",
+        "id": "order-confirm-v2",
+        "type": "button"
+      },
+      "text": "提交订单",
+      "accessible_name": "",
+      "tag_path": "html:nth-of-type(1)>body:nth-of-type(1)>section:nth-of-type(4)>button:nth-of-type(1)"
+    },
+    {
+      "tag": "button",
+      "attrs": {
+        "data-testid": "order-cancel-v2",
+        "id": "order-cancel-v2",
+        "type": "button"
+      },
+      "text": "取消订单",
+      "accessible_name": "",
+      "tag_path": "html:nth-of-type(1)>body:nth-of-type(1)>section:nth-of-type(4)>button:nth-of-type(2)"
+    }
+  ]
+}

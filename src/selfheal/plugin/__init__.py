@@ -2,19 +2,25 @@
 # 本项目统一使用 UTF-8（无 BOM）编码。
 """插件装配层（D19）：把「自愈插件」装配成对 POM 可直接使用的对象。
 
-**为什么需要独立的 plugin 层**：`HealingPage` 是自愈插件的**组合根**——它要构建知识库、
-编排器（orchestrator）、弹窗处理与报告器，天然依赖 agent / knowledge / reporting 全部上层。
-此前它落在 `engine/healing_locator.py`，导致「能力建设层」在 import 期反向拉起整个 Agent 层
-（D19 分层倒置）。上移本层后：
-
-- `engine/` 只提供原语（`HealingLocator` / `HealingFailedError` / 智能等待 / 弹窗处理），
-  仅依赖 `contracts` + engine 内部 + `config`；
-- `collect/` 只做现场采集，依赖 `dom` + `contracts`；
-- 装配依赖集中在本层，方向单一：plugin → engine + agent + knowledge + reporting。
-
-约束：本层只允许被更外层（tests / 用户代码）依赖，**不得**被 engine / collect / agent 反向 import。
+**阶段 5 PEP 562 懒导出**：
+- 顶层严禁急切导入 `healing_page`（否则 pytest 加载 `pytest11 = "selfheal.plugin.pytest_plugin"`
+  时，在休眠态下就会把 `agent` / `knowledge` / `engine` / `reporting` 全部拉入 `sys.modules`）；
+- `from selfheal.plugin import HealingPage, HealingFrameLocator` 通过 `__getattr__` 保持 100% 兼容。
 """
 
-from selfheal.plugin.healing_page import HealingPage
+from __future__ import annotations
 
-__all__ = ["HealingPage"]
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from selfheal.plugin.healing_page import HealingFrameLocator, HealingPage
+
+__all__ = ["HealingFrameLocator", "HealingPage"]
+
+
+def __getattr__(name: str) -> Any:
+    if name in ("HealingPage", "HealingFrameLocator"):
+        from selfheal.plugin import healing_page
+
+        return getattr(healing_page, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

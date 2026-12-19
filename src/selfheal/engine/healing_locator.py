@@ -26,12 +26,25 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
+import re
 import sys
 from collections.abc import Callable
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from selfheal.config import HealingConfig
-from selfheal.contracts import FailureContext, HealOutcome
+from selfheal.contracts import (
+    CallSite,
+    FailureContext,
+    HealOutcome,
+    LocatorKind,
+    LocatorSpec,
+    encode_pattern_value,
+    is_skipped_frame,
+    normalize_frame_chain,
+    resolve_playwright_locator,
+)
 from selfheal.engine.popup_guard import PopupGuard
 from selfheal.engine.smart_wait import wait_until_stable as _wait_until_stable
 
@@ -193,6 +206,124 @@ def _is_locator_like(result: Any) -> bool:
     return all(hasattr(result, m) for m in _LOCATOR_API)
 
 
+_SELFHEAL_PKG_DIR = str(Path(__file__).resolve().parents[1]).replace("\\", "/")
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_PYTEST_STAGE_RE = re.compile(r"\s+\((?:setup|call|teardown)\)$")
+_SKIPPED_PATH_FRAGMENTS = ("/_pytest/", "/pytest/", "/pluggy/", "/importlib/", "<frozen ")
+
+
+def _normalize_frame_file(raw_path: str) -> str:
+    norm = raw_path.replace("\\", "/")
+    try:
+        return Path(raw_path).resolve().relative_to(_REPO_ROOT).as_posix()
+    except Exception:  # noqa: BLE001 - 仓外路径或虚拟路径保持归一化 POSIX 串
+        return norm
+
+
+def _should_skip_frame(frame) -> bool:
+    code = frame.f_code
+    if is_skipped_frame(code):
+        return True
+    norm = code.co_filename.replace("\\", "/")
+    if norm == _SELFHEAL_PKG_DIR or norm.startswith(_SELFHEAL_PKG_DIR + "/"):
+        return True
+    if "/src/selfheal/" in norm:
+        return True
+    return any(frag in norm for frag in _SKIPPED_PATH_FRAGMENTS)
+
+
+def _capture_call_site() -> CallSite | None:
+    """使用 sys._getframe(1) 手动沿 f_back 定位首个业务调用帧（零 linecache 磁盘 I/O）。"""
+    frame = None
+    try:
+        frame = sys._getframe(1)
+        while frame is not None:
+            if not _should_skip_frame(frame):
+                self_obj = frame.f_locals.get("self")
+                cls_name = (
+                    type(self_obj).__name__
+                    if self_obj is not None
+                    and type(self_obj).__name__
+                    not in ("HealingLocator", "HealingPage", "HealingFrameLocator")
+                    else None
+                )
+                return CallSite(
+                    file=_normalize_frame_file(frame.f_code.co_filename),
+                    line=int(frame.f_lineno),
+                    function=frame.f_code.co_name,
+                    class_name=cls_name,
+                )
+            frame = frame.f_back
+        return None
+    except Exception:  # noqa: BLE001 - 栈采集失败不阻断定位主路径
+        return None
+    finally:
+        del frame
+
+
+def _resolve_test_nodeid(explicit: str | None) -> str | None:
+    """获取当前 pytest nodeid：优先显式注入，否则静默清洗 PYTEST_CURRENT_TEST。
+
+    注意：PYTEST_CURRENT_TEST 兜底在 pytest-xdist 多进程 worker 下彼此隔离，
+    但不适用于同进程多线程或 asyncio 并发场景。
+    """
+    if explicit:
+        return explicit
+    raw = os.environ.get("PYTEST_CURRENT_TEST")
+    if not raw:
+        return None
+    cleaned = _PYTEST_STAGE_RE.sub("", raw.strip())
+    return cleaned or None
+
+
+def _build_chain_spec_op(name: str, args: tuple, kwargs: dict) -> dict[str, Any] | None:
+    if name in ("first", "last"):
+        return {"op": name}
+    if name == "nth" and args:
+        return {"op": "nth", "index": int(args[0])}
+    if name == "locator" and args:
+        opts = encode_pattern_value(kwargs) if kwargs else {}
+        op: dict[str, Any] = {"op": "locator", "value": str(args[0])}
+        if opts:
+            op["options"] = opts
+        return op
+    if name in {
+        "get_by_role",
+        "get_by_text",
+        "get_by_label",
+        "get_by_placeholder",
+        "get_by_alt_text",
+        "get_by_title",
+        "get_by_test_id",
+    }:
+        kind_map = {
+            "get_by_role": "role",
+            "get_by_text": "text",
+            "get_by_label": "label",
+            "get_by_placeholder": "placeholder",
+            "get_by_alt_text": "alt_text",
+            "get_by_title": "title",
+            "get_by_test_id": "testid",
+        }
+        val = args[0] if args else ""
+        op = {"op": kind_map[name], "value": encode_pattern_value(val)}
+        if kwargs:
+            op["options"] = encode_pattern_value(kwargs)
+        return op
+    if name == "filter":
+        safe_opts: dict[str, Any] = {}
+        if "has_text" in kwargs and kwargs["has_text"] is not None:
+            safe_opts["has_text"] = encode_pattern_value(kwargs["has_text"])
+        if "has_not_text" in kwargs and kwargs["has_not_text"] is not None:
+            safe_opts["has_not_text"] = encode_pattern_value(kwargs["has_not_text"])
+        if "has" in kwargs and kwargs["has"] is not None:
+            safe_opts["has"] = "*"
+        if "has_not" in kwargs and kwargs["has_not"] is not None:
+            safe_opts["has_not"] = "*"
+        return {"op": "filter", "options": safe_opts}
+    return None
+
+
 def _child_selector(name: str, args: tuple, kwargs: dict) -> str:
     """链环引入的叶子修复目标字符串（二次自愈修叶子时交给编排器做意图匹配）。
 
@@ -260,6 +391,11 @@ class HealingLocator:
         popup_guard: PopupGuard | None = None,
         chain_ops: tuple[tuple[str, tuple, dict, bool], ...] = (),
         leaf_selector: str | None = None,
+        spec: LocatorSpec | None = None,
+        defined_at: CallSite | None = None,
+        test_nodeid: str | None = None,
+        frame_chain: tuple[str, ...] = (),
+        frame_locator: Any = None,
     ):
         self._locator = locator
         self._page = page
@@ -274,6 +410,13 @@ class HealingLocator:
         self._chain_ops = chain_ops
         # 叶子修复目标：最后一次引入新 selector 的链环的 selector；无则等于根选择器
         self._leaf_selector = leaf_selector or selector
+        # 结构化定位器规格与归因元信息（阶段 1 链式定位器统一沿用根 defined_at）
+        self._spec = spec
+        self._defined_at = defined_at
+        self._test_nodeid = test_nodeid
+        # 阶段 5：跨 iframe 帧链（与同帧 LocatorSpec.chain 正交）与目标 FrameLocator
+        self._frame_chain = normalize_frame_chain(frame_chain)
+        self._frame_locator = frame_locator
         # 最近一次自愈 outcome，供 _healing_action 重试成功后 commit_pending
         self._last_heal_outcome: HealOutcome | None = None
 
@@ -315,7 +458,16 @@ class HealingLocator:
             return self._healing_action(name, attr)
         return attr
 
-    def _chain(self, name: str, args: tuple, kwargs: dict, is_property: bool = False) -> Any:
+    def _chain(
+        self,
+        name: str,
+        args: tuple,
+        kwargs: dict,
+        is_property: bool = False,
+        *,
+        description_override: str | None = None,
+        fallback_override: str | None = None,
+    ) -> Any:
         """执行链操作并递归包裹 Locator 返回值；FrameLocator/标量透传（跨 iframe 自愈不支持）。"""
         if is_property:
             result = getattr(self._locator, name)
@@ -328,18 +480,147 @@ class HealingLocator:
             child_leaf = _child_selector(name, args, kwargs) or self._leaf_selector
         else:
             child_leaf = self._leaf_selector  # 纯定位操作沿用父叶子目标
+        next_spec = self._spec
+        if next_spec is not None:
+            spec_op = _build_chain_spec_op(name, args, kwargs)
+            if spec_op is not None:
+                next_spec = next_spec.with_chain_op(spec_op)
         return HealingLocator(
             result,
             self._page,
             self._selector,  # 根选择器不变：第一次自愈修根 + 重放链
             self._cfg,
             self._orch,
-            fallback=self._fallback,
-            description=self._description,
+            fallback=fallback_override if fallback_override is not None else self._fallback,
+            description=(
+                description_override if description_override is not None else self._description
+            ),
             enabled=self._enabled,
             popup_guard=self._popup_guard,
             chain_ops=self._chain_ops + (new_op,),
             leaf_selector=child_leaf,
+            spec=next_spec,
+            defined_at=self._defined_at,  # 阶段 1 链式定位器统一归因到根构造点
+            test_nodeid=self._test_nodeid,
+            frame_chain=self._frame_chain,  # 阶段 5：链式派生保留所属 iframe 帧链
+            frame_locator=self._frame_locator,
+        )
+
+    def locator(
+        self,
+        selector: str,
+        *,
+        description: str | None = None,
+        fallback: str | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """显式代理子定位器链（兼容 description/fallback 覆写；关闭时同样安全剥离）。"""
+        return self._chain(
+            "locator",
+            (selector,),
+            kwargs,
+            description_override=description,
+            fallback_override=fallback,
+        )
+
+    def get_by_role(
+        self,
+        role: Any,
+        *,
+        description: str | None = None,
+        fallback: str | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        return self._chain(
+            "get_by_role",
+            (role,),
+            kwargs,
+            description_override=description,
+            fallback_override=fallback,
+        )
+
+    def get_by_text(
+        self,
+        text: Any,
+        *,
+        description: str | None = None,
+        fallback: str | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        return self._chain(
+            "get_by_text",
+            (text,),
+            kwargs,
+            description_override=description,
+            fallback_override=fallback,
+        )
+
+    def get_by_label(
+        self,
+        text: Any,
+        *,
+        description: str | None = None,
+        fallback: str | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        return self._chain(
+            "get_by_label",
+            (text,),
+            kwargs,
+            description_override=description,
+            fallback_override=fallback,
+        )
+
+    def get_by_placeholder(
+        self,
+        text: Any,
+        *,
+        description: str | None = None,
+        fallback: str | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        return self._chain(
+            "get_by_placeholder",
+            (text,),
+            kwargs,
+            description_override=description,
+            fallback_override=fallback,
+        )
+
+    def get_by_test_id(
+        self,
+        test_id: Any,
+        *,
+        description: str | None = None,
+        fallback: str | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        return self._chain(
+            "get_by_test_id",
+            (test_id,),
+            kwargs,
+            description_override=description,
+            fallback_override=fallback,
+        )
+
+    def filter(
+        self,
+        *,
+        description: str | None = None,
+        fallback: str | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """显式代理 filter()：透传 Playwright 前自动解包 has / has_not 的 .native。"""
+        unwrapped = dict(kwargs)
+        for key in ("has", "has_not"):
+            if key in unwrapped and unwrapped[key] is not None:
+                unwrapped[key] = getattr(unwrapped[key], "native", unwrapped[key])
+        return self._chain(
+            "filter",
+            (),
+            unwrapped,
+            description_override=description,
+            fallback_override=fallback,
         )
 
     def _replay_chain(self, root_locator: Any, action_name: str, args: tuple, kwargs: dict) -> Any:
@@ -387,7 +668,11 @@ class HealingLocator:
         return f"{name}({body})"
 
     def _build_auto_description(self, selector: str) -> str:
-        """无用户描述时自动生成定位意图描述（根/叶选择器 + 页面 + 链操作提示）。"""
+        """无用户描述时自动生成定位意图描述（优先提取干净意图词，不含英文属性壳）。"""
+        if self._spec is not None:
+            intent = self._spec.intent_text()
+            if intent:
+                return intent
         url = ""
         with contextlib.suppress(Exception):
             url = self._page.url
@@ -400,7 +685,11 @@ class HealingLocator:
             self._wait_before_action()  # 动作前可选的短稳等待（best-effort，失败不阻塞）
             # 快速探测——目标此刻是否可用。不可用则**立刻**进自愈，不必等满默认超时，
             # 把单条失效的代价从 ~30s 降到 ~probe.timeout_ms。探测通过则完全走原路径。
-            probe_exc = self._probe_target(name)
+            probe_exc = self._probe_target(
+                name,
+                explicit_timeout=kwargs.get("timeout"),
+                force=bool(kwargs.get("force")),
+            )
             if probe_exc is None:
                 return self._run_action_with_healing(name, action, args, kwargs, trigger=None)
             logger.info(
@@ -414,7 +703,13 @@ class HealingLocator:
         wrapped.__doc__ = f"自愈包装动作 {name}：探测/失败（超时）→ 自愈 → 重试。"
         return wrapped
 
-    def _probe_target(self, action_name: str | None = None) -> BaseException | None:
+    def _probe_target(
+        self,
+        action_name: str | None = None,
+        *,
+        explicit_timeout: float | None = None,
+        force: bool = False,
+    ) -> BaseException | None:
         """自愈触发前的快速探测（`healing.probe`）。
 
         Returns:
@@ -431,6 +726,9 @@ class HealingLocator:
         **不误杀"稍后渲染"**：判定用 `wait_for(...)` 在探测预算内**等待**，而不是 `count()`
         一次性判死——慢加载元素在预算内出现即视为可用，原生动作照常执行。
 
+        **尊重调用方显式控制**：传了 `force=True` 时只等 `attached`；显式指定了长
+        `timeout`（大于 `probe.timeout_ms` 或 `<= 0` 不超时）时跳过短探测交原生动作处理。
+
         判定口径：
         - `count == 0` → 预算内等 `state`（要求可交互时 `visible`，否则 `attached`）；
         - `count == 1` 且动作要求可交互 → 预算内等 `visible`（存在但被隐藏/覆盖，原生同样超时）；
@@ -445,7 +743,16 @@ class HealingLocator:
         if not self._enabled or probe is None or not probe.enabled:
             return None
         timeout_ms = probe.timeout_ms
-        requires_actionability = _action_requires_actionability(action_name)
+        if explicit_timeout is not None and not isinstance(explicit_timeout, bool):
+            try:
+                explicit_val = float(explicit_timeout)
+            except (TypeError, ValueError):
+                explicit_val = None
+            if explicit_val is not None:
+                if explicit_val <= 0 or explicit_val > timeout_ms:
+                    return None  # 尊重显式长超时或不限时设置，不提前抢跑自愈
+                timeout_ms = max(1, int(explicit_val))
+        requires_actionability = False if force else _action_requires_actionability(action_name)
         try:
             # 探测目标是**动作真正作用的那个 locator**：链式定位时是整条链解析出的叶子
             # （`self._locator` 已是链末端），不是根——"根存在但叶子失效"正是链式自愈要救的场景，
@@ -497,48 +804,118 @@ class HealingLocator:
             except Exception:  # noqa: BLE001 - 弹窗非根因，继续走自愈闭环
                 logger.debug("清弹窗后重试仍失败，继续走自愈闭环", exc_info=True)
         # 第一次自愈：修根（self._selector）+ 重放整条链，覆盖"根选择器断裂"
+        invoked_at = _capture_call_site()
+        active_nodeid = _resolve_test_nodeid(self._test_nodeid)
+        excluded_selectors: set[str] = set()
         try:
-            relocated = self._heal_and_resolve(trigger, action=name, round_no=1)
+            relocated = self._heal_and_resolve(
+                trigger,
+                action=name,
+                round_no=1,
+                invoked_at=invoked_at,
+                test_nodeid=active_nodeid,
+            )
         except HealingFailedError:
-            # 首轮闭环就无法给出可用定位（无 fallback）→ 直接升级人工，无第二轮可言
-            self._record_escalation(round_no=1)
+            # 高风险页豁免 / dry_run 属主动策略拦截，并非自愈耗尽，不误记 rounds_exhausted
+            last_cause = getattr(self._last_heal_outcome, "root_cause", None)
+            if last_cause not in ("high_risk_page_excluded", "dry_run"):
+                self._record_escalation(
+                    round_no=1, invoked_at=invoked_at, test_nodeid=active_nodeid
+                )
             raise
         try:
             result = self._replay_chain(relocated, name, args, kwargs)
-            self._commit_success()  # 重试成功 → 沉淀暂存的修复
+            self._commit_success()  # 重试成功 → 沉淀暂存的修复 & 复用正向衰减
             return result
         except Exception as retry_exc:  # noqa: BLE001 - 自愈后的选择器仍失败
+            stale_outcome = self._last_heal_outcome  # 下面会被第二次闭环覆盖或丢弃
+            self._report_reuse_failure(retry_exc)
             if not _is_timeout_error(retry_exc):
+                self._discard_last_pending()
+                raise
+            # 首轮已显式丢弃暂存：后续若不走第二轮或第二轮抛错，绝不让首轮暂存滞留 _pending
+            self._discard_last_pending()
+            # 仅非链式定位（首轮与次轮直接作用同一目标）才排除首轮已失败定位器；
+            # 链式定位首轮失败在「根 + 重放链」上，首轮修出的定位器本身可能正是目标叶子，次轮修叶时不得误杀。
+            if not self._chain_ops and stale_outcome is not None and stale_outcome.new_selector:
+                excluded_selectors.add(stale_outcome.new_selector)
+            # 无链式定位且首轮已走 fallback（未修出新选择器）→ 第二轮会原地重跑同一失败，直接收口
+            if not self._chain_ops and (stale_outcome is None or not stale_outcome.success):
+                self._record_escalation(
+                    round_no=1, invoked_at=invoked_at, test_nodeid=active_nodeid
+                )
                 raise
             # 修根没救回（典型：根本来就没坏，坏的是叶子）→ 立刻转去修叶子，
             # 不必再等一次完整超时。这与"等满超时再修叶子"结论相同，只是更快到。
             logger.info("修根后重放仍失败，直接进入叶子修复（跳过二次默认超时）：%s", retry_exc)
-            # 第二次自愈：跳过知识缓存，直接修叶子（链意图拼入描述），
+            # 第二次自愈：跳过知识缓存 + 排除首轮已失败定位器，直接修叶子（链意图拼入描述），
             # 覆盖"中段/叶子选择器断裂"；重试用修复后的叶子、不再重放链；
             # 上限一次、结果为裸调用不包裹，故不会死循环。
-            stale_outcome = self._last_heal_outcome  # 下面会被第二次闭环覆盖
             try:
                 relocated2 = self._heal_and_resolve(
-                    retry_exc, use_knowledge=False, leaf=True, action=name, round_no=2
+                    retry_exc,
+                    use_knowledge=False,
+                    leaf=True,
+                    action=name,
+                    round_no=2,
+                    invoked_at=invoked_at,
+                    test_nodeid=active_nodeid,
+                    excluded_selectors=frozenset(excluded_selectors),
                 )
             except HealingFailedError:
                 # 第二轮仍给不出可用定位（无 fallback）→ 轮次耗尽，升级人工
-                self._record_escalation(round_no=2)
+                self._record_escalation(
+                    round_no=2, leaf=True, invoked_at=invoked_at, test_nodeid=active_nodeid
+                )
                 raise
-            # 第一次闭环的暂存不会再收到 commit（本次改用叶子修复），显式丢弃并记日志，
-            # 否则它一直占着 _pending 额度、且"这次修复没沉淀"这件事完全不可见。
-            if self._orch is not None and stale_outcome is not None and stale_outcome.attempt_id:
-                self._orch.discard_pending(stale_outcome.attempt_id)
             try:
                 result = getattr(relocated2, name)(*args, **kwargs)
             except Exception as action_exc:  # noqa: BLE001 - 修复后的定位器仍不可用
+                round2_outcome = self._last_heal_outcome
+                if round2_outcome is not None and round2_outcome.new_selector:
+                    excluded_selectors.add(round2_outcome.new_selector)
+                self._report_reuse_failure(action_exc)
+                self._discard_last_pending()
                 if _is_timeout_error(action_exc):
-                    self._record_escalation(round_no=2)
+                    self._record_escalation(
+                        round_no=2, leaf=True, invoked_at=invoked_at, test_nodeid=active_nodeid
+                    )
                 raise
-            self._commit_success()  # 二次重试成功 → 沉淀暂存的修复
+            self._commit_success()  # 二次重试成功 → 沉淀暂存的修复 & 复用正向衰减
             return result
 
-    def _record_escalation(self, round_no: int) -> None:
+    def _report_reuse_failure(self, exc: BaseException | None) -> None:
+        """经鸭子类型向编排器回执复用失败（engine 严禁 import agent/knowledge）。"""
+        outcome = self._last_heal_outcome
+        if self._orch is None or outcome is None or not outcome.reuse_id:
+            return
+        report = getattr(self._orch, "report_reuse_failure", None)
+        if not callable(report):
+            return
+        failure = (
+            FailureContext(failure_type=type(exc).__name__, message=str(exc))
+            if exc is not None
+            else None
+        )
+        try:
+            report(outcome.reuse_id, failure=failure)
+        except Exception:  # noqa: BLE001 - 负反馈回执失败不掩盖原始业务异常
+            logger.warning("复用失败负反馈回执异常（reuse_id=%s）", outcome.reuse_id, exc_info=True)
+
+    def _discard_last_pending(self) -> None:
+        """丢弃最近一次暂存的修复（未进入 commit 的失败/异常分支释放额度）。"""
+        outcome = self._last_heal_outcome
+        if self._orch is not None and outcome is not None and outcome.attempt_id:
+            self._orch.discard_pending(outcome.attempt_id)
+
+    def _record_escalation(
+        self,
+        round_no: int,
+        *,
+        leaf: bool = False,
+        invoked_at: CallSite | None = None,
+        test_nodeid: str | None = None,
+    ) -> None:
         """轮次耗尽：把「需人工接手」写进审计。
 
         记录职责属 reporting 层，engine 不能 import（D19 分层）；编排器实现
@@ -547,8 +924,20 @@ class HealingLocator:
         record = getattr(self._orch, "record_escalation", None)
         if record is None:
             return
+        selector = self._leaf_selector if leaf else self._selector
         try:
-            record(self._selector, self._description, round_no)
+            if getattr(self._orch, "supports_attribution_kwargs", False):
+                esc_kwargs: dict[str, Any] = {
+                    "defined_at": self._defined_at,
+                    "invoked_at": invoked_at,
+                    "test_nodeid": test_nodeid,
+                    "locator_kind": self._spec.kind if self._spec is not None else "css",
+                }
+                if self._frame_chain:
+                    esc_kwargs["frame_chain"] = self._frame_chain
+                record(selector, self._description, round_no, **esc_kwargs)
+            else:
+                record(selector, self._description, round_no)
         except Exception:  # noqa: BLE001 - 审计写入失败不改变"自愈失败"这一结论
             logger.warning("自愈升级（需人工）记录写入失败", exc_info=True)
 
@@ -588,6 +977,9 @@ class HealingLocator:
         leaf: bool = False,
         action: str | None = None,
         round_no: int = 1,
+        invoked_at: CallSite | None = None,
+        test_nodeid: str | None = None,
+        excluded_selectors: frozenset[str] = frozenset(),
     ) -> Locator:
         """运行闭环并决定用哪个定位器重试（含 D6 兜底）。
 
@@ -608,10 +1000,27 @@ class HealingLocator:
             failure_type=type(exc).__name__ if exc is not None else None,
             message=str(exc) if exc is not None else None,
         )
+        active_spec = None if leaf else self._spec
         try:
-            outcome = self._orch.run(
-                selector, desc, failure=failure, use_knowledge=use_knowledge, action=action
-            )
+            if getattr(self._orch, "supports_attribution_kwargs", False):
+                run_kwargs: dict[str, Any] = {
+                    "failure": failure,
+                    "use_knowledge": use_knowledge,
+                    "action": action,
+                    "defined_at": self._defined_at,
+                    "invoked_at": invoked_at,
+                    "test_nodeid": test_nodeid,
+                    "locator_spec": active_spec,
+                }
+                if excluded_selectors:
+                    run_kwargs["excluded_selectors"] = excluded_selectors
+                if self._frame_chain:
+                    run_kwargs["frame_chain"] = self._frame_chain
+                outcome = self._orch.run(selector, desc, **run_kwargs)
+            else:
+                outcome = self._orch.run(
+                    selector, desc, failure=failure, use_knowledge=use_knowledge, action=action
+                )
         except Exception as run_exc:  # noqa: BLE001 - 闭环内部异常兜底，不替换原始异常
             logger.warning("自愈闭环内部异常，按不确定兜底处理", exc_info=True)
             outcome = HealOutcome(
@@ -622,23 +1031,38 @@ class HealingLocator:
             outcome  # 闭环结果暂存：供重试成功后 commit_pending（无 attempt_id 则 no-op）
         )
         if outcome.success and outcome.new_selector:
-            return self._page.locator(outcome.new_selector)
+            scope = self._frame_locator if self._frame_locator is not None else self._page
+            return scope.locator(outcome.new_selector)
         return self._resolve_uncertain(outcome)
 
     def _commit_success(self) -> None:
-        """重试验证成功后触发知识沉淀：把 run() 暂存的修复落库 + 审计。"""
+        """重试验证成功后触发知识沉淀 + 复用正向衰减：把 run() 暂存的修复落库 + 审计。"""
         outcome = self._last_heal_outcome
-        if outcome is not None and outcome.attempt_id and self._orch is not None:
+        if outcome is None or self._orch is None:
+            return
+        if outcome.attempt_id:
             self._orch.commit_pending(outcome.attempt_id)
+        if outcome.reuse_id:
+            confirm = getattr(self._orch, "confirm_reuse_success", None)
+            if callable(confirm):
+                try:
+                    confirm(outcome.reuse_id)
+                except Exception:  # noqa: BLE001 - 正向衰减异常不阻断已成功业务动作
+                    logger.warning(
+                        "复用成功正向衰减回执异常（reuse_id=%s）", outcome.reuse_id, exc_info=True
+                    )
 
     def _resolve_uncertain(self, outcome: HealOutcome) -> Locator:
-        """AI 不确定时的兜底分支（决策 D6）。"""
+        """AI 不确定时的兜底分支（决策 D6；跨 iframe 时在目标帧内解析）。"""
         mode = self._cfg.on_uncertain
         if mode == "use_fallback" and self._fallback:
-            return self._page.locator(self._fallback)
+            scope = self._frame_locator if self._frame_locator is not None else self._page
+            return scope.locator(self._fallback)
         if mode == "pause" and _interactive():
             input(f"[自愈] 定位器 {self._selector!r} 失败且无法自动修复，请人工处理后回车继续…")
-            return self._page.locator(self._selector)
+            return resolve_playwright_locator(
+                self._page, self._selector, self._spec, frame_chain=self._frame_chain
+            )
         raise HealingFailedError(self._failure_report(outcome))
 
     def _failure_report(self, outcome: HealOutcome) -> str:
@@ -658,6 +1082,218 @@ class HealingLocator:
     ) -> None:
         """智能等待：等元素可见且位置/尺寸稳定（可选增强，POM 显式调用）。"""
         _wait_until_stable(self._locator, timeout_ms, stable_ms, poll_ms)
+
+
+class HealingFrameLocator:
+    """带跨 iframe 自愈能力的 FrameLocator 代理（engine 层原语，严禁 import 上层）。
+
+    支持任意多层嵌套 `.frame_locator(...)` 与帧内 `.locator(...)` / 5 个 `get_by_*` 入口。
+    **断言注意**：Playwright `expect(...)` 只接受原生 `Locator`，断言 iframe 内元素请用
+    `page.frame_locator(...).locator(...).native`（勿把 `HealingFrameLocator.native` 传给 `expect`）。
+    """
+
+    def __init__(
+        self,
+        frame_locator: Any,
+        page: Page,
+        frame_chain: tuple[str, ...],
+        cfg: HealingConfig,
+        orchestrator: HealRunner | None,
+        *,
+        enabled: bool = True,
+        popup_guard: PopupGuard | None = None,
+        test_nodeid: str | None = None,
+    ):
+        self._frame_locator = frame_locator
+        self._page = page
+        self._frame_chain = normalize_frame_chain(frame_chain)
+        self._cfg = cfg
+        self._orch = orchestrator
+        self._enabled = enabled
+        self._popup_guard = popup_guard
+        self._test_nodeid = test_nodeid
+
+    @property
+    def native(self) -> Any:
+        """底层原生 Playwright FrameLocator（逃生口；注意 `expect()` 须用 `locator(...).native`）。"""
+        return self._frame_locator
+
+    @property
+    def frame_chain(self) -> tuple[str, ...]:
+        """当前 iframe 嵌套选择器链元组。"""
+        return self._frame_chain
+
+    def frame_locator(self, selector: str) -> HealingFrameLocator:
+        """嵌套进入下一层 iframe，累积 frame_chain。"""
+        nested = self._frame_locator.frame_locator(selector)
+        return HealingFrameLocator(
+            nested,
+            self._page,
+            (*self._frame_chain, selector),
+            self._cfg,
+            self._orch,
+            enabled=self._enabled,
+            popup_guard=self._popup_guard,
+            test_nodeid=self._test_nodeid,
+        )
+
+    def _wrap_locator(
+        self,
+        raw: Any,
+        spec: LocatorSpec,
+        *,
+        description: str | None = None,
+        fallback: str | None = None,
+        defined_at: CallSite | None = None,
+    ) -> HealingLocator:
+        return HealingLocator(
+            raw,
+            self._page,
+            spec.canonical_selector(),
+            self._cfg,
+            self._orch,
+            fallback=fallback,
+            description=description,
+            enabled=self._enabled,
+            popup_guard=self._popup_guard,
+            spec=spec,
+            defined_at=defined_at,
+            test_nodeid=self._test_nodeid,
+            frame_chain=self._frame_chain,
+            frame_locator=self._frame_locator,
+        )
+
+    def _wrap_semantic(
+        self,
+        kind: LocatorKind,
+        value: Any,
+        method_name: str,
+        *,
+        description: str | None = None,
+        fallback: str | None = None,
+        options: dict[str, Any],
+    ) -> HealingLocator:
+        defined_at = _capture_call_site()
+        spec = LocatorSpec.create(kind, value, options=options)
+        raw = getattr(self._frame_locator, method_name)(value, **options)
+        return self._wrap_locator(
+            raw,
+            spec,
+            description=description,
+            fallback=fallback,
+            defined_at=defined_at,
+        )
+
+    def locator(
+        self,
+        selector: str,
+        *,
+        description: str | None = None,
+        fallback: str | None = None,
+        **kwargs: Any,
+    ) -> HealingLocator:
+        defined_at = _capture_call_site()
+        spec = LocatorSpec.from_selector(selector)
+        raw = self._frame_locator.locator(selector, **kwargs)
+        return self._wrap_locator(
+            raw,
+            spec,
+            description=description,
+            fallback=fallback,
+            defined_at=defined_at,
+        )
+
+    def get_by_role(
+        self,
+        role: Any,
+        *,
+        description: str | None = None,
+        fallback: str | None = None,
+        **kwargs: Any,
+    ) -> HealingLocator:
+        return self._wrap_semantic(
+            "role",
+            role,
+            "get_by_role",
+            description=description,
+            fallback=fallback,
+            options=kwargs,
+        )
+
+    def get_by_label(
+        self,
+        text: Any,
+        *,
+        description: str | None = None,
+        fallback: str | None = None,
+        **kwargs: Any,
+    ) -> HealingLocator:
+        return self._wrap_semantic(
+            "label",
+            text,
+            "get_by_label",
+            description=description,
+            fallback=fallback,
+            options=kwargs,
+        )
+
+    def get_by_placeholder(
+        self,
+        text: Any,
+        *,
+        description: str | None = None,
+        fallback: str | None = None,
+        **kwargs: Any,
+    ) -> HealingLocator:
+        return self._wrap_semantic(
+            "placeholder",
+            text,
+            "get_by_placeholder",
+            description=description,
+            fallback=fallback,
+            options=kwargs,
+        )
+
+    def get_by_text(
+        self,
+        text: Any,
+        *,
+        description: str | None = None,
+        fallback: str | None = None,
+        **kwargs: Any,
+    ) -> HealingLocator:
+        return self._wrap_semantic(
+            "text",
+            text,
+            "get_by_text",
+            description=description,
+            fallback=fallback,
+            options=kwargs,
+        )
+
+    def get_by_test_id(
+        self,
+        test_id: Any,
+        *,
+        description: str | None = None,
+        fallback: str | None = None,
+        **kwargs: Any,
+    ) -> HealingLocator:
+        return self._wrap_semantic(
+            "testid",
+            test_id,
+            "get_by_test_id",
+            description=description,
+            fallback=fallback,
+            options=kwargs,
+        )
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            raw_fl = object.__getattribute__(self, "_frame_locator")
+        except AttributeError:
+            raise AttributeError(name) from None
+        return getattr(raw_fl, name)
 
 
 # 装配层（HealingPage）已上移到 selfheal/plugin/healing_page.py（D19）：

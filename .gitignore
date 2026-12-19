@@ -15,6 +15,7 @@ venv/
 .ruff_cache/
 .mypy_cache/
 .cache/
+.cache/llm-replay/
 
 # 运行时配置（含密钥，仅提交示例）
 config/settings.yaml
@@ -30,7 +31,9 @@ traces/
 
 # AI 协作与个人材料（不纳入公开仓库，仅本地保留）
 .claude/
+.agents/
 CLAUDE.md
+AGENTS.md
 docs/interview-guide.md
 
 # 历史归档（评审 / 计划 / 会话 / 待办 / 模板 / 路线图，维护者本地）

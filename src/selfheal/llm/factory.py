@@ -27,6 +27,7 @@ from selfheal.llm.registry import (
     llm_provider_names,
     vision_provider_names,
 )
+from selfheal.llm.replay import resolve_replay_config, wrap_replay_llm, wrap_replay_vision
 from selfheal.llm.resilience import wrap_llm_client, wrap_vision_client
 
 logger = logging.getLogger(__name__)
@@ -45,6 +46,9 @@ def get_llm_for_settings(settings: Settings, *, stats: dict | None = None) -> LL
     if not llm_cfg.enabled:
         logger.warning("LLM 不可用：llm.enabled=false（诊断退规则式、语义策略被跳过）")
         return None
+    replay_cfg = resolve_replay_config(settings.replay)
+    if replay_cfg.mode == "replay":
+        return wrap_replay_llm(None, provider=llm_cfg.provider, model=llm_cfg.model, cfg=replay_cfg)
     api_key = get_api_key(llm_cfg.api_key_env)
     if not api_key:
         logger.warning(
@@ -71,7 +75,12 @@ def get_llm_for_settings(settings: Settings, *, stats: dict | None = None) -> LL
             max_retries=0,  # D25：SDK 重试关闭，统一由 resilience 层接管（防双层重试）
             provider=llm_cfg.provider,  # 异常信息带 provider，便于定位 key/端点错配
         )
-        return wrap_llm_client(raw, llm_cfg, stats=stats)
+        wrapped = wrap_llm_client(raw, llm_cfg, stats=stats)
+        if replay_cfg.mode == "record":
+            return wrap_replay_llm(
+                wrapped, provider=llm_cfg.provider, model=llm_cfg.model, cfg=replay_cfg
+            )
+        return wrapped
     except UnavailableError as exc:  # SDK 缺失 / 不可用
         logger.warning("LLM 不可用：%s", exc)
         return None
@@ -101,6 +110,9 @@ def get_vision_for_settings(
     if not vcfg.enabled:
         logger.warning("VLM 不可用：vision.enabled=false（视觉策略被跳过）")
         return None
+    replay_cfg = resolve_replay_config(settings.replay)
+    if replay_cfg.mode == "replay":
+        return wrap_replay_vision(None, provider=vcfg.provider, model=vcfg.model, cfg=replay_cfg)
     api_key = get_api_key(vcfg.api_key_env)
     if not api_key:
         logger.warning(
@@ -120,13 +132,20 @@ def get_vision_for_settings(
             api_key=api_key,
             model=vcfg.model,
             base_url=vcfg.base_url,
+            temperature=vcfg.temperature,
             timeout_s=vcfg.timeout_s,  # plus 级模型响应慢，超时/上限可配置
             max_tokens=vcfg.max_tokens,
+            max_tokens_field=vcfg.max_tokens_field,
             max_retries=0,  # D25：SDK 重试关闭，统一由 resilience 层接管
             max_image_bytes=vcfg.max_image_bytes,  # 图片体积护栏
             provider=vcfg.provider,
         )
-        return wrap_vision_client(raw, vcfg, stats=stats)
+        wrapped = wrap_vision_client(raw, vcfg, stats=stats)
+        if replay_cfg.mode == "record":
+            return wrap_replay_vision(
+                wrapped, provider=vcfg.provider, model=vcfg.model, cfg=replay_cfg
+            )
+        return wrapped
     except UnavailableError as exc:  # SDK 缺失 / 不可用
         logger.warning("VLM 不可用：%s", exc)
         return None

@@ -29,6 +29,9 @@ _PROMPT_TEMPLATE = """你是 Web UI 自动化测试专家。原定位器已失�
 {{"selector": "上面候选之一，找不到则留空字符串", "confidence": 0.0~1.0}}"""
 
 
+_MAX_VISUAL_CANDIDATES = 80
+
+
 class VisualStrategy(RepairStrategy):
     name = "visual"
 
@@ -38,11 +41,16 @@ class VisualStrategy(RepairStrategy):
     def repair(self, scene: Scene, original_selector: str, description: str | None = None):
         if self._client is None or not description or not scene.screenshot:
             return None
-        candidates = [
-            s
-            # 候选来源优先 Playwright 原生解析（有 page 采集），静态 DOM 快照解析兜底
-            for el in interactive_candidates(scene)
-            if (s := build_stable_selector(el))
+        # 候选来源优先 Playwright 原生解析（有 page 采集），静态 DOM 快照解析兜底；
+        # 优先保留稳定属性（data-testid/id）齐全的元素并去重限长，防大页面撑爆上下文。
+        elements = interactive_candidates(scene)
+        ordered = sorted(
+            elements,
+            key=lambda el: bool(el.attr("data-testid")) + bool(el.attr("id")),
+            reverse=True,
+        )
+        candidates = list(dict.fromkeys(s for el in ordered if (s := build_stable_selector(el))))[
+            :_MAX_VISUAL_CANDIDATES
         ]
         if not candidates:
             return None
@@ -66,11 +74,14 @@ class VisualStrategy(RepairStrategy):
         # 跨策略一致性校验：VLM 的挑选与「原选择器 + 描述」的 L2 意图做交叉验证。
         # VLM 置信度是自报值（可能虚高）——若 L2 分数也低，说明大概率"找错区域"，
         # 按线性融合降权；l2=1.0 时不变、l2=0 时压到 0.4×conf（通常低于接受阈值 → 转人审/失败）。
-        l2_score = score_selector(scene.dom_snapshot, selector, original_selector, description)
+        l2_score = score_selector(
+            scene.dom_snapshot, selector, original_selector, description, elements=elements
+        )
         final_conf = round(confidence * (0.4 + 0.6 * l2_score), 3)
         return RepairCandidate(
             selector=selector,
             # 视觉段统一标尺出口（已融合 L2，恒等不二次收缩，契约见 agent/confidence.py）
             confidence=calibrate(KEY_VISUAL, final_conf),
             strategy=self.name,
+            calibration_key=KEY_VISUAL,
         )

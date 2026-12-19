@@ -266,6 +266,14 @@ def build_rows_multi(
     return rows, summary
 
 
+# 口径标签说明（向后兼容：未传 --caliber 时不改写旧报告标题与正文）
+CALIBER_DESCRIPTIONS: dict[str, str] = {
+    "legacy": "传统确定性启发式基线（零模型调用）",
+    "cold": "口径 A · 冷库零样本挑战（3 类 L2 必败场景；若启用录放仅保证调用可复现，不代表正确性标签）",
+    "drift": "口径 B · L3 跨版本二次漂移挑战（L1 失效后衡量 L3 召回与负样本误愈率）",
+}
+
+
 def render_markdown(
     rows: list[dict],
     summary: dict[str, str],
@@ -273,6 +281,7 @@ def render_markdown(
     *,
     rounds: int = 1,
     records: dict | None = None,
+    caliber: str = "",
 ) -> str:
     """对比结果 → Markdown 报告（纯函数；cost / records 存在时附对应指标行）。
 
@@ -281,12 +290,16 @@ def render_markdown(
     records 来自 healing 轮自愈记录聚合（策略分布 / 误愈率），缺失时整段省略。
     """
     if rounds > 1:
-        return _render_stability(rows, summary, cost, rounds, records)
+        return _render_stability(rows, summary, cost, rounds, records, caliber=caliber)
     total = len(rows) or 1
     lines = [
         "# 自愈价值 A/B 对比报告",
         "",
         "> 同一组失效场景 ×（关闭/开启自愈）双轮运行 · 生成于 CI/本地，数据源：junitxml",
+    ]
+    if caliber and caliber in CALIBER_DESCRIPTIONS:
+        lines.append(f"> **评测口径（{caliber}）**：{CALIBER_DESCRIPTIONS[caliber]}")
+    lines += [
         "",
         "| 场景 | 无自愈 | 开启自愈 | 结论 |",
         "| --- | --- | --- | --- |",
@@ -302,12 +315,15 @@ def render_markdown(
             "（junit 缺失或 `-k` 过滤未命中）。这些行不参与结论，本报告**不完整**，"
             "请先确认两轮都真正跑过再解读数字。",
         ]
+    total_int = len(rows)
+    with_heal_pass = int(summary["with_heal_pass"])
+    need_manual_b = max(0, total_int - with_heal_pass)
     lines += [
         "",
         "| 指标 | 关闭自愈 | 开启自愈 |",
         "| --- | --- | --- |",
         f"| 用例通过 | {summary['no_heal_pass']}/{total} | {summary['with_heal_pass']}/{total} |",
-        f"| 需人工修复的失效 | **{summary['manual_fixes']}** | **{0 if summary['with_heal_pass'] == total else total - int(summary['with_heal_pass'])}** |",
+        f"| 需人工修复的失效 | **{summary['manual_fixes']}** | **{need_manual_b}** |",
         f"| 总耗时 | {summary['no_heal_time']} | {summary['with_heal_time']} |",
         "",
         # 口径声明：两组耗时**不可直接横向对比**，避免读者误读成"自愈更快/更慢"
@@ -319,8 +335,9 @@ def render_markdown(
         lines += _records_lines(records)
     if cost:
         lines.append(
-            f"\n> 自愈成本：LLM {cost.get('llm_calls', 0)} 次 / VLM {cost.get('vlm_calls', 0)} 次，"
-            f"估算费用约 ¥{cost.get('total_cost', 0.0):.4f}（成本看板口径）"
+            f"\n> 自愈成本：LLM {int(cost.get('llm_calls') or 0)} 次 / "
+            f"VLM {int(cost.get('vlm_calls') or 0)} 次，"
+            f"估算费用约 ¥{float(cost.get('total_cost') or 0.0):.4f}（成本看板口径）"
         )
     lines.append("\n> 复现：`python scripts/ab_compare.py`")
     return "\n".join(lines) + "\n"
@@ -332,12 +349,18 @@ def _render_stability(
     cost: dict | None,
     rounds: int,
     records: dict | None = None,
+    *,
+    caliber: str = "",
 ) -> str:
     """多轮稳定性报告（rounds > 1）。"""
     lines = [
         f"# 自愈稳定性 A/B 报告（{rounds} 轮）",
         "",
         f"> 同一组失效场景 ×（关闭/开启自愈）× {rounds} 轮 · 数据源：junitxml",
+    ]
+    if caliber and caliber in CALIBER_DESCRIPTIONS:
+        lines.append(f"> **评测口径（{caliber}）**：{CALIBER_DESCRIPTIONS[caliber]}")
+    lines += [
         "",
         "| 场景 | 关闭自愈（通过轮次） | 开启自愈（通过轮次） | 结论 |",
         "| --- | --- | --- | --- |",
@@ -370,8 +393,9 @@ def _render_stability(
         lines += _records_lines(records)
     if cost:
         lines.append(
-            f"\n> 自愈成本：LLM {cost.get('llm_calls', 0)} 次 / VLM {cost.get('vlm_calls', 0)} 次，"
-            f"估算费用约 ¥{cost.get('total_cost', 0.0):.4f}（成本看板口径）"
+            f"\n> 自愈成本：LLM {int(cost.get('llm_calls') or 0)} 次 / "
+            f"VLM {int(cost.get('vlm_calls') or 0)} 次，"
+            f"估算费用约 ¥{float(cost.get('total_cost') or 0.0):.4f}（成本看板口径）"
         )
     lines.append(f"\n> 复现：`python scripts/ab_compare.py --rounds {rounds}`")
     return "\n".join(lines) + "\n"
@@ -493,6 +517,12 @@ def main(argv: list[str] | None = None) -> int:
         default=str(REPORT_PATH),
         help="报告输出路径（默认 reports/ab-compare.md；可指向 docs/evidence/ 归档）",
     )
+    parser.add_argument(
+        "--caliber",
+        default="",
+        choices=["", "legacy", "cold", "drift"],
+        help="可选评测口径标注（legacy / cold / drift；默认空以保持向后兼容）",
+    )
     args = parser.parse_args(argv)
     if args.rounds < 1:
         print("--rounds 必须 >= 1")
@@ -532,8 +562,14 @@ def main(argv: list[str] | None = None) -> int:
                         records_paths.append(snapshot)
 
     if not records_paths:
-        # --skip-run 或本轮无自愈记录：回退读既有产物（缺失则由 _load_records 返回 None）
-        records_paths = [AB_RECORDS_BASE, HEALING_RECORDS]
+        # --skip-run 或本轮无新记录：按轮次优先级选单一数据源，绝不把 ab-records 与 healing-records 双算
+        if args.rounds > 1:
+            round_snaps = [
+                _round_path(AB_RECORDS_BASE, r, args.rounds) for r in range(1, args.rounds + 1)
+            ]
+            records_paths = [p for p in round_snaps if p.exists()]
+        if not records_paths:
+            records_paths = [AB_RECORDS_BASE] if AB_RECORDS_BASE.exists() else [HEALING_RECORDS]
     records = _load_records(records_paths)
 
     disabled_runs = [
@@ -555,7 +591,12 @@ def main(argv: list[str] | None = None) -> int:
         rows, summary = build_rows_multi(disabled_runs, healing_runs)
     else:
         rows, summary = build_rows(disabled_runs[0], healing_runs[0])
-    report = render_markdown(rows, summary, _load_cost(), rounds=args.rounds, records=records)
+    effective_cost = (
+        records.get("cost") if records and records.get("cost") else None
+    ) or _load_cost()
+    report = render_markdown(
+        rows, summary, effective_cost, rounds=args.rounds, records=records, caliber=args.caliber
+    )
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(report, encoding="utf-8")

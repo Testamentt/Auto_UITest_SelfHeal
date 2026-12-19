@@ -11,7 +11,6 @@
     2. pip install -e ".[dev,llm]"
     3. playwright install chromium (skip with -SkipBrowser when system Chrome is enough)
     4. Copy config/settings.example.yaml -> config/settings.yaml when missing
-    5. git config core.hooksPath .githooks
 
     On Windows, pytest may fail to clean its temp dir (PermissionError) and exit 1
     even when all tests pass; run local tests with --basetemp=.cache/pytest-tmp.
@@ -22,9 +21,6 @@
 .PARAMETER SkipBrowser
     Skip playwright install.
 
-.PARAMETER SkipHooks
-    Skip git hooks configuration.
-
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File scripts/bootstrap.ps1
     powershell -ExecutionPolicy Bypass -File scripts/bootstrap.ps1 -SkipBrowser -SkipDeps
@@ -32,8 +28,7 @@
 [CmdletBinding()]
 param(
     [switch]$SkipDeps,
-    [switch]$SkipBrowser,
-    [switch]$SkipHooks
+    [switch]$SkipBrowser
 )
 
 $ErrorActionPreference = "Stop"
@@ -114,15 +109,6 @@ if (Test-Path $settings) {
     Write-Step "Copying config/settings.example.yaml -> config/settings.yaml"
     Copy-Item $example $settings
     Write-Warn "Edit config/settings.yaml and .env as needed (secrets stay in .env only)"
-}
-
-# --- 6. Commit hooks -------------------------------------------------------
-if ($SkipHooks) {
-    Write-Warn "-SkipHooks: skip git hooks configuration"
-} else {
-    Write-Step "Configuring commit-msg hook: core.hooksPath = .githooks"
-    & git config core.hooksPath .githooks
-    if ($LASTEXITCODE -ne 0) { Write-Warn "git config failed (not inside a git repo?)" }
 }
 
 Write-Host ""

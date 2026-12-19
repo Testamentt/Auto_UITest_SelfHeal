@@ -21,13 +21,20 @@ trace：capture() 顺带产出**现场内联 trace**——外层录制中（conf
 
 from __future__ import annotations
 
+import contextlib
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from selfheal.contracts import (
+    LocatorSpec,
+    format_frame_chain,
+    normalize_frame_chain,
+    resolve_playwright_locator,
+)
 from selfheal.dom import (
     CrossCheck,
     Element,
@@ -41,12 +48,319 @@ if TYPE_CHECKING:  # 仅类型检查时导入，避免运行期强依赖 playwri
 
 logger = logging.getLogger(__name__)
 
-# 网络日志缓存上限（页面加载请求较多，防内存膨胀）
+# 网络日志与独立错误流缓存上限（页面加载请求较多，防内存膨胀）
 _NETWORK_LOG_LIMIT = 200
+_NETWORK_ERROR_LIMIT = 200
+
+
+def _is_network_error(entry: dict[str, Any]) -> bool:
+    """判定单条网络日志是否属于后端/传输故障（requestfailed 或 5xx / status==0）。"""
+    kind = entry.get("type")
+    if kind == "requestfailed":
+        return True
+    if kind == "response":
+        status = entry.get("status")
+        if isinstance(status, int) and not isinstance(status, bool):
+            return status >= 500 or status == 0
+    return False
+
+
+def _filter_network_errors(logs: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """过滤网络日志中的错误条目（Scene.network_errors 与采集器共用同一判定口径）。"""
+    return [entry for entry in logs if _is_network_error(entry)]
+
 
 # trace 录制参数：内联 trace 恢复录制与 conftest context fixture 的 tracing.start
 # 必须同参数（两处硬编码会漂移）——改动任一侧需同步另一侧（或都改用本常量）。
 TRACE_RECORDING_KWARGS: dict = {"screenshots": True, "snapshots": True}
+
+# 在线 E2E 录放冻结样式：幂等注入，消除动画/过渡/光标闪烁带来的截图非确定性
+_FREEZE_STYLE_ID = "__selfheal_freeze_style__"
+_FREEZE_JS = """(styleId) => {
+    if (document.getElementById(styleId)) return;
+    const style = document.createElement('style');
+    style.id = styleId;
+    style.textContent = (
+        '*, *::before, *::after {'
+        + ' animation: none !important;'
+        + ' transition: none !important;'
+        + ' caret-color: transparent !important;'
+        + ' }'
+    );
+    (document.head || document.documentElement).appendChild(style);
+}"""
+
+
+def freeze_page_for_replay(page: Any) -> bool:
+    """幂等冻结页面 CSS 动画、过渡与文本光标闪烁（best-effort，失败不阻断）。"""
+    if page is None:
+        return False
+    evaluate = getattr(page, "evaluate", None)
+    if not callable(evaluate):
+        return False
+    try:
+        evaluate(_FREEZE_JS, _FREEZE_STYLE_ID)
+        return True
+    except Exception:  # noqa: BLE001 - 动画冻结失败不阻断截图/采集主流程
+        logger.debug("页面动画冻结失败（忽略，继续采集）", exc_info=True)
+        return False
+
+
+@dataclass(frozen=True)
+class ElementClip:
+    """动作前采集的干净元素局部截图及其相对坐标（CSS 像素，零 DOM 副作用）。
+
+    通过记录 clip_width / clip_height，报告层 Pillow 离屏画框可直接按
+    ``img.width / clip_width`` 自动换算任意 HiDPI / device_scale_factor，
+    无需额外向页面发 ``evaluate`` 请求。
+    """
+
+    image_bytes: bytes
+    box_x: float
+    box_y: float
+    box_width: float
+    box_height: float
+    clip_width: float
+    clip_height: float
+
+
+def resolve_real_frame(
+    page: Any,
+    frame_chain: Sequence[str] | str,
+    *,
+    timeout_ms: int = 1000,
+) -> tuple[Any | None, Any | None]:
+    """沿 frame_chain 解析 `(target_frame_locator, real_frame)`（跨域/不可达安全降级）。
+
+    Playwright 的 `FrameLocator` 不提供 `content()`/`evaluate()`，而 `Locator.content_frame` 是返回
+    `FrameLocator` 的属性；获取真实 `Frame` 必须走公开 API `fl.owner.element_handle().content_frame()`，
+    并在 `finally` 中释放 `ElementHandle`。任何异常或 `None` 均记 warning 并安全降级。
+    """
+    parts = normalize_frame_chain(frame_chain)
+    if page is None or not parts:
+        return None, None
+    scope = page
+    try:
+        for sel in parts:
+            scope = scope.frame_locator(sel)
+    except Exception:  # noqa: BLE001 - 帧链构造失败安全降级
+        logger.warning("构建 iframe FrameLocator 失败（frame_chain=%s）", parts, exc_info=True)
+        return None, None
+
+    handle = None
+    try:
+        owner = getattr(scope, "owner", None)
+        element_handle = getattr(owner, "element_handle", None)
+        if not callable(element_handle):
+            return scope, None
+        try:
+            handle = element_handle(timeout=timeout_ms)
+        except TypeError:
+            handle = element_handle()
+        if handle is None:
+            logger.warning("目标 iframe 未命中元素句柄（frame_chain=%s），已安全降级", parts)
+            return scope, None
+        content_frame = getattr(handle, "content_frame", None)
+        real_frame = content_frame() if callable(content_frame) else None
+        if real_frame is None:
+            logger.warning(
+                "目标 iframe content_frame 不可访问（frame_chain=%s），已安全降级", parts
+            )
+        return scope, real_frame
+    except Exception:  # noqa: BLE001 - 跨域/detached/超时均安全降级，绝不阻断主流程
+        logger.warning(
+            "解析真实 iframe Frame 失败（跨域或不可达，frame_chain=%s），已安全降级",
+            parts,
+            exc_info=True,
+        )
+        return scope, None
+    finally:
+        if handle is not None:
+            dispose = getattr(handle, "dispose", None)
+            if callable(dispose):
+                with contextlib.suppress(Exception):
+                    dispose()
+
+
+def screenshot_with_safe_mask(
+    page: Any,
+    mask_selectors: Sequence[str] = (),
+    *,
+    full_page: bool = True,
+    clip: dict[str, float] | None = None,
+    extra_mask_scopes: Sequence[Any] = (),
+) -> bytes | None:
+    """带独立遮罩 try/except 降级的安全截图原语（Before 全图、After 局部图与跨 iframe 共用）。
+
+    - 支持跨帧遮罩：对 `(page, *extra_mask_scopes)` 中全部作用域构造 `(scope, sel)` 二元组；
+    - 快路径：一次性传入全部 mask 定位器；
+    - 多遮罩异常降级：逐条按各自所属的 `scope.locator(sel)` 探测（绝不把帧内遮罩退回顶层 `page`），
+      剔除抛错选择器并跳过 ``count() == 0`` 的未出现控件，保留有效且在页的子集重试遮罩截图；
+    - 兜底：单遮罩失败、有效子集为空或子集仍失败时记 warning 退回干净无遮罩截图。
+    """
+    if page is None:
+        return None
+    shot_kwargs: dict[str, Any] = {"full_page": full_page}
+    if clip is not None:
+        shot_kwargs["clip"] = clip
+
+    selectors = tuple(s for s in mask_selectors if s)
+    scopes = tuple(
+        sc
+        for sc in (page, *extra_mask_scopes)
+        if sc is not None and callable(getattr(sc, "locator", None))
+    )
+    scoped_entries: list[tuple[Any, str]] = [(sc, sel) for sc in scopes for sel in selectors]
+    if scoped_entries:
+        try:
+            mask = [sc.locator(sel) for sc, sel in scoped_entries]
+            return page.screenshot(**shot_kwargs, mask=mask)
+        except TypeError:
+            logger.debug("page.screenshot 不支持 mask 参数，回退无遮罩截图")
+        except Exception:  # noqa: BLE001 - mask 失败绝不阻断截图主流程（二.11）
+            logger.warning(
+                "截图 mask 遮罩失败（selectors=%s），尝试降级处理",
+                list(selectors),
+                exc_info=True,
+            )
+            if len(scoped_entries) >= 2:
+                valid_locators: list[Any] = []
+                valid_selectors: list[str] = []
+                for sc, sel in scoped_entries:
+                    try:
+                        loc = sc.locator(sel)
+                        count_fn = getattr(loc, "count", None)
+                        if callable(count_fn):
+                            cnt = count_fn()
+                            if cnt == 0:
+                                # 当前作用域无此敏感控件，跳过以防无谓重试且不误报故障
+                                continue
+                        valid_locators.append(loc)
+                        valid_selectors.append(sel)
+                    except Exception:  # noqa: BLE001 - 剔除故障遮罩选择器，保留其余有效遮罩
+                        logger.warning("单个 mask 遮罩选择器失效（已剔除）：%s", sel, exc_info=True)
+                if valid_locators and len(valid_locators) < len(scoped_entries):
+                    try:
+                        return page.screenshot(**shot_kwargs, mask=valid_locators)
+                    except Exception:  # noqa: BLE001 - 子集仍失败则退回干净截图
+                        logger.warning(
+                            "有效 mask 子集截图仍失败（selectors=%s），已降级为无遮罩截图",
+                            valid_selectors,
+                            exc_info=True,
+                        )
+    try:
+        return page.screenshot(**shot_kwargs)
+    except Exception:  # noqa: BLE001 - 截图失败不炸闭环（visual 无截图自然跳过）
+        logger.warning("现场截图采集失败", exc_info=True)
+        return None
+
+
+def capture_element_clip(
+    page: Any,
+    selector: str,
+    *,
+    spec: LocatorSpec | None = None,
+    frame_chain: Sequence[str] | str = (),
+    padding: int = 80,
+    mask_selectors: Sequence[str] = (),
+    timeout_ms: int = 1000,
+) -> ElementClip | None:
+    """在重试动作执行之前采集目标元素的干净局部图（零 DOM 副作用、纯内存返回，支持跨 iframe）。
+
+    严格经中立层 ``resolve_playwright_locator`` 解析并校验 ``count() == 1``；
+    iframe 内元素的 ``bounding_box()`` 在 Playwright 中已返回相对顶层视口的坐标，
+    对超出视口边界的元素同步钳位 clip 与相对高亮框，保证高亮区域恒在图内。
+    """
+    if page is None or not selector:
+        return None
+    if not callable(getattr(page, "locator", None)):
+        return None
+    fc = normalize_frame_chain(frame_chain)
+    try:
+        loc = resolve_playwright_locator(page, selector, spec, frame_chain=fc)
+        count_fn = getattr(loc, "count", None)
+        if callable(count_fn) and count_fn() != 1:
+            return None
+        target = getattr(loc, "first", loc)
+        scroll_fn = getattr(target, "scroll_into_view_if_needed", None)
+        if callable(scroll_fn):
+            with contextlib.suppress(Exception):
+                scroll_fn(timeout=timeout_ms)
+        bbox_fn = getattr(target, "bounding_box", None)
+        if not callable(bbox_fn):
+            return None
+        try:
+            box = bbox_fn(timeout=timeout_ms)
+        except TypeError:
+            box = bbox_fn()
+        if not isinstance(box, dict):
+            return None
+        bx = float(box.get("x", 0.0))
+        by = float(box.get("y", 0.0))
+        bw = float(box.get("width", 0.0))
+        bh = float(box.get("height", 0.0))
+        if bw <= 0.0 or bh <= 0.0:
+            return None
+
+        vp = getattr(page, "viewport_size", None)
+        if isinstance(vp, dict) and vp.get("width") and vp.get("height"):
+            vp_w = float(vp["width"])
+            vp_h = float(vp["height"])
+        else:
+            vp_w = max(1280.0, bx + bw + float(padding))
+            vp_h = max(800.0, by + bh + float(padding))
+
+        pad = max(0.0, float(padding))
+        clip_x = max(0.0, bx - pad)
+        clip_y = max(0.0, by - pad)
+        clip_right = min(vp_w, bx + bw + pad)
+        clip_bottom = min(vp_h, by + bh + pad)
+        clip_w = clip_right - clip_x
+        clip_h = clip_bottom - clip_y
+        if clip_w < 2.0 or clip_h < 2.0:
+            return None
+
+        # 元素部分超出视口时同步把相对高亮框钳位在 [0, clip_w] x [0, clip_h] 内
+        rel_x1 = max(0.0, min(clip_w, bx - clip_x))
+        rel_y1 = max(0.0, min(clip_h, by - clip_y))
+        rel_x2 = max(0.0, min(clip_w, bx + bw - clip_x))
+        rel_y2 = max(0.0, min(clip_h, by + bh - clip_y))
+        rel_w = rel_x2 - rel_x1
+        rel_h = rel_y2 - rel_y1
+        if rel_w <= 0.0 or rel_h <= 0.0:
+            return None
+
+        extra_scopes: tuple[Any, ...] = ()
+        if fc:
+            try:
+                fl = page
+                for frame_sel in fc:
+                    fl = fl.frame_locator(frame_sel)
+                extra_scopes = (fl,)
+            except Exception:  # noqa: BLE001
+                extra_scopes = ()
+
+        raw = screenshot_with_safe_mask(
+            page,
+            mask_selectors,
+            full_page=False,
+            clip={"x": clip_x, "y": clip_y, "width": clip_w, "height": clip_h},
+            extra_mask_scopes=extra_scopes,
+        )
+        if not raw:
+            return None
+        return ElementClip(
+            image_bytes=raw,
+            box_x=rel_x1,
+            box_y=rel_y1,
+            box_width=rel_w,
+            box_height=rel_h,
+            clip_width=clip_w,
+            clip_height=clip_h,
+        )
+    except Exception:  # noqa: BLE001 - After 取证采集失败绝不阻塞自愈主流程
+        logger.debug("After 局部取证裁剪失败（忽略，不影响自愈）", exc_info=True)
+        return None
 
 
 @dataclass
@@ -61,6 +375,13 @@ class Scene:
     # Playwright 原生解析的可交互候选 + 与静态解析的交叉校验结果（page 可用时填充，否则 None）
     native_elements: list[Element] | None = None
     dom_cross_check: CrossCheck | None = None
+    # 阶段 5：跨 iframe 规范帧链（主 frame 为 ""，非空如 "frame:#outer >> frame:#inner"）
+    frame_chain: str = ""
+
+    @property
+    def network_errors(self) -> list[dict]:
+        """本快照携带的网络故障条目（requestfailed 或 status >= 500 / status == 0）。"""
+        return _filter_network_errors(self.network_logs)
 
 
 class SceneCollector:
@@ -75,7 +396,7 @@ class SceneCollector:
     """
 
     # 网络事件 → 处理器（挂载 / 摘除共用同一映射，防止两处事件名漂移）
-    NETWORK_EVENTS: tuple[str, ...] = ("request", "response")
+    NETWORK_EVENTS: tuple[str, ...] = ("request", "response", "requestfailed")
 
     def __init__(
         self,
@@ -83,15 +404,22 @@ class SceneCollector:
         trace_dir: str = "reports/traces",
         *,
         trace_active: Callable[[], bool] | None = None,
+        screenshot_mask_selectors: Sequence[str] = (),
+        freeze_animations: bool = False,
     ):
         self._page = page
         self._trace_dir = trace_dir  # 现场内联 trace 输出目录（默认与 browser.trace_dir 一致）
         # 可注入的"当前是否在录制 trace"状态提供者（None → 回退异常探测，见 _try_inline_trace）
         self._trace_active = trace_active
+        self._screenshot_mask_selectors = tuple(s for s in screenshot_mask_selectors if s)
+        self._freeze_animations = bool(freeze_animations)
         self._network_logs: list[dict] = []
+        # 独立网络错误流 + 单调游标：彻底免疫 200 条普通请求滑窗把重试窗口内的 5xx 挤掉
+        self._network_errors: list[dict] = []
+        self._network_error_seq: int = 0
         # 已挂监听的网络事件集合——决定 detach 摘哪些，也保证同一实例不重复挂载
         self._attached_events: set[str] = set()
-        # 是否已显式摘除——摘除后即使监听未能真正摘掉也不再累计事件（见 detach 与两个回调）
+        # 是否已显式摘除——摘除后即使监听未能真正摘掉也不再累计事件（见 detach 与三个回调）
         self._detached = False
         self._attach_network_listeners(page)
 
@@ -102,7 +430,11 @@ class SceneCollector:
         的 wrap_handler 对绑定方法做了实例级缓存（`_impl_<name>`）→ remove_listener 仍能
         命中挂载时的同一包装函数（实测 sync_api 的 on/remove_listener 走同一 wrapper）。
         """
-        return self._on_request if event == "request" else self._on_response
+        if event == "request":
+            return self._on_request
+        if event == "requestfailed":
+            return self._on_request_failed
+        return self._on_response
 
     def _attach_network_listeners(self, page: Any) -> None:
         """挂载请求/响应监听，缓存近期网络日志（best-effort：页面不支持则跳过）。
@@ -184,30 +516,99 @@ class SceneCollector:
         if self._detached:
             return  # 已 detach（或摘除失败）→ 忽略后续事件，避免重复计数
         try:
-            self._network_logs.append(
-                {
-                    "type": "response",
-                    "url": getattr(resp, "url", ""),
-                    "status": getattr(resp, "status", ""),
-                }
-            )
+            entry = {
+                "type": "response",
+                "url": getattr(resp, "url", ""),
+                "status": getattr(resp, "status", ""),
+            }
+            self._network_logs.append(entry)
             self._trim_network_logs()
+            if _is_network_error(entry):
+                self._record_network_error(entry)
         except Exception:  # noqa: BLE001 - 单条日志失败不影响
             # 不静默，但网络事件是高频路径 → debug 级（避免刷屏）
             logger.debug("网络响应日志记录失败（忽略该条）", exc_info=True)
+
+    def _on_request_failed(self, req: Any) -> None:
+        if self._detached:
+            return
+        try:
+            entry = {
+                "type": "requestfailed",
+                "url": getattr(req, "url", ""),
+                "method": getattr(req, "method", ""),
+                "failure": getattr(req, "failure", ""),
+            }
+            self._network_logs.append(entry)
+            self._trim_network_logs()
+            self._record_network_error(entry)
+        except Exception:  # noqa: BLE001 - 单条日志失败不影响
+            logger.debug("网络失败事件记录失败（忽略该条）", exc_info=True)
+
+    def _record_network_error(self, entry: dict[str, Any]) -> None:
+        self._network_errors.append(entry)
+        self._network_error_seq += 1
+        if len(self._network_errors) > _NETWORK_ERROR_LIMIT:
+            del self._network_errors[: len(self._network_errors) - _NETWORK_ERROR_LIMIT]
 
     def _trim_network_logs(self) -> None:
         if len(self._network_logs) > _NETWORK_LOG_LIMIT:
             del self._network_logs[: len(self._network_logs) - _NETWORK_LOG_LIMIT]
 
-    def capture(self) -> Scene:
-        """采集当前页面现场（尽力而为：单项失败置默认，不中断主流程）。"""
+    def network_error_cursor(self) -> int:
+        """返回独立网络错误流的单调序号游标（供重试窗口增量判定）。"""
+        return self._network_error_seq
+
+    def network_errors_since(self, cursor: int) -> list[dict]:
+        """返回自给定错误游标之后新增的网络故障条目（不受普通请求 200 条滑窗挤压）。"""
+        delta = max(0, self._network_error_seq - int(cursor))
+        if delta == 0 or not self._network_errors:
+            return []
+        return list(self._network_errors[-min(delta, len(self._network_errors)) :])
+
+    def capture_dom(self, frame_chain: Sequence[str] | str = ()) -> str | None:
+        """轻量采集当前页面或目标 iframe DOM（不触发截图与 inline trace）。"""
+        if self._page is None:
+            return None
+        fc = normalize_frame_chain(frame_chain)
+        if not fc:
+            return self._safe_dom()
+        _, real_frame = resolve_real_frame(self._page, fc)
+        if real_frame is None:
+            return None
+        return self._safe_dom(real_frame)
+
+    def capture_url(self) -> str:
+        """轻量采集当前页面 URL。"""
+        if self._page is None:
+            return ""
+        return self._safe_url()
+
+    def capture(self, frame_chain: Sequence[str] | str = ()) -> Scene:
+        """采集当前页面或目标 iframe 现场（尽力而为：单项失败置默认，不中断主流程）。"""
+        fc = normalize_frame_chain(frame_chain)
+        fc_str = format_frame_chain(fc)
         if self._page is None:  # 允许无 page 构造（便于纯逻辑测试）
-            return Scene(url="")
-        scene = Scene(url=self._safe_url())
-        scene.screenshot = self._safe_screenshot()
-        scene.dom_snapshot = self._safe_dom()
-        self._try_native_cross_check(scene)  # 原生解析 + 交叉校验（best-effort）
+            return Scene(url="", frame_chain=fc_str)
+        # 顶层页面 URL 始终保持宿主 URL，确保高风险页豁免（exclude_url_patterns）对页内支付 iframe 同样生效
+        scene = Scene(url=self._safe_url(), frame_chain=fc_str)
+        if fc:
+            target_fl, real_frame = resolve_real_frame(self._page, fc)
+            extra_scopes = (target_fl,) if target_fl is not None else ()
+            scene.screenshot = self._safe_screenshot(extra_mask_scopes=extra_scopes)
+            if real_frame is not None:
+                scene.dom_snapshot = self._safe_dom(real_frame)
+                self._try_native_cross_check(scene, scope=real_frame)
+            else:
+                # 不可达 / 跨域 / detached iframe：立即安全降级，绝不回退到 target_fl.locator(...).evaluate_all
+                # 避免白白卡满 Playwright 30s 默认超时。
+                logger.warning(
+                    "跳过不可达 iframe 内部 DOM/候选采集（frame_chain=%s），保持优雅降级", fc_str
+                )
+        else:
+            scene.screenshot = self._safe_screenshot()
+            scene.dom_snapshot = self._safe_dom()
+            self._try_native_cross_check(scene)  # 原生解析 + 交叉校验（best-effort）
         scene.trace_path = self._try_inline_trace()  # 现场内联 trace（未录制则 None）
         scene.network_logs = list(self._network_logs)  # 随现场带出近期请求/响应
         return scene
@@ -272,15 +673,16 @@ class SceneCollector:
         directory.mkdir(parents=True, exist_ok=True)
         return directory / f"inline-trace-{uuid4().hex[:8]}.zip"
 
-    def _try_native_cross_check(self, scene: Scene) -> None:
+    def _try_native_cross_check(self, scene: Scene, *, scope: Any = None) -> None:
         """用 Playwright 原生查询解析交互候选，并与静态解析交叉校验。
 
         结果写入 scene（native_elements / dom_cross_check），供策略链优先原生、
         报告溯源一致性。**best-effort**：原生查询失败仅记 debug，scene 字段保持 None
         （策略链随即回退静态解析，零行为变化）。
         """
+        target = scope if scope is not None else self._page
         try:
-            native = parse_interactive_elements_native(self._page)
+            native = parse_interactive_elements_native(target)
             static = parse_interactive_elements(scene.dom_snapshot)
             check = cross_validate_interactive(static, native)
             scene.native_elements = native
@@ -301,16 +703,22 @@ class SceneCollector:
         except Exception:  # noqa: BLE001 - 页面不可用时 URL 采集失败不炸闭环
             return ""
 
-    def _safe_screenshot(self) -> bytes | None:
-        try:
-            return self._page.screenshot(full_page=True)
-        except Exception:  # noqa: BLE001 - 截图失败不炸闭环（visual 无截图自然跳过）
-            logger.warning("现场截图采集失败", exc_info=True)
-            return None
+    def _safe_screenshot(self, *, extra_mask_scopes: Sequence[Any] = ()) -> bytes | None:
+        if self._freeze_animations:
+            freeze_page_for_replay(self._page)
+        return screenshot_with_safe_mask(
+            self._page,
+            self._screenshot_mask_selectors,
+            full_page=True,
+            extra_mask_scopes=extra_mask_scopes,
+        )
 
-    def _safe_dom(self) -> str | None:
+    def _safe_dom(self, target: Any = None) -> str | None:
+        obj = target if target is not None else self._page
+        if obj is None:
+            return None
         try:
-            return self._page.content()
+            return obj.content()
         except Exception:  # noqa: BLE001 - DOM 采集失败不炸闭环
             logger.warning("DOM 快照采集失败", exc_info=True)
             return None

@@ -4,7 +4,7 @@
 > **定位**：把 `reports/`（已 gitignore，公开仓库点不开）里的**关键结论**归档成仓库内证据。
 > **口径**：数字统一以 [../architecture.md](../architecture.md#可复现度量与口径唯一事实源) 的度量表为准；
 > 每份文件都写明测量条件、日期与复现命令——本机单次 / 构造基线，**不是生产指标**。
-> **最后更新**：2026-12-07
+> **最后更新**：2026-12-19
 
 | 文件 | 内容 | 复现命令 |
 | --- | --- | --- |
@@ -13,6 +13,8 @@
 | [probe-benchmark.md](probe-benchmark.md) | 自愈触发延迟基准（探测开 / 关，单条 + 全量） | `python scripts/benchmark_probe.py [--full]` |
 | [resilience-demo.md](resilience-demo.md) | 模型端点韧性演示（退避重试 + 熔断） | `python scripts/resilience_demo.py` |
 | [heal-brief-sample.md](heal-brief-sample.md) | 修复简报样例（11 字段人审视图） | `python scripts/heal_brief.py` |
+| [offline-baseline-v1-ngram.md](offline-baseline-v1-ngram.md) | 离线结构化快照基线（`v1-ngram-512-sem2`，4 页 / 30 样本） | `python scripts/offline_eval.py --archive docs/evidence/offline-baseline-v1-ngram.md` |
+| [offline-baseline-v2-fastembed.md](offline-baseline-v2-fastembed.md) | 离线结构化快照基线（`v2-fastembed-bge-small-zh-v1.5-sem2`，含 L2.5 与真模型余弦实证） | `python scripts/offline_eval.py --embedding fastembed --out-dir reports/baseline-v2-fastembed --archive docs/evidence/offline-baseline-v2-fastembed.md` |
 
 > 说明：`docs/evidence/*.png` 是首屏用图（票多星管理端 / 商城）；本目录只放**脱敏**后的结论与
 > 小体积产物，不归档 trace zip 与含业务数据的原始日志（隐私边界见 architecture「预期与风险」）。
