@@ -12,7 +12,8 @@ dom.build_stable_selector 生成），编造的定位器直接拒绝。
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections import Counter
+from collections.abc import Callable, Collection
 
 from selfheal.agent.confidence import KEY_VISUAL, calibrate
 from selfheal.agent.strategies.base import RepairCandidate, RepairStrategy
@@ -42,16 +43,30 @@ class VisualStrategy(RepairStrategy):
         client: VisionClient | None = None,
         *,
         excluded_selectors: Collection[str] = (),
+        selector_validator: Callable[[str], bool] | None = None,
     ):
         self._client = client
         self._excluded_selectors = frozenset(s for s in excluded_selectors if s)
+        self._selector_validator = selector_validator
 
     def repair(self, scene: Scene, original_selector: str, description: str | None = None):
         if self._client is None or not description or not scene.screenshot:
             return None
         # 候选来源优先 Playwright 原生解析（有 page 采集），静态 DOM 快照解析兜底；
-        # 优先保留稳定属性（data-testid/id）齐全的元素并去重限长，过滤已失败定位器避免浪费 VLM 调用。
+        # 优先保留稳定属性（data-testid/id）齐全的元素并去重限长，过滤已失败与静态重复定位器避免浪费 VLM 调用。
         elements = interactive_candidates(scene)
+        sel_counts = Counter(s for el in elements if (s := build_stable_selector(el)))
+        dup_cache: dict[str, bool] = {}
+
+        def _usable(sel: str) -> bool:
+            if sel_counts[sel] <= 1:
+                return True
+            if self._selector_validator is None:
+                return False
+            if sel not in dup_cache:
+                dup_cache[sel] = bool(self._selector_validator(sel))
+            return dup_cache[sel]
+
         ordered = sorted(
             elements,
             key=lambda el: bool(el.attr("data-testid")) + bool(el.attr("id")),
@@ -61,7 +76,9 @@ class VisualStrategy(RepairStrategy):
             dict.fromkeys(
                 s
                 for el in ordered
-                if (s := build_stable_selector(el)) and s not in self._excluded_selectors
+                if (s := build_stable_selector(el))
+                and s not in self._excluded_selectors
+                and _usable(s)
             )
         )[:_MAX_VISUAL_CANDIDATES]
         if not candidates:
@@ -79,8 +96,8 @@ class VisualStrategy(RepairStrategy):
         if not data:
             return None
         selector = safe_str(data, "selector")
-        confidence = safe_float(data, "confidence")
-        # 护栏：selector 必须是真实候选之一；置信度越界 → 拒绝
+        confidence = safe_float(data, "confidence", default=-1.0)
+        # 护栏：selector 必须是真实候选之一；置信度缺失/非法/越界 → 拒绝
         if selector not in candidates or not (0.0 <= confidence <= 1.0):
             return None
         # 跨策略一致性校验：VLM 的挑选与「原选择器 + 描述」的 L2 意图做交叉验证。

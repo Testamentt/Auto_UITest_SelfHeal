@@ -34,9 +34,11 @@ LLM 段的既有护栏只保证"selector 真实存在 + 置信度合法"，**不
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from typing import Any
 
 import numpy as np
 
@@ -233,6 +235,15 @@ def _element_zero_shot_text(el: Element) -> str:
     return " ".join(parts)
 
 
+def _texts_equivalent(el_a: Element, text_a: str, el_b: Element, text_b: str) -> bool:
+    """判断两候选元素文本是否等价（用于识别非交互包装节点与原生按钮同文情形）。"""
+    if " ".join(text_a.split()).lower() == " ".join(text_b.split()).lower():
+        return True
+    ta = " ".join((el_a.field("text") or "").split()).lower()
+    tb = " ".join((el_b.field("text") or "").split()).lower()
+    return bool(ta and tb and ta == tb)
+
+
 def _embed_batch(embedding: EmbeddingClient, texts: list[str]) -> list[bytes]:
     """兼容仅实现 embed() 的测试替身与支持 embed_many() 批量 ONNX 推理的真实客户端。"""
     embed_many = getattr(embedding, "embed_many", None)
@@ -299,27 +310,32 @@ class SemanticStrategy(RepairStrategy):
             and self._embedding is not None
             and self._element_context is not None
             and not self._element_context.is_empty
-            and (candidate := self._knowledge_semantic(original_selector, frame_chain=frame_chain))
-            is not None
         ):
-            return candidate
+            try:
+                candidate = self._knowledge_semantic(original_selector, frame_chain=frame_chain)
+                if candidate is not None:
+                    return candidate
+            except Exception:  # noqa: BLE001 - L3 检索/向量异常安全降级至下一子阶段
+                logger.warning("L3 语义向量检索异常，降级后续语义子阶段", exc_info=True)
         # 2) L2.5 零样本候选语义打分——仅真实语义向量后端（is_semantic=True）激活，命中则免调 LLM
-        if (
-            candidate := self._zero_shot_semantic(scene, original_selector, description)
-        ) is not None:
-            return candidate
+        try:
+            candidate = self._zero_shot_semantic(scene, original_selector, description)
+            if candidate is not None:
+                return candidate
+        except Exception:  # noqa: BLE001 - L2.5 推理异常安全降级至 LLM 语义段
+            logger.warning("L2.5 零样本语义打分异常，降级 LLM 语义定位", exc_info=True)
         # 3) LLM 语义定位（防幻觉护栏保留）
         return self._llm_semantic(scene, original_selector, description)
 
     def _knowledge_semantic(
         self, original_selector: str, *, frame_chain: str = ""
     ) -> RepairCandidate | None:
-        """L3：知识库向量检索 → 采纳或建议（不采纳返回 None，由编排继续 L2.5/LLM/L4）。"""
+        """L3：知识库向量检索 → 遍历候选找首个合法自动采纳项，全部未采纳时对首条被拒写一次 review 建议。"""
         query_vec = _comparable_embedding(self._embedding, self._element_context.semantic_text)
         if query_vec is None:
             logger.debug("L3 跳过：元素自身无语义字段或向量不可比较（不进入知识库检索）")
             return None
-        fetch_k = max(3, 1 + len(self._excluded_selectors) * 2)
+        fetch_k = max(5, 3 + len(self._excluded_selectors) * 2)
         if frame_chain:
             hits = self._knowledge.find_semantic(
                 query_vec,
@@ -339,62 +355,46 @@ class SemanticStrategy(RepairStrategy):
             )
         if not hits:
             return None
-        # 单动作跨轮去重 + 帧链强隔离：跳过首轮已失败或帧链不匹配的复用定位器
-        selected = next(
-            (
-                (c, s)
-                for c, s in hits
-                if c.new_selector not in self._excluded_selectors
-                and (getattr(c, "frame_chain", "") or "") == frame_chain
-            ),
-            None,
-        )
-        if selected is None:
-            return None
-        case, sim = selected
-        # 身份护栏（与 L1 对称）：L3 只回答"文案是否同义"，回答不了"是不是同一个元素"。
-        if not self._identity_matches(case, frame_chain=frame_chain):
-            if self._review_writer is not None:
-                self._review_writer(
-                    original_selector=original_selector,
-                    new_selector=case.new_selector,
-                    confidence=sim,
-                    page_url=case.page_url,
+        first_rejected: tuple[Any, float, str] | None = None
+        for case, sim in hits:
+            # 单动作跨轮去重 + 帧链强隔离：跳过首轮已失败或帧链不匹配的复用定位器
+            if (
+                case.new_selector in self._excluded_selectors
+                or (getattr(case, "frame_chain", "") or "") != frame_chain
+            ):
+                continue
+            # 身份护栏（与 L1 对称）：L3 只回答"文案是否同义"，回答不了"是不是同一个元素"。
+            if not self._identity_matches(case, frame_chain=frame_chain):
+                if first_rejected is None:
+                    first_rejected = (case, sim, "semantic_identity_mismatch")
+                continue
+            # 护栏（与 L1 对称）：采纳前验证 new_selector 仍唯一命中
+            if not self._validate_selector(case.new_selector, frame_chain=frame_chain):
+                if first_rejected is None:
+                    first_rejected = (case, sim, "cached_selector_stale")
+                continue
+            if self._accept(case, sim):
+                return RepairCandidate(
+                    selector=case.new_selector,
+                    # L3 相似度段统一标尺出口（恒等，契约见 agent/confidence.py）；
+                    # 热度递增 bump_hit 延迟至引擎重试验证成功后的 confirm_reuse_success，避免脏案例逃逸 prune。
+                    confidence=calibrate(KEY_SEMANTIC_L3, sim),
                     strategy=self.name,
-                    reason="semantic_identity_mismatch",
+                    reused_case=CaseRef.from_case(case),
+                    reused_source="l3",
+                    calibration_key=KEY_SEMANTIC_L3,
                 )
-            return None
-        # 护栏（与 L1 对称）：采纳前验证 new_selector 仍唯一命中
-        if not self._validate_selector(case.new_selector, frame_chain=frame_chain):
-            if self._review_writer is not None:
-                self._review_writer(
-                    original_selector=original_selector,
-                    new_selector=case.new_selector,
-                    confidence=sim,
-                    page_url=case.page_url,
-                    strategy=self.name,
-                    reason="cached_selector_stale",
-                )
-            return None
-        if self._accept(case, sim):
-            return RepairCandidate(
-                selector=case.new_selector,
-                # L3 相似度段统一标尺出口（恒等，契约见 agent/confidence.py）；
-                # 热度递增 bump_hit 延迟至引擎重试验证成功后的 confirm_reuse_success，避免脏案例逃逸 prune。
-                confidence=calibrate(KEY_SEMANTIC_L3, sim),
-                strategy=self.name,
-                reused_case=CaseRef.from_case(case),
-                reused_source="l3",
-                calibration_key=KEY_SEMANTIC_L3,
-            )
-        if self._review_writer is not None:
+            if first_rejected is None:
+                first_rejected = (case, sim, "sim_not_auto_accept")
+        if first_rejected is not None and self._review_writer is not None:
+            case, sim, reason = first_rejected
             self._review_writer(
                 original_selector=original_selector,
                 new_selector=case.new_selector,
                 confidence=sim,
                 page_url=case.page_url,
                 strategy=self.name,
-                reason="sim_not_auto_accept",
+                reason=reason,
             )
         return None
 
@@ -416,6 +416,12 @@ class SemanticStrategy(RepairStrategy):
             return None
 
         elements = interactive_candidates(scene)
+        sel_counts = Counter(s for el in elements if (s := build_stable_selector(el)))
+        has_external_validator = (
+            selector_validator is not None
+            or self._selector_validator is not None
+            or self._page is not None
+        )
         candidates: list[tuple[Element, str, str]] = []
         for el in elements:
             text = _element_zero_shot_text(el)
@@ -423,6 +429,8 @@ class SemanticStrategy(RepairStrategy):
                 continue  # 跳过无文本纯图标按钮（交 L4 VLM）
             sel = build_stable_selector(el)
             if not sel or sel in self._excluded_selectors:
+                continue
+            if not has_external_validator and sel_counts[sel] > 1:
                 continue
             candidates.append((el, sel, text))
         if not candidates:
@@ -436,12 +444,12 @@ class SemanticStrategy(RepairStrategy):
             return None
         qv = self._embedding.to_vector(q_bytes)
 
-        valid_entries: list[tuple[Element, str]] = []
+        valid_entries: list[tuple[Element, str, str]] = []
         valid_vecs: list[np.ndarray] = []
-        for (el, sel, _text), vec_bytes in zip(candidates, raw_vecs[1:], strict=False):
+        for (el, sel, text), vec_bytes in zip(candidates, raw_vecs[1:], strict=False):
             if not self._embedding.is_comparable(vec_bytes):
                 continue
-            valid_entries.append((el, sel))
+            valid_entries.append((el, sel, text))
             valid_vecs.append(self._embedding.to_vector(vec_bytes))
         if not valid_entries:
             return None
@@ -452,25 +460,43 @@ class SemanticStrategy(RepairStrategy):
             (
                 float(sims[i]),
                 is_native_control(valid_entries[i][0]),
-                -len(valid_entries[i][0].field("text")),
+                -len(
+                    valid_entries[i][0].field("text")
+                    or valid_entries[i][0].field("accessible_name")
+                    or ""
+                ),
                 valid_entries[i][1],
+                valid_entries[i][0],
+                valid_entries[i][2],
             )
             for i in range(len(valid_entries))
         ]
         scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
 
-        top1_sim, _, _, top1_sel = scored[0]
+        top1_sim, top1_native, _, top1_sel, top1_el, top1_text = scored[0]
         if top1_sim < self._zero_shot_cfg.min_sim:
             return None
-        if len(scored) >= 2:
-            top2_sim = scored[1][0]
+        competitor = None
+        for item in scored[1:]:
+            _, cand_native, _, _, cand_el, cand_text = item
+            if (
+                top1_native
+                and not cand_native
+                and _texts_equivalent(top1_el, top1_text, cand_el, cand_text)
+            ):
+                # 非交互包装节点与原生交互控件文本等价，避免包装 div 自杀原生按钮
+                continue
+            competitor = item
+            break
+        if competitor is not None:
+            top2_sim = competitor[0]
             if (top1_sim - top2_sim) < self._zero_shot_cfg.min_margin:
                 logger.debug(
                     "L2.5 零样本间隔不足跳过（orig=%r top1=%s:%.3f top2=%s:%.3f margin<%.3f）",
                     original_selector,
                     top1_sel,
                     top1_sim,
-                    scored[1][3],
+                    competitor[3],
                     top2_sim,
                     self._zero_shot_cfg.min_margin,
                 )
@@ -537,12 +563,26 @@ class SemanticStrategy(RepairStrategy):
         if self._client is None or not description:
             return None
         # 护栏白名单：页面中真实存在、可由 build_stable_selector 生成的稳定定位器；
-        # 同步从送给 LLM 的紧凑 DOM 中剔除已失败定位器，避免浪费模型调用。
+        # 同步从送给 LLM 的紧凑 DOM 中剔除已失败与静态重复（多命中）定位器，避免浪费模型调用。
         all_candidates = interactive_candidates(scene)
+        sel_counts = Counter(s for el in all_candidates if (s := build_stable_selector(el)))
+        frame_chain = getattr(scene, "frame_chain", "") or ""
+        has_external_validator = self._selector_validator is not None or self._page is not None
+        dup_cache: dict[str, bool] = {}
+
+        def _usable(sel: str) -> bool:
+            if sel_counts[sel] <= 1:
+                return True
+            if not has_external_validator:
+                return False
+            if sel not in dup_cache:
+                dup_cache[sel] = self._validate_selector(sel, frame_chain=frame_chain)
+            return dup_cache[sel]
+
         candidates = [
             el
             for el in all_candidates
-            if (s := build_stable_selector(el)) and s not in self._excluded_selectors
+            if (s := build_stable_selector(el)) and s not in self._excluded_selectors and _usable(s)
         ]
         real_selectors = {s for el in candidates if (s := build_stable_selector(el))}
         if not real_selectors:
@@ -573,8 +613,8 @@ class SemanticStrategy(RepairStrategy):
             return None
 
         selector = safe_str(data, "selector")
-        confidence = safe_float(data, "confidence")
-        # 护栏：selector 必须在真实索引中存在；置信度越界 / 空 → 拒绝
+        confidence = safe_float(data, "confidence", default=-1.0)
+        # 护栏：selector 必须在真实索引中存在；置信度缺失/非法/越界 → 拒绝
         if selector not in real_selectors or not (0.0 <= confidence <= 1.0):
             return None
         return RepairCandidate(
