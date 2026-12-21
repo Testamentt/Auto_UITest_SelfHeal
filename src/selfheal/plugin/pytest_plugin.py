@@ -7,7 +7,8 @@
   `openai`、`numpy`、`bs4`、`pydantic`、`yaml` 及任何 `selfheal.{config,engine,collect,agent,knowledge,llm,reporting}`；
 - 激活判定只认显式 `--selfheal`（`is_plugin_active` 零文件 I/O、零 YAML 导入）；
 - 默认休眠态下所有会话钩子 O(1) 返回，零目录/DB/报告副作用；外部工程即使误请求 `healing_page`
-  也仅返回原生 Playwright `Page`；
+  也仅返回零重依赖轻量透传代理 `_PassthroughPage`（兼容 `.native` / `description` / `close()` / `reporter`
+  等全部自愈 POM 写法，而非原样裸 `Page`）；
 - 公开夹具收敛为 `selfheal_settings`（session）与 `healing_page`（function），不覆写
   `pytest-playwright` 的 `page` 夹具。
 """
@@ -15,9 +16,11 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
+import tempfile
 import warnings
 from pathlib import Path
 from typing import Any
@@ -25,22 +28,13 @@ from typing import Any
 import pytest
 
 # 严格受控取证图文件名模式：仅清理本框架落盘的 12 位 hex 前缀取证图，绝不误删用户自定义文件
-EVIDENCE_FILENAME_RE = re.compile(r"^ev-[0-9a-f]{12}-(before|after)\.(webp|png|jpg)$")
+EVIDENCE_FILENAME_RE = re.compile(r"^ev-[0-9a-f]{12}-(before|after)\.(webp|png|jpg|gif)$")
 
 # 兼容别名 → (旧参数名, 新推荐参数名)
 _LEGACY_ALIAS_WARNINGS: tuple[tuple[str, str, str], ...] = (
     ("legacy_no_selfheal", "--no-selfheal", "--selfheal-disable"),
     ("legacy_trace_healing", "--trace-healing", "--selfheal-trace"),
     ("legacy_no_trace_healing", "--no-trace-healing", "--selfheal-no-trace"),
-)
-
-# 相对路径配置字段（外部工程运行时按 config.rootpath 解析，不污染包仓库目录）
-_PLUGIN_PATH_FIELDS: tuple[tuple[str, str], ...] = (
-    ("browser", "trace_dir"),
-    ("browser", "evidence_dir"),
-    ("knowledge", "path"),
-    ("replay", "cache_dir"),
-    ("embedding", "cache_dir"),
 )
 
 
@@ -187,7 +181,7 @@ def is_xdist_worker(config: Any) -> bool:
 
 
 def cleanup_evidence_files(evidence_dir: Path | str) -> int:
-    """按严格正则 `^ev-[0-9a-f]{12}-(before|after)\\.(webp|png|jpg)$` 清理历史取证图。
+    """按严格正则 `^ev-[0-9a-f]{12}-(before|after)\\.(webp|png|jpg|gif)$` 清理历史取证图。
 
     绝不触碰非本框架生成的任意文件（含用户自定义 `ev-custom.webp` 或目录）。
     """
@@ -204,15 +198,31 @@ def cleanup_evidence_files(evidence_dir: Path | str) -> int:
 
 
 def write_shard(directory: Path | str, worker_id: str, records: list, stats: dict) -> None:
-    """xdist worker 将自愈记录写为独立分片（由 controller 统一汇总，避免并发覆写）。"""
+    """xdist worker 将自愈记录原子写为独立分片（由 controller 统一汇总，避免并发覆写与半写文件）。"""
     from dataclasses import asdict
 
     target_dir = Path(directory)
     target_dir.mkdir(parents=True, exist_ok=True)
     payload = {"records": [asdict(r) for r in records], "stats": stats}
-    (target_dir / f".healing-shard-{worker_id}.json").write_text(
-        json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+    content = json.dumps(payload, ensure_ascii=False)
+    final_path = target_dir / f".healing-shard-{worker_id}.json"
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".healing-shard-{worker_id}-",
+        suffix=".tmp",
+        dir=str(target_dir),
     )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            with contextlib.suppress(OSError):
+                os.fsync(fh.fileno())
+        os.replace(tmp_path, final_path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
 
 
 def read_shards(directory: Path | str) -> tuple[list, dict[str, int]]:
@@ -245,7 +255,7 @@ def read_shards(directory: Path | str) -> tuple[list, dict[str, int]]:
                 try:
                     filtered = {k: v for k, v in item.items() if k in allowed_fields}
                     records.append(HealingRecord(**filtered))
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, AttributeError):
                     continue
         raw_stats = data.get("stats", {})
         if isinstance(raw_stats, dict):
@@ -342,37 +352,29 @@ def _resolve_config_path(raw_path: str, rootpath: Path) -> Path:
 
 
 def _resolve_settings_paths(settings: Any, base_root: Path) -> Any:
-    """将相对路径配置项按调用方工程根 `base_root` 归一为绝对路径（绝对路径原样保留）。"""
-    for section_name, field_name in _PLUGIN_PATH_FIELDS:
-        section = getattr(settings, section_name, None)
-        if section is None:
-            continue
-        raw = getattr(section, field_name, None)
-        if not raw or not str(raw).strip():
-            continue
-        stripped = str(raw).strip()
-        if stripped == ":memory:" or stripped.startswith("file:"):
-            continue
-        candidate = Path(stripped).expanduser()
-        if not candidate.is_absolute():
-            setattr(section, field_name, str((base_root / candidate).resolve()))
+    """将相对路径配置项按调用方工程根 `base_root` 归一为绝对路径（复用 config 统一护栏）。"""
+    from selfheal.config import resolve_settings_paths
+
+    resolve_settings_paths(settings, base_root=base_root)
     return settings
 
 
 def _load_plugin_settings(config: Any) -> Any:
     """惰性加载插件配置（仅在显式激活或显式请求 `selfheal_settings` 夹具时调用）。"""
-    import yaml
-
-    from selfheal.config import Settings
-
     rootpath = Path(getattr(config, "rootpath", Path.cwd())).resolve()
-    # 外部工程根 .env 自动加载（override=False 不覆盖宿主机环境变量；缺 python-dotenv 优雅跳过）
+    # 须早于首次 `import selfheal.config` 加载外部工程根 .env（override=False 不覆盖宿主机环境变量），
+    # 防止框架仓自身 .env 抢占外部工程环境变量；缺 python-dotenv 时优雅跳过。
     env_file = rootpath / ".env"
     if env_file.is_file():
         with contextlib.suppress(ImportError):
             from dotenv import load_dotenv
 
             load_dotenv(env_file, override=False)
+
+    import yaml
+
+    from selfheal.config import Settings, parse_env_bool
+
     selfheal_override, trace_override = resolve_selfheal_cli(config)
     explicit_cfg = _safe_getoption(config, "selfheal_config", None)
 
@@ -390,8 +392,14 @@ def _load_plugin_settings(config: Any) -> Any:
     else:
         local_cfg = rootpath / "config" / "settings.yaml"
         if local_cfg.exists():
-            raw = yaml.safe_load(local_cfg.read_text(encoding="utf-8")) or {}
-            settings = Settings.model_validate(raw)
+            try:
+                raw = yaml.safe_load(local_cfg.read_text(encoding="utf-8")) or {}
+                settings = Settings.model_validate(raw)
+            except Exception as exc:  # noqa: BLE001 - 宿主工程同名配置冲突转为明确 UsageError
+                raise pytest.UsageError(
+                    f"自动探测到的默认配置文件 {local_cfg} 无法按 AutoAiSelfHeal Schema 解析"
+                    f"（若这是宿主工程自有业务配置，请通过 --selfheal-config 显式指定自愈配置文件）: {exc}"
+                ) from exc
         else:
             settings = Settings()
 
@@ -402,7 +410,7 @@ def _load_plugin_settings(config: Any) -> Any:
         settings.healing.enabled = False
     if trace_override is not None:
         settings.browser.trace = trace_override
-    if os.getenv("SELFHEAL_PROBE_DISABLED"):
+    if parse_env_bool("SELFHEAL_PROBE_DISABLED", default=False):
         probe = getattr(settings.healing, "probe", None)
         if probe is not None:
             probe.enabled = False
@@ -525,6 +533,13 @@ def _selfheal_browser_manager(selfheal_settings: Any) -> Any:
         yield manager
 
 
+def _build_trace_filename(node_name: str, nodeid: str) -> str:
+    """基于用例名与完整 nodeid 的 8 位 SHA-1 哈希生成 trace 文件名，防同名用例与 xdist 碰撞。"""
+    safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", node_name)
+    digest = hashlib.sha1(nodeid.encode("utf-8")).hexdigest()[:8]
+    return f"trace-{safe}-{digest}.zip"
+
+
 @pytest.fixture
 def _selfheal_context(
     _selfheal_browser_manager: Any,
@@ -545,11 +560,12 @@ def _selfheal_context(
         yield ctx
     finally:
         if trace_started:
-            trace_dir = Path(selfheal_settings.browser.trace_dir)
-            trace_dir.mkdir(parents=True, exist_ok=True)
-            safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", request.node.name)
-            trace_path = trace_dir / f"trace-{safe}.zip"
             with contextlib.suppress(Exception):
+                trace_dir = Path(selfheal_settings.browser.trace_dir)
+                trace_dir.mkdir(parents=True, exist_ok=True)
+                trace_path = trace_dir / _build_trace_filename(
+                    request.node.name, request.node.nodeid
+                )
                 ctx.tracing.stop(path=str(trace_path))
         ctx.close()
 
@@ -565,6 +581,8 @@ _PASSTHROUGH_CHAIN_METHODS = frozenset(
         "nth",
         "locator",
         "filter",
+        "and_",
+        "or_",
         "get_by_role",
         "get_by_text",
         "get_by_label",
@@ -584,6 +602,36 @@ def _unwrap_has_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
         if key in cleaned and cleaned[key] is not None:
             cleaned[key] = getattr(cleaned[key], "native", cleaned[key])
     return cleaned
+
+
+def _prepare_role_kwargs(
+    description: Any, aria_description: Any, kwargs: dict[str, Any]
+) -> dict[str, Any]:
+    """透传 get_by_role 参数：aria_description 或 re.Pattern 按 Playwright 原生 description 透传。"""
+    pw_kwargs = dict(kwargs)
+    if aria_description is not None:
+        pw_kwargs["description"] = aria_description
+    elif isinstance(description, re.Pattern):
+        pw_kwargs["description"] = description
+    return pw_kwargs
+
+
+class _NoOpReporter:
+    """休眠态只读空 reporter（纯标准库，零 reporting 层依赖）。"""
+
+    __slots__ = ("_records", "_stats")
+
+    def __init__(self) -> None:
+        self._records: list[Any] = []
+        self._stats: dict[str, int] = {}
+
+    @property
+    def records(self) -> list[Any]:
+        return self._records
+
+    @property
+    def stats(self) -> dict[str, int]:
+        return self._stats
 
 
 class _PassthroughLocator:
@@ -606,19 +654,46 @@ class _PassthroughLocator:
         return _PassthroughLocator(res) if res is not None else res
 
     def locator(
-        self, selector: str, *, description: Any = None, fallback: Any = None, **kwargs: Any
+        self,
+        selector_or_locator: Any,
+        *,
+        description: Any = None,
+        fallback: Any = None,
+        **kwargs: Any,
     ) -> _PassthroughLocator:
-        return self._wrap_call("locator", selector, **kwargs)
+        raw_target = getattr(selector_or_locator, "native", selector_or_locator)
+        return self._wrap_call("locator", raw_target, **kwargs)
 
     def filter(
         self, *, description: Any = None, fallback: Any = None, **kwargs: Any
     ) -> _PassthroughLocator:
         return self._wrap_call("filter", **kwargs)
 
-    def get_by_role(
-        self, role: Any, *, description: Any = None, fallback: Any = None, **kwargs: Any
+    def and_(
+        self, other: Any, *, description: Any = None, fallback: Any = None
     ) -> _PassthroughLocator:
-        return self._wrap_call("get_by_role", role, **kwargs)
+        raw_other = getattr(other, "native", other)
+        return self._wrap_call("and_", raw_other)
+
+    def or_(
+        self, other: Any, *, description: Any = None, fallback: Any = None
+    ) -> _PassthroughLocator:
+        raw_other = getattr(other, "native", other)
+        return self._wrap_call("or_", raw_other)
+
+    def get_by_role(
+        self,
+        role: Any,
+        *,
+        description: Any = None,
+        aria_description: Any = None,
+        fallback: Any = None,
+        **kwargs: Any,
+    ) -> _PassthroughLocator:
+        pw_kwargs = _prepare_role_kwargs(description, aria_description, kwargs)
+        cleaned = _unwrap_has_kwargs(pw_kwargs)
+        res = object.__getattribute__(self, "_raw").get_by_role(role, **cleaned)
+        return _PassthroughLocator(res) if res is not None else res
 
     def get_by_label(
         self, text: Any, *, description: Any = None, fallback: Any = None, **kwargs: Any
@@ -635,10 +710,28 @@ class _PassthroughLocator:
     ) -> _PassthroughLocator:
         return self._wrap_call("get_by_text", text, **kwargs)
 
+    def get_by_alt_text(
+        self, text: Any, *, description: Any = None, fallback: Any = None, **kwargs: Any
+    ) -> _PassthroughLocator:
+        return self._wrap_call("get_by_alt_text", text, **kwargs)
+
+    def get_by_title(
+        self, text: Any, *, description: Any = None, fallback: Any = None, **kwargs: Any
+    ) -> _PassthroughLocator:
+        return self._wrap_call("get_by_title", text, **kwargs)
+
     def get_by_test_id(
         self, test_id: Any, *, description: Any = None, fallback: Any = None, **kwargs: Any
     ) -> _PassthroughLocator:
         return self._wrap_call("get_by_test_id", test_id, **kwargs)
+
+    def wait_until_stable(
+        self, timeout_ms: int = 10000, stable_ms: int = 300, poll_ms: int = 100
+    ) -> None:
+        """休眠态智能等待（方法体内惰性导入，守住顶层零重导入红线）。"""
+        from selfheal.engine.smart_wait import wait_until_stable
+
+        wait_until_stable(object.__getattribute__(self, "_raw"), timeout_ms, stable_ms, poll_ms)
 
     def __getattr__(self, name: str) -> Any:
         try:
@@ -653,7 +746,7 @@ class _PassthroughLocator:
 
 
 class _PassthroughFrameLocator:
-    """休眠态轻量 FrameLocator 代理：支持嵌套 frame_locator 与帧内 .native / description 透传。"""
+    """休眠态轻量 FrameLocator 代理：支持嵌套 frame_locator、first/last/nth 与帧内 .native / description 透传。"""
 
     __slots__ = ("_raw",)
 
@@ -663,6 +756,17 @@ class _PassthroughFrameLocator:
     @property
     def native(self) -> Any:
         return object.__getattribute__(self, "_raw")
+
+    @property
+    def first(self) -> _PassthroughFrameLocator:
+        return _PassthroughFrameLocator(object.__getattribute__(self, "_raw").first)
+
+    @property
+    def last(self) -> _PassthroughFrameLocator:
+        return _PassthroughFrameLocator(object.__getattribute__(self, "_raw").last)
+
+    def nth(self, index: int) -> _PassthroughFrameLocator:
+        return _PassthroughFrameLocator(object.__getattribute__(self, "_raw").nth(int(index)))
 
     def frame_locator(self, selector: str) -> _PassthroughFrameLocator:
         return _PassthroughFrameLocator(
@@ -678,14 +782,30 @@ class _PassthroughFrameLocator:
         )
 
     def locator(
-        self, selector: str, *, description: Any = None, fallback: Any = None, **kwargs: Any
+        self,
+        selector_or_locator: Any,
+        *,
+        description: Any = None,
+        fallback: Any = None,
+        **kwargs: Any,
     ) -> _PassthroughLocator:
-        return self._wrap_call("locator", selector, **kwargs)
+        raw_target = getattr(selector_or_locator, "native", selector_or_locator)
+        return self._wrap_call("locator", raw_target, **kwargs)
 
     def get_by_role(
-        self, role: Any, *, description: Any = None, fallback: Any = None, **kwargs: Any
+        self,
+        role: Any,
+        *,
+        description: Any = None,
+        aria_description: Any = None,
+        fallback: Any = None,
+        **kwargs: Any,
     ) -> _PassthroughLocator:
-        return self._wrap_call("get_by_role", role, **kwargs)
+        pw_kwargs = _prepare_role_kwargs(description, aria_description, kwargs)
+        cleaned = _unwrap_has_kwargs(pw_kwargs)
+        return _PassthroughLocator(
+            object.__getattribute__(self, "_raw").get_by_role(role, **cleaned)
+        )
 
     def get_by_label(
         self, text: Any, *, description: Any = None, fallback: Any = None, **kwargs: Any
@@ -701,6 +821,16 @@ class _PassthroughFrameLocator:
         self, text: Any, *, description: Any = None, fallback: Any = None, **kwargs: Any
     ) -> _PassthroughLocator:
         return self._wrap_call("get_by_text", text, **kwargs)
+
+    def get_by_alt_text(
+        self, text: Any, *, description: Any = None, fallback: Any = None, **kwargs: Any
+    ) -> _PassthroughLocator:
+        return self._wrap_call("get_by_alt_text", text, **kwargs)
+
+    def get_by_title(
+        self, text: Any, *, description: Any = None, fallback: Any = None, **kwargs: Any
+    ) -> _PassthroughLocator:
+        return self._wrap_call("get_by_title", text, **kwargs)
 
     def get_by_test_id(
         self, test_id: Any, *, description: Any = None, fallback: Any = None, **kwargs: Any
@@ -723,10 +853,19 @@ class _PassthroughPage:
 
     def __init__(self, raw: Any) -> None:
         object.__setattr__(self, "_raw", raw)
+        object.__setattr__(self, "_reporter", _NoOpReporter())
 
     @property
     def native(self) -> Any:
         return object.__getattribute__(self, "_raw")
+
+    @property
+    def reporter(self) -> _NoOpReporter:
+        return object.__getattribute__(self, "_reporter")
+
+    def close(self) -> None:
+        """休眠态释放自愈代理资源（no-op；绝不通过 __getattr__ 透传去关闭底层 Playwright Page）。"""
+        return None
 
     def frame_locator(self, selector: str) -> _PassthroughFrameLocator:
         return _PassthroughFrameLocator(
@@ -742,14 +881,30 @@ class _PassthroughPage:
         )
 
     def locator(
-        self, selector: str, *, description: Any = None, fallback: Any = None, **kwargs: Any
+        self,
+        selector_or_locator: Any,
+        *,
+        description: Any = None,
+        fallback: Any = None,
+        **kwargs: Any,
     ) -> _PassthroughLocator:
-        return self._wrap_call("locator", selector, **kwargs)
+        raw_target = getattr(selector_or_locator, "native", selector_or_locator)
+        return self._wrap_call("locator", raw_target, **kwargs)
 
     def get_by_role(
-        self, role: Any, *, description: Any = None, fallback: Any = None, **kwargs: Any
+        self,
+        role: Any,
+        *,
+        description: Any = None,
+        aria_description: Any = None,
+        fallback: Any = None,
+        **kwargs: Any,
     ) -> _PassthroughLocator:
-        return self._wrap_call("get_by_role", role, **kwargs)
+        pw_kwargs = _prepare_role_kwargs(description, aria_description, kwargs)
+        cleaned = _unwrap_has_kwargs(pw_kwargs)
+        return _PassthroughLocator(
+            object.__getattribute__(self, "_raw").get_by_role(role, **cleaned)
+        )
 
     def get_by_label(
         self, text: Any, *, description: Any = None, fallback: Any = None, **kwargs: Any
@@ -765,6 +920,16 @@ class _PassthroughPage:
         self, text: Any, *, description: Any = None, fallback: Any = None, **kwargs: Any
     ) -> _PassthroughLocator:
         return self._wrap_call("get_by_text", text, **kwargs)
+
+    def get_by_alt_text(
+        self, text: Any, *, description: Any = None, fallback: Any = None, **kwargs: Any
+    ) -> _PassthroughLocator:
+        return self._wrap_call("get_by_alt_text", text, **kwargs)
+
+    def get_by_title(
+        self, text: Any, *, description: Any = None, fallback: Any = None, **kwargs: Any
+    ) -> _PassthroughLocator:
+        return self._wrap_call("get_by_title", text, **kwargs)
 
     def get_by_test_id(
         self, test_id: Any, *, description: Any = None, fallback: Any = None, **kwargs: Any

@@ -22,15 +22,19 @@ from selfheal.engine.healing_locator import (
     HealingFrameLocator,
     HealingLocator,
     _capture_call_site,
+    _normalize_description,
     _safe_close,
+    _split_role_description_args,
 )
 from selfheal.engine.popup_guard import PopupGuard
 from selfheal.knowledge.base import KnowledgeBackend
 from selfheal.knowledge.factory import build_knowledge_store
 from selfheal.reporting.hooks import HealingReporter
 
-if TYPE_CHECKING:  # 仅类型检查时导入，避免运行期强依赖 playwright
+if TYPE_CHECKING:  # 仅类型检查时导入，避免运行期强依赖 playwright / embedding
     from playwright.sync_api import Page
+
+    from selfheal.llm.embedding import EmbeddingClient
 
 __all__ = ["HealingFrameLocator", "HealingPage"]
 
@@ -38,9 +42,10 @@ __all__ = ["HealingFrameLocator", "HealingPage"]
 class HealingPage:
     """带自愈能力的 Page 代理（插件层）。
 
-    扩展 `locator()` 与 5 个常用语义入口（`get_by_role` / `get_by_label` /
-    `get_by_placeholder` / `get_by_text` / `get_by_test_id`，均支持 `description` /
-    `fallback`），其余 API 全部透传。
+    扩展 `locator()` 与 7 个语义入口（`get_by_role` / `get_by_label` /
+    `get_by_placeholder` / `get_by_text` / `get_by_alt_text` / `get_by_title` /
+    `get_by_test_id`，均支持 `description` / `fallback`），提供 `.native` 逃生口对齐
+    休眠态 `_PassthroughPage.native`，其余 API 全部透传。
     POM 面向 Page 接口编写，开关自愈都能跑；enabled=False 时行为与原生 Page 一致。
 
     **能力标记**：`supports_healing_kwargs = True` 供 `BasePage` 做能力探测——
@@ -48,15 +53,16 @@ class HealingPage:
     `tests/unit/test_layering.py` 的分层护栏拦下），因此用鸭子类型标记。
 
     **自愈边界**：
-    - **会自愈**：`HealingPage.locator(...)`、5 个常用语义入口（`get_by_role` / `get_by_label` /
-      `get_by_placeholder` / `get_by_text` / `get_by_test_id`）、`frame_locator(...)`（支持嵌套
-      iframe 跨帧自愈）以及它们返回的 `HealingLocator` 上的 HEALABLE 动作与链式派生（含
-      `get_by_*` / `filter()` / `first` / `nth`）。
+    - **会自愈**：`HealingPage.locator(...)`、7 个语义入口（`get_by_role` / `get_by_label` /
+      `get_by_placeholder` / `get_by_text` / `get_by_alt_text` / `get_by_title` /
+      `get_by_test_id`）、`frame_locator(...)`（支持嵌套 iframe 跨帧自愈）以及它们返回的
+      `HealingLocator` 上的 HEALABLE 动作与链式派生（含 `get_by_*` / `filter()` / `first` / `nth`）。
     - **不自愈（原样透传原生 Page/Locator）**：`page.click(sel)` / `page.fill(sel, …)`、
-      其余 `get_by_*`、`page.expect_*` 与模块级 `expect(...)` 断言。
-    - **断言注意**：Playwright 模块级 `expect()` 只接受原生 Locator，传入 HealingLocator
-      会抛 `ValueError: Unsupported type`——断言请用 `locator(...).native`、
-      `get_by_*(...).native` 或 `page.frame_locator(...).locator(...).native`
+      `page.expect_*` 与模块级 `expect(...)` 断言。
+    - **断言注意**：Playwright 模块级 `expect()` 只接受原生 Page/Locator，传入代理对象
+      会抛 `ValueError: Unsupported type`——断言请用 `healing_page.native`、
+      `locator(...).native`、`get_by_*(...).native` 或
+      `page.frame_locator(...).locator(...).native`
       （勿将 `HealingFrameLocator.native` 直接传给 `expect()`；`BasePage.expect_text` 已内置解包）。
     """
 
@@ -73,6 +79,7 @@ class HealingPage:
         enabled_override: bool | None = None,
         trace_active: TraceActiveProvider | None = None,
         test_nodeid: str | None = None,
+        embedding: EmbeddingClient | None = None,
     ):
         self._page = page
         self._settings = settings
@@ -91,13 +98,25 @@ class HealingPage:
             try:
                 self._knowledge = knowledge or build_knowledge_store(settings)
                 self._owns_knowledge = knowledge is None
+                orch_kwargs: dict[str, Any] = {"trace_active": trace_active}
+                if embedding is not None:
+                    orch_kwargs["embedding"] = embedding
                 self._orchestrator = SelfHealOrchestrator(
-                    page, settings, self._knowledge, self._reporter, trace_active=trace_active
+                    page,
+                    settings,
+                    self._knowledge,
+                    self._reporter,
+                    **orch_kwargs,
                 )
                 self._popup_guard = PopupGuard(page, self._knowledge)
             except Exception:
                 self.close()
                 raise
+
+    @property
+    def native(self) -> Page:
+        """底层原生 Playwright Page（对齐休眠态 `_PassthroughPage.native`，供 `expect(page.native)` 使用）。"""
+        return self._page
 
     @property
     def healing_enabled(self) -> bool:
@@ -124,7 +143,7 @@ class HealingPage:
         raw: Any,
         spec: LocatorSpec,
         *,
-        description: str | None = None,
+        description: Any = None,
         fallback: str | None = None,
         defined_at: Any = None,
     ) -> HealingLocator:
@@ -135,7 +154,7 @@ class HealingPage:
             self._settings.healing,
             self._orchestrator,
             fallback=fallback,
-            description=description,
+            description=_normalize_description(description),
             enabled=self._enabled,
             popup_guard=self._popup_guard,
             spec=spec,
@@ -149,7 +168,7 @@ class HealingPage:
         value: Any,
         method_name: str,
         *,
-        description: str | None = None,
+        description: Any = None,
         fallback: str | None = None,
         options: dict[str, Any],
     ) -> HealingLocator:
@@ -166,19 +185,18 @@ class HealingPage:
 
     def locator(
         self,
-        selector: str,
+        selector_or_locator: Any,
         *,
-        description: str | None = None,
+        description: Any = None,
         fallback: str | None = None,
         **kwargs: Any,
     ) -> HealingLocator:
-        """返回自愈定位器（支持 CSS / XPath；description/fallback 在关闭时安全忽略）。
+        """返回自愈定位器（支持 CSS / XPath 与 Locator 代理对象解包 .native；description/fallback 关闭时安全忽略）。
 
-        与 `get_by_role` / `get_by_label` / `get_by_placeholder` / `get_by_text` /
-        `get_by_test_id`、`frame_locator` 同为自愈入口；`page.click`、其余 `get_by_*`
-        及 `expect` 断言原样透传不自愈，完整边界见类 docstring。
+        与 7 个 `get_by_*` 语义入口及 `frame_locator` 同为自愈入口；`page.click` 与 `expect` 断言原样透传不自愈。
         """
         defined_at = _capture_call_site()
+        raw_target = getattr(selector_or_locator, "native", selector_or_locator)
         unwrapped = dict(kwargs)
         spec_opts: dict[str, Any] = {}
         for key in ("has", "has_not"):
@@ -188,13 +206,26 @@ class HealingPage:
         for key in ("has_text", "has_not_text"):
             if key in unwrapped and unwrapped[key] is not None:
                 spec_opts[key] = unwrapped[key]
-        base_spec = LocatorSpec.from_selector(selector)
-        spec = (
-            LocatorSpec.create(base_spec.kind, base_spec.value, options=spec_opts)
-            if spec_opts
-            else base_spec
-        )
-        raw = self._page.locator(selector, **unwrapped)
+        if isinstance(selector_or_locator, str):
+            base_spec = LocatorSpec.from_selector(selector_or_locator)
+            spec = (
+                LocatorSpec.create(base_spec.kind, base_spec.value, options=spec_opts)
+                if spec_opts
+                else base_spec
+            )
+        elif isinstance(selector_or_locator, HealingLocator):
+            base_spec = (
+                selector_or_locator._spec
+                if selector_or_locator._spec is not None
+                else LocatorSpec.from_selector(selector_or_locator._selector)
+            )
+            merged_opts = {**base_spec.options, **spec_opts, "has": "*"}
+            spec = LocatorSpec.create(
+                base_spec.kind, base_spec.value, options=merged_opts, chain=base_spec.chain
+            )
+        else:
+            spec = LocatorSpec.create("css", "*", options={**spec_opts, "has": "*"})
+        raw = self._page.locator(raw_target, **unwrapped)
         return self._wrap_locator(
             raw,
             spec,
@@ -225,25 +256,29 @@ class HealingPage:
         self,
         role: Any,
         *,
-        description: str | None = None,
+        description: Any = None,
+        aria_description: Any = None,
         fallback: str | None = None,
         **kwargs: Any,
     ) -> HealingLocator:
-        """按 ARIA 角色返回自愈定位器（自然支持 .native 解包）。"""
+        """按 ARIA 角色返回自愈定位器（支持 aria_description 透传原生 description 及 re.Pattern 区分）。"""
+        desc_override, pw_kwargs = _split_role_description_args(
+            description, aria_description, kwargs
+        )
         return self._wrap_semantic(
             "role",
             role,
             "get_by_role",
-            description=description,
+            description=desc_override,
             fallback=fallback,
-            options=kwargs,
+            options=pw_kwargs,
         )
 
     def get_by_label(
         self,
         text: Any,
         *,
-        description: str | None = None,
+        description: Any = None,
         fallback: str | None = None,
         **kwargs: Any,
     ) -> HealingLocator:
@@ -261,7 +296,7 @@ class HealingPage:
         self,
         text: Any,
         *,
-        description: str | None = None,
+        description: Any = None,
         fallback: str | None = None,
         **kwargs: Any,
     ) -> HealingLocator:
@@ -279,7 +314,7 @@ class HealingPage:
         self,
         text: Any,
         *,
-        description: str | None = None,
+        description: Any = None,
         fallback: str | None = None,
         **kwargs: Any,
     ) -> HealingLocator:
@@ -293,11 +328,47 @@ class HealingPage:
             options=kwargs,
         )
 
+    def get_by_alt_text(
+        self,
+        text: Any,
+        *,
+        description: Any = None,
+        fallback: str | None = None,
+        **kwargs: Any,
+    ) -> HealingLocator:
+        """按图片 alt 文本返回自愈定位器（自然支持 .native 解包）。"""
+        return self._wrap_semantic(
+            "alt_text",
+            text,
+            "get_by_alt_text",
+            description=description,
+            fallback=fallback,
+            options=kwargs,
+        )
+
+    def get_by_title(
+        self,
+        text: Any,
+        *,
+        description: Any = None,
+        fallback: str | None = None,
+        **kwargs: Any,
+    ) -> HealingLocator:
+        """按 title 属性返回自愈定位器（自然支持 .native 解包）。"""
+        return self._wrap_semantic(
+            "title",
+            text,
+            "get_by_title",
+            description=description,
+            fallback=fallback,
+            options=kwargs,
+        )
+
     def get_by_test_id(
         self,
         test_id: Any,
         *,
-        description: str | None = None,
+        description: Any = None,
         fallback: str | None = None,
         **kwargs: Any,
     ) -> HealingLocator:
