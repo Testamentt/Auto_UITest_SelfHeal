@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import re
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -33,6 +34,13 @@ BEFORE_MAX_HEIGHT = 1600
 
 AFTER_MAX_BYTES = 25_000
 AFTER_MAX_WIDTH = 960
+AFTER_MAX_HEIGHT = 960
+
+# 合理总像素上限防解压炸弹（兼顾 4K 高分长页与内存安全）
+MAX_IMAGE_PIXELS = 25_000_000
+
+# evidence_id 安全白名单（防路径穿越与非法文件名字符）
+_EVIDENCE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 # 缺 Pillow（或编码失败）降级写原始 PNG 时的单图体积上限保护（防超大长图爆盘）
 RAW_FALLBACK_MAX_BYTES = 5 * 1024 * 1024
@@ -78,8 +86,14 @@ def detect_image_format(data: bytes | None) -> tuple[str, str] | None:
     return None
 
 
-def normalize_report_path(path: str | Path | None) -> str | None:
-    """把位于仓库内的路径归一化为相对 PROJECT_ROOT 的 POSIX 路径，仓外保持绝对 POSIX 路径。"""
+def normalize_report_path(
+    path: str | Path | None,
+    base_dir: str | Path | None = None,
+) -> str | None:
+    """把位于基准目录内的路径归一化为相对 POSIX 路径，目录外保持绝对 POSIX 路径。
+
+    ``base_dir`` 省略时默认使用 ``PROJECT_ROOT``（向后兼容既有调用点）。
+    """
     if not path:
         return None
     raw = str(path).strip()
@@ -87,12 +101,29 @@ def normalize_report_path(path: str | Path | None) -> str | None:
         return None
     try:
         resolved = Path(raw).resolve()
-        root = PROJECT_ROOT.resolve()
+        root = Path(base_dir).resolve() if base_dir is not None else PROJECT_ROOT.resolve()
         if resolved.is_relative_to(root):
             return resolved.relative_to(root).as_posix()
         return resolved.as_posix()
     except Exception:  # noqa: BLE001 - 非法路径保持原 POSIX 归一串
         return raw.replace("\\", "/")
+
+
+def _build_evidence_target(out_dir: Path, evidence_id: str, suffix: str) -> Path | None:
+    """校验 evidence_id 与目标路径归属，杜绝目录穿越与非法文件名。"""
+    if (
+        not isinstance(evidence_id, str)
+        or not _EVIDENCE_ID_RE.fullmatch(evidence_id)
+        or evidence_id in (".", "..")
+    ):
+        logger.warning("非法 evidence_id %r，已拒绝取证落盘", evidence_id)
+        return None
+    resolved_dir = out_dir.resolve()
+    target = (resolved_dir / f"{evidence_id}-{suffix}").resolve()
+    if not target.is_relative_to(resolved_dir):
+        logger.warning("取证目标路径越界（%s 不在 %s 内），已拒绝落盘", target, resolved_dir)
+        return None
+    return target
 
 
 def _atomic_write_bytes(target: Path, data: bytes) -> None:
@@ -126,13 +157,13 @@ def _load_pillow():
 
 
 def _to_rgb(img, image_cls):
-    """把 RGBA / 调色板透明图贴白底转为 RGB，避免 WebP/JPEG 透明区变黑。"""
+    """把 RGBA / 调色板透明图贴白底转为 RGB，及时释放中间图像句柄。"""
     if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
-        rgba = img.convert("RGBA")
-        bg = image_cls.new("RGB", rgba.size, (255, 255, 255))
-        bg.paste(rgba, mask=rgba.split()[3])
-        return bg
-    return img.convert("RGB") if img.mode != "RGB" else img
+        with img.convert("RGBA") as rgba, rgba.getchannel("A") as alpha:
+            bg = image_cls.new("RGB", rgba.size, (255, 255, 255))
+            bg.paste(rgba, mask=alpha)
+            return bg
+    return img.convert("RGB") if img.mode != "RGB" else img.copy()
 
 
 def _encode_compressed(
@@ -149,10 +180,10 @@ def _encode_compressed(
     ext = "webp"
     best_data: bytes | None = None
     # 试探当前 Pillow 构建是否支持 WebP；不支持则切 JPEG
-    probe = BytesIO()
     try:
-        source.save(probe, format="WEBP", quality=quality_ladder[0], method=4)
-        first_data = probe.getvalue()
+        with BytesIO() as probe:
+            source.save(probe, format="WEBP", quality=quality_ladder[0], method=4)
+            first_data = probe.getvalue()
         if len(first_data) <= max_bytes:
             return first_data, ext
         best_data = first_data
@@ -164,47 +195,51 @@ def _encode_compressed(
             logger.warning("当前 Pillow 构建不支持 WebP 编码，取证截图已降级为 JPEG")
 
     for scale in scale_ladder:
-        target = source
-        if scale != 1.0:
-            size = (max(1, int(source.width * scale)), max(1, int(source.height * scale)))
-            target = source.resize(size)
-        for quality in quality_ladder:
-            if fmt == "WEBP" and scale == 1.0 and quality == quality_ladder[0]:
-                continue  # 探测阶段已以相同参数编码并计入 best_data，避免重复编码
-            buf = BytesIO()
-            save_kwargs = {"quality": quality}
-            if fmt == "WEBP":
-                save_kwargs["method"] = 4
-            else:
-                save_kwargs["optimize"] = True
-            target.save(buf, format=fmt, **save_kwargs)
-            data = buf.getvalue()
-            if best_data is None or len(data) < len(best_data):
-                best_data = data
-            if len(data) <= max_bytes:
-                return data, ext
-    assert best_data is not None
+        with contextlib.ExitStack() as stack:
+            target = source
+            if scale != 1.0:
+                size = (max(1, int(source.width * scale)), max(1, int(source.height * scale)))
+                target = stack.enter_context(source.resize(size))
+            for quality in quality_ladder:
+                if fmt == "WEBP" and scale == 1.0 and quality == quality_ladder[0]:
+                    continue  # 探测阶段已以相同参数编码并计入 best_data，避免重复编码
+                save_kwargs = {"quality": quality}
+                if fmt == "WEBP":
+                    save_kwargs["method"] = 4
+                else:
+                    save_kwargs["optimize"] = True
+                with BytesIO() as buf:
+                    target.save(buf, format=fmt, **save_kwargs)
+                    data = buf.getvalue()
+                if best_data is None or len(data) < len(best_data):
+                    best_data = data
+                if len(data) <= max_bytes:
+                    return data, ext
+    if best_data is None:
+        raise RuntimeError("取证图压缩未产出有效字节数据")
     return best_data, ext
 
 
 def _draw_highlight_box(img, draw_mod, clip: ElementClip) -> None:
     """在 After 局部图上离屏绘制双描边高亮框（自动适配任意 HiDPI/DPR，零字体依赖）。"""
-    if clip.clip_width <= 0 or clip.clip_height <= 0 or img.width <= 0 or img.height <= 0:
+    if clip.clip_width <= 0 or clip.clip_height <= 0 or img.width < 2 or img.height < 2:
         return
     sx = img.width / clip.clip_width
     sy = img.height / clip.clip_height
 
-    x1 = max(0, min(img.width - 1, int(round(clip.box_x * sx))))
-    y1 = max(0, min(img.height - 1, int(round(clip.box_y * sy))))
-    x2 = max(x1 + 1, min(img.width - 1, int(round((clip.box_x + clip.box_width) * sx))))
-    y2 = max(y1 + 1, min(img.height - 1, int(round((clip.box_y + clip.box_height) * sy))))
+    max_x = img.width - 1
+    max_y = img.height - 1
+    x1 = max(0, min(max_x - 1, int(round(clip.box_x * sx))))
+    y1 = max(0, min(max_y - 1, int(round(clip.box_y * sy))))
+    x2 = max(x1 + 1, min(max_x, int(round((clip.box_x + clip.box_width) * sx))))
+    y2 = max(y1 + 1, min(max_y, int(round((clip.box_y + clip.box_height) * sy))))
 
     draw = draw_mod.Draw(img)
     # 1px 白色外描边（防深色背景红框不显眼）
     ox1 = max(0, x1 - 1)
     oy1 = max(0, y1 - 1)
-    ox2 = min(img.width - 1, x2 + 1)
-    oy2 = min(img.height - 1, y2 + 1)
+    ox2 = min(max_x, x2 + 1)
+    oy2 = min(max_y, y2 + 1)
     draw.rectangle([ox1, oy1, ox2, oy2], outline=_HIGHLIGHT_OUTER_COLOR, width=1)
     # 3px 醒目红框
     draw.rectangle([x1, y1, x2, y2], outline=_HIGHLIGHT_INNER_COLOR, width=3)
@@ -228,6 +263,22 @@ def _write_raw_fallback(target: Path, raw_bytes: bytes, label: str) -> str | Non
         return None
 
 
+def _check_pixel_limit(img, label: str) -> bool:
+    """检查总像素数是否超过上限，超限时记告警并返回 False（防解压炸弹）。"""
+    pixels = int(img.width) * int(img.height)
+    if pixels > MAX_IMAGE_PIXELS:
+        logger.warning(
+            "%s 取证图总像素 %d（%dx%d）超过安全上限 %d，已拒绝落盘",
+            label,
+            pixels,
+            img.width,
+            img.height,
+            MAX_IMAGE_PIXELS,
+        )
+        return False
+    return True
+
+
 def save_before_evidence(
     raw_bytes: bytes | None,
     evidence_dir: str | Path,
@@ -243,38 +294,48 @@ def save_before_evidence(
         return None
     orig_ext, _ = fmt_info
     out_dir = Path(evidence_dir)
+    fallback_target = _build_evidence_target(out_dir, evidence_id, f"before.{orig_ext}")
+    if fallback_target is None:
+        return None
 
     pil = _load_pillow()
     if pil is None:
-        return _write_raw_fallback(
-            out_dir / f"{evidence_id}-before.{orig_ext}", raw_bytes, "Before"
-        )
+        return _write_raw_fallback(fallback_target, raw_bytes, "Before")
 
     image_cls, _ = pil
+    bomb_err = getattr(image_cls, "DecompressionBombError", ())
     try:
-        with image_cls.open(BytesIO(raw_bytes)) as img:
-            rgb = _to_rgb(img, image_cls)
-            # 长页面防糊：仅按 max_width 等比缩放，绝不因高度大把宽度压成细长条；
-            # 若缩放后高度仍超过 max_height，则裁剪顶部视口区域保持可读清晰度。
-            if rgb.width > max_width:
-                ratio = max_width / float(rgb.width)
-                rgb = rgb.resize((max_width, max(1, int(round(rgb.height * ratio)))))
-            if rgb.height > max_height:
-                rgb = rgb.crop((0, 0, rgb.width, max_height))
-            encoded, ext = _encode_compressed(
-                rgb,
-                max_bytes=max_bytes,
-                quality_ladder=_BEFORE_QUALITY_LADDER,
-                scale_ladder=_BEFORE_SCALE_LADDER,
-            )
-        target = out_dir / f"{evidence_id}-before.{ext}"
+        with BytesIO(raw_bytes) as bio, image_cls.open(bio) as img:
+            if not _check_pixel_limit(img, "Before"):
+                return None
+            with contextlib.ExitStack() as stack:
+                rgb = stack.enter_context(_to_rgb(img, image_cls))
+                # 长页面防糊：仅按 max_width 等比缩放，绝不因高度大把宽度压成细长条；
+                # 若缩放后高度仍超过 max_height，则裁剪顶部视口区域保持可读清晰度。
+                if rgb.width > max_width:
+                    ratio = max_width / float(rgb.width)
+                    rgb = stack.enter_context(
+                        rgb.resize((max_width, max(1, int(round(rgb.height * ratio)))))
+                    )
+                if rgb.height > max_height:
+                    rgb = stack.enter_context(rgb.crop((0, 0, rgb.width, max_height)))
+                encoded, ext = _encode_compressed(
+                    rgb,
+                    max_bytes=max_bytes,
+                    quality_ladder=_BEFORE_QUALITY_LADDER,
+                    scale_ladder=_BEFORE_SCALE_LADDER,
+                )
+        target = _build_evidence_target(out_dir, evidence_id, f"before.{ext}")
+        if target is None:
+            return None
         _atomic_write_bytes(target, encoded)
         return normalize_report_path(target)
+    except bomb_err:
+        logger.warning("Before 取证图触发 Pillow 解压炸弹保护，已拒绝落盘", exc_info=True)
+        return None
     except Exception:  # noqa: BLE001 - Pillow 异常退回原始合法字节或返回 None
         logger.warning("Before 取证图压缩失败，尝试原图降级落盘", exc_info=True)
-        return _write_raw_fallback(
-            out_dir / f"{evidence_id}-before.{orig_ext}", raw_bytes, "Before"
-        )
+        return _write_raw_fallback(fallback_target, raw_bytes, "Before")
 
 
 def save_after_evidence(
@@ -284,8 +345,9 @@ def save_after_evidence(
     *,
     max_bytes: int = AFTER_MAX_BYTES,
     max_width: int = AFTER_MAX_WIDTH,
+    max_height: int = AFTER_MAX_HEIGHT,
 ) -> str | None:
-    """将动作前干净局部图经 Pillow 离屏画框 + WebP 压缩落盘为 After 取证图。"""
+    """将动作前干净局部图经 Pillow 离屏画框 + 高度保护裁剪 + WebP 压缩落盘为 After 取证图。"""
     if clip is None:
         return None
     fmt_info = detect_image_format(clip.image_bytes)
@@ -293,36 +355,58 @@ def save_after_evidence(
         return None
     orig_ext, _ = fmt_info
     out_dir = Path(evidence_dir)
+    fallback_target = _build_evidence_target(out_dir, evidence_id, f"after.{orig_ext}")
+    if fallback_target is None:
+        return None
 
     pil = _load_pillow()
     if pil is None:
-        return _write_raw_fallback(
-            out_dir / f"{evidence_id}-after.{orig_ext}", clip.image_bytes, "After"
-        )
+        return _write_raw_fallback(fallback_target, clip.image_bytes, "After")
 
     image_cls, draw_mod = pil
+    bomb_err = getattr(image_cls, "DecompressionBombError", ())
     try:
-        with image_cls.open(BytesIO(clip.image_bytes)) as img:
-            rgb = _to_rgb(img, image_cls)
-            # 先在原始（或 DPR 原生）像素坐标系上精确画框，再按需缩放压缩，避免坐标误差
-            _draw_highlight_box(rgb, draw_mod, clip)
-            if rgb.width > max_width:
-                ratio = max_width / float(rgb.width)
-                rgb = rgb.resize((max_width, max(1, int(round(rgb.height * ratio)))))
-            encoded, ext = _encode_compressed(
-                rgb,
-                max_bytes=max_bytes,
-                quality_ladder=_AFTER_QUALITY_LADDER,
-                scale_ladder=_AFTER_SCALE_LADDER,
-            )
-        target = out_dir / f"{evidence_id}-after.{ext}"
+        with BytesIO(clip.image_bytes) as bio, image_cls.open(bio) as img:
+            if not _check_pixel_limit(img, "After"):
+                return None
+            # 预先计算高亮框垂直中心比例（缩放前后保持不变），用于超长局部图锚点裁剪
+            if clip.clip_height > 0:
+                center_ratio = max(
+                    0.0,
+                    min(1.0, (clip.box_y + clip.box_height / 2.0) / float(clip.clip_height)),
+                )
+            else:
+                center_ratio = 0.5
+            with contextlib.ExitStack() as stack:
+                rgb = stack.enter_context(_to_rgb(img, image_cls))
+                # 先在原始（或 DPR 原生）像素坐标系上精确画框，再按需缩放与锚点裁剪，避免坐标误差
+                _draw_highlight_box(rgb, draw_mod, clip)
+                if rgb.width > max_width:
+                    ratio = max_width / float(rgb.width)
+                    rgb = stack.enter_context(
+                        rgb.resize((max_width, max(1, int(round(rgb.height * ratio)))))
+                    )
+                if max_height > 0 and rgb.height > max_height:
+                    center_y = int(round(rgb.height * center_ratio))
+                    top = max(0, min(rgb.height - max_height, center_y - max_height // 2))
+                    rgb = stack.enter_context(rgb.crop((0, top, rgb.width, top + max_height)))
+                encoded, ext = _encode_compressed(
+                    rgb,
+                    max_bytes=max_bytes,
+                    quality_ladder=_AFTER_QUALITY_LADDER,
+                    scale_ladder=_AFTER_SCALE_LADDER,
+                )
+        target = _build_evidence_target(out_dir, evidence_id, f"after.{ext}")
+        if target is None:
+            return None
         _atomic_write_bytes(target, encoded)
         return normalize_report_path(target)
+    except bomb_err:
+        logger.warning("After 取证图触发 Pillow 解压炸弹保护，已拒绝落盘", exc_info=True)
+        return None
     except Exception:  # noqa: BLE001 - 画框/压缩失败降级原图落盘
         logger.warning("After 取证图离屏画框或压缩失败，尝试原图降级落盘", exc_info=True)
-        return _write_raw_fallback(
-            out_dir / f"{evidence_id}-after.{orig_ext}", clip.image_bytes, "After"
-        )
+        return _write_raw_fallback(fallback_target, clip.image_bytes, "After")
 
 
 def persist_evidence(

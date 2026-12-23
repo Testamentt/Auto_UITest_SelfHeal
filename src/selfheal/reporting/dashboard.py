@@ -22,15 +22,18 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import html
 import json
 import math
 import os
+import re
 import shlex
 import sys
 from dataclasses import fields
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from selfheal.config import PROJECT_ROOT
 from selfheal.contracts import CallSite
@@ -46,6 +49,8 @@ TABLE_COLSPAN = 9
 EMBED_MAX_TOTAL_BYTES = 2_000_000
 
 _RECORD_FIELD_NAMES = frozenset(f.name for f in fields(HealingRecord))
+_SCHEME_PREFIX_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
+_WINDOWS_DRIVE_RE = re.compile(r"^[a-zA-Z]:[\\/]")
 
 
 def _safe_number(value: Any, default: float = 0.0) -> float:
@@ -63,15 +68,16 @@ def _safe_count(value: Any) -> int:
 
 
 def _resolve_image_file(raw_path: str, base_dir: Path) -> Path:
-    """把记录中的图片路径解析为磁盘路径（相对路径优先基于 base_dir 解析）。"""
+    """把记录中的图片路径解析为磁盘路径（统一 resolve 归一化防 `..` 穿越）。"""
     candidate = Path(raw_path)
     if candidate.is_absolute():
-        return candidate
+        return candidate.resolve()
     return (base_dir / candidate).resolve()
 
 
 def _is_within_allowed_roots(resolved: Path, base_dir: Path, html_dir: Path | None) -> bool:
     """路径穿越防线：仅允许读取位于 base_dir 或 html_dir 内的文件。"""
+    resolved = resolved.resolve()
     roots = [base_dir.resolve()]
     if html_dir is not None:
         roots.append(html_dir.resolve())
@@ -88,21 +94,37 @@ def _format_image_src(
 ) -> tuple[str | None, str | None]:
     """生成 `<img src>` 或返回降级占位原因 → ``(src, fallback_note)``。
 
+    - 入口拦截 `//`、`\\\\`、控制字符与非法协议前缀（如 `javascript:`、`data:`、`http:` 等），
+      仅放行本地相对路径或合法 Windows 盘符绝对路径（`C:\\...` / `C:/...`）；
     - ``embed_images=False``：优先输出相对 ``html_dir`` 的 POSIX 外链路径；
       Windows 跨盘符（如 C: 与 E:）下 ``os.path.relpath`` 会抛 ``ValueError``，
       自动回退 ``resolved.as_uri()``（跨机器/跨盘符分享推荐开启 ``--embed-images``）。
-    - ``embed_images=True``：严格校验路径位于允许根目录内且魔术字节为合法图片，并受
-      ``EMBED_MAX_TOTAL_BYTES`` 累计体积预算约束；越界、非图片、缺失或超预算时降级展示占位文案。
+    - ``embed_images=True``：严格校验路径位于允许根目录内，先按 ``stat().st_size`` 预判
+      ``EMBED_MAX_TOTAL_BYTES`` 预算（超限直接跳过不读盘），再校魔术字节后内联。
     """
     if not raw_path or not str(raw_path).strip():
         return None, None
     cleaned = str(raw_path).strip()
+    if any(ord(ch) < 32 for ch in cleaned):
+        return None, "图片路径含非法控制字符，已拒绝加载"
+    if cleaned.startswith(("//", "\\\\")):
+        return None, f"非法网络/UNC 图片路径，已拒绝加载（{cleaned}）"
+    if _SCHEME_PREFIX_RE.match(cleaned) and not _WINDOWS_DRIVE_RE.match(cleaned):
+        return None, f"非法图片协议前缀，已拒绝加载（{cleaned}）"
+
     resolved = _resolve_image_file(cleaned, base_dir)
     if embed_images:
         if not _is_within_allowed_roots(resolved, base_dir, html_dir):
             return None, f"图片路径越界，已拒绝内联（{cleaned}）"
         if not resolved.is_file():
             return None, f"图片文件不可用（{cleaned}）"
+        try:
+            st_size = resolved.stat().st_size
+        except OSError:
+            return None, f"图片读取失败（{cleaned}）"
+        est_b64_len = 4 * ((st_size + 2) // 3)
+        if embed_budget is not None and embed_budget[0] + est_b64_len > EMBED_MAX_TOTAL_BYTES:
+            return None, f"超过单文件内联体积上限（2MB），已跳过内联（{cleaned}）"
         try:
             data = resolved.read_bytes()
         except OSError:
@@ -212,8 +234,8 @@ def _render_detail_row(
         embed_budget=embed_budget,
     )
 
-    if rec.trace_path:
-        raw_trace = str(rec.trace_path).strip()
+    raw_trace = str(rec.trace_path).strip() if rec.trace_path is not None else ""
+    if raw_trace:
         cmd = f"playwright show-trace {shlex.quote(raw_trace)}"
         esc_cmd = html.escape(cmd, quote=True)
         trace_html = (
@@ -253,15 +275,15 @@ def _render_metrics(metrics: MetricsSnapshot) -> str:
     rate = metrics.success_rate
     strategy_items = (
         "".join(
-            f"<li>{html.escape(k)}：{v} 次</li>"
-            for k, v in sorted(metrics.strategy_distribution.items())
+            f"<li>{html.escape(str(k), quote=True)}：{v} 次</li>"
+            for k, v in sorted(metrics.strategy_distribution.items(), key=lambda kv: str(kv[0]))
         )
         or "<li>（无）</li>"
     )
     rootcause_items = (
         "".join(
-            f"<li>{html.escape(k)}：{v} 次</li>"
-            for k, v in sorted(metrics.root_cause_distribution.items())
+            f"<li>{html.escape(str(k), quote=True)}：{v} 次</li>"
+            for k, v in sorted(metrics.root_cause_distribution.items(), key=lambda kv: str(kv[0]))
         )
         or "<li>（无）</li>"
     )
@@ -311,11 +333,12 @@ def render_dashboard(
     resolved_html_dir = Path(html_dir).resolve() if html_dir is not None else None
     metrics = compute_metrics(records)
     embed_budget = [0] if embed_images else None
+    kind_counts = {"all": len(records), "verified": 0, "transient": 0, "failed": 0, "escalated": 0}
     rows: list[str] = []
     for idx, rec in enumerate(records):
-        # 口径对齐：未成功（豁免 / dry_run / on_uncertain=fail）既非真自愈也非 flaky，
-        # 只有成功的记录才按 verified 区分"真自愈 vs flaky 侥幸通过"。
-        if rec.escalate:
+        # 口径与 metrics.py 严格对齐：只有未成功且 escalate=True 才计入需人工；
+        # 仅成功记录按 verified 区分"真自愈 vs flaky 侥幸通过"。
+        if not rec.success and rec.escalate:
             kind = "🚫 需人工（达轮次上限）"
             kind_key = "escalated"
         elif not rec.success:
@@ -327,6 +350,7 @@ def render_dashboard(
         else:
             kind = "⚠️ flaky"
             kind_key = "transient"
+        kind_counts[kind_key] += 1
         orig = html.escape(str(rec.original_selector or ""), quote=True)
         new_sel = html.escape(str(rec.new_selector or ""), quote=True)
         strategy = html.escape(str(rec.strategy or ""), quote=True)
@@ -335,14 +359,21 @@ def render_dashboard(
         round_no = max(1, _safe_count(rec.round))
         status_label = "成功" if rec.success else "失败"
         status_icon = "✅" if rec.success else "❌"
-        has_media = bool(rec.before_image or rec.after_image or rec.trace_path)
-        badge = "🖼️" if (rec.before_image or rec.after_image) else ("🎞️" if rec.trace_path else "⋯")
+        has_img = bool(
+            (rec.before_image and str(rec.before_image).strip())
+            or (rec.after_image and str(rec.after_image).strip())
+        )
+        has_trace = bool(rec.trace_path and str(rec.trace_path).strip())
+        has_media = has_img or has_trace
+        badge = "🖼️" if has_img else ("🎞️" if has_trace else "⋯")
         toggle_title = "展开取证与源码归因" if has_media else "展开源码归因"
         # 汇总行保持严格单行，守住外部/单测按行匹配契约；详情抽屉另起一行。
         rows.append(
-            f'<tr data-kind="{kind_key}" data-row-id="{idx}">'
+            f'<tr data-kind="{kind_key}" data-row-id="{idx}" '
+            f'data-conf="{conf:.6f}" data-round="{round_no}" data-strategy="{strategy}">'
             f'<td class="col-toggle"><button type="button" class="toggle-btn" '
-            f'data-toggle="{idx}" aria-expanded="false" title="{toggle_title}">▸ {badge}</button></td>'
+            f'data-toggle="{idx}" aria-expanded="false" title="{toggle_title}">'
+            f'<span class="arrow">▸</span> {badge}</button></td>'
             f'<td><code class="sel" title="点击复制">{orig}</code></td>'
             f'<td><code class="sel" title="点击复制">{new_sel}</code></td>'
             f"<td>{strategy}</td>"
@@ -369,11 +400,16 @@ def render_dashboard(
     return f"""<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>自愈看板</title>
 <style>
-  :root {{ --border: #d9dde3; --bg: #ffffff; --surface: #f6f8fa; --text: #1f2328; --muted: #59636e; --accent: #0969da; }}
+  :root {{ --border: #d9dde3; --bg: #ffffff; --surface: #f6f8fa; --hover: #f9fbfd; --text: #1f2328; --muted: #59636e; --accent: #0969da; --toast-bg: #1f2328; --toast-fg: #ffffff; }}
+  @media (prefers-color-scheme: dark) {{
+    :root:not([data-theme="light"]) {{ --border: #30363d; --bg: #0d1117; --surface: #161b22; --hover: #1c2128; --text: #e6edf3; --muted: #8b949e; --accent: #58a6ff; --toast-bg: #30363d; --toast-fg: #f0f6fc; }}
+  }}
+  :root[data-theme="dark"] {{ --border: #30363d; --bg: #0d1117; --surface: #161b22; --hover: #1c2128; --text: #e6edf3; --muted: #8b949e; --accent: #58a6ff; --toast-bg: #30363d; --toast-fg: #f0f6fc; }}
   * {{ box-sizing: border-box; }}
   body {{ font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; margin: 24px; color: var(--text); background: var(--bg); line-height: 1.5; }}
   main {{ max-width: 1360px; margin: 0 auto; }}
-  h1 {{ font-size: 22px; margin: 0 0 16px; }}
+  .header-bar {{ display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }}
+  h1 {{ font-size: 22px; margin: 0; }}
   h2 {{ font-size: 17px; margin: 20px 0 10px; }}
   .metrics {{ display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 16px; }}
   .card {{ border: 1px solid var(--border); border-radius: 8px; padding: 12px 20px; text-align: center; min-width: 132px; background: var(--bg); }}
@@ -383,19 +419,24 @@ def render_dashboard(
   .panel {{ border: 1px solid var(--border); border-radius: 8px; padding: 12px 18px; min-width: 240px; flex: 1 1 280px; background: var(--surface); }}
   .dist h3 {{ font-size: 14px; margin: 0 0 6px; }}
   .dist ul {{ margin: 0; padding-left: 18px; font-size: 13px; }}
-  .toolbar {{ display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 10px; }}
-  .toolbar input {{ flex: 1 1 260px; max-width: 420px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px; font-size: 13px; }}
+  .toolbar {{ display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; margin-bottom: 10px; }}
+  .toolbar input {{ flex: 1 1 240px; max-width: 400px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px; font-size: 13px; background: var(--bg); color: var(--text); }}
   .filters {{ display: flex; flex-wrap: wrap; gap: 6px; }}
-  .filter-btn {{ border: 1px solid var(--border); background: var(--bg); border-radius: 6px; padding: 5px 10px; font-size: 12px; cursor: pointer; }}
+  .filter-btn, .tool-btn {{ border: 1px solid var(--border); background: var(--bg); color: var(--text); border-radius: 6px; padding: 5px 10px; font-size: 12px; cursor: pointer; }}
+  .filter-btn:hover, .tool-btn:hover {{ border-color: var(--accent); color: var(--accent); }}
   .filter-btn.active {{ background: var(--accent); color: #fff; border-color: var(--accent); }}
   .count-note {{ font-size: 12px; color: var(--muted); margin-left: auto; }}
   .table-wrap {{ overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; }}
   table {{ border-collapse: collapse; width: 100%; min-width: 820px; }}
   th, td {{ border-bottom: 1px solid var(--border); padding: 8px 10px; text-align: left; font-size: 13px; vertical-align: top; }}
   th {{ background: var(--surface); font-weight: 600; white-space: nowrap; }}
-  tbody tr[data-kind]:hover {{ background: #f9fbfd; }}
+  th.sortable {{ cursor: pointer; user-select: none; }}
+  th.sortable:hover {{ color: var(--accent); }}
+  .sort-ind {{ font-size: 11px; color: var(--muted); margin-left: 2px; }}
+  th[aria-sort="ascending"] .sort-ind, th[aria-sort="descending"] .sort-ind {{ color: var(--accent); }}
+  tbody tr[data-kind]:hover {{ background: var(--hover); }}
   .col-toggle {{ width: 64px; white-space: nowrap; }}
-  .toggle-btn {{ border: 1px solid var(--border); background: var(--bg); border-radius: 4px; padding: 2px 6px; font-size: 12px; cursor: pointer; }}
+  .toggle-btn {{ border: 1px solid var(--border); background: var(--bg); color: var(--text); border-radius: 4px; padding: 2px 6px; font-size: 12px; cursor: pointer; }}
   .toggle-btn[aria-expanded="true"] {{ background: var(--surface); border-color: var(--accent); color: var(--accent); }}
   .detail-row td {{ background: var(--surface); padding: 12px 16px; }}
   .detail-box {{ display: flex; flex-direction: column; gap: 10px; }}
@@ -405,63 +446,130 @@ def render_dashboard(
   .ev-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; }}
   .ev-card {{ border: 1px solid var(--border); border-radius: 6px; background: var(--bg); padding: 8px; display: flex; flex-direction: column; gap: 6px; }}
   .ev-head {{ font-size: 12px; font-weight: 600; color: var(--text); }}
-  .ev-img {{ max-width: 100%; max-height: 280px; object-fit: contain; border: 1px solid var(--border); border-radius: 4px; cursor: zoom-in; background: #fafbfc; }}
+  .ev-img {{ max-width: 100%; max-height: 280px; object-fit: contain; border: 1px solid var(--border); border-radius: 4px; cursor: zoom-in; background: var(--surface); }}
   .ev-empty {{ font-size: 12px; color: var(--muted); padding: 18px 10px; text-align: center; background: var(--surface); border-radius: 4px; }}
   .trace-bar {{ display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px; padding-top: 4px; border-top: 1px dashed var(--border); }}
   .trace-bar.muted {{ color: var(--muted); }}
-  .trace-cmd {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--bg); border: 1px solid var(--border); padding: 2px 6px; border-radius: 4px; overflow-wrap: anywhere; }}
-  .copy-cmd-btn {{ border: 1px solid var(--border); background: var(--bg); border-radius: 4px; padding: 3px 8px; font-size: 12px; cursor: pointer; }}
+  .trace-cmd {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--bg); color: var(--text); border: 1px solid var(--border); padding: 2px 6px; border-radius: 4px; overflow-wrap: anywhere; }}
+  .copy-cmd-btn {{ border: 1px solid var(--border); background: var(--bg); color: var(--text); border-radius: 4px; padding: 3px 8px; font-size: 12px; cursor: pointer; }}
   .copy-cmd-btn:hover {{ border-color: var(--accent); color: var(--accent); }}
   code.sel {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; background: var(--surface); padding: 2px 5px; border-radius: 4px; overflow-wrap: anywhere; word-break: break-word; cursor: pointer; display: inline-block; max-width: 320px; }}
-  dialog.lightbox {{ border: none; border-radius: 8px; padding: 10px; max-width: 92vw; max-height: 92vh; background: var(--bg); box-shadow: 0 12px 36px rgba(0, 0, 0, 0.3); }}
-  dialog.lightbox::backdrop {{ background: rgba(0, 0, 0, 0.55); }}
-  dialog.lightbox img {{ max-width: 88vw; max-height: 82vh; display: block; }}
-  .toast {{ position: fixed; right: 20px; bottom: 20px; background: #1f2328; color: #fff; padding: 6px 12px; border-radius: 6px; font-size: 12px; opacity: 0; transition: opacity 0.2s; pointer-events: none; }}
+  dialog.lightbox {{ border: none; border-radius: 8px; padding: 0; max-width: 92vw; max-height: 92vh; background: var(--bg); color: var(--text); box-shadow: 0 12px 36px rgba(0, 0, 0, 0.35); }}
+  dialog.lightbox::backdrop {{ background: rgba(0, 0, 0, 0.6); }}
+  .lightbox-inner {{ padding: 10px 12px 12px; display: flex; flex-direction: column; gap: 8px; }}
+  .lightbox-bar {{ display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 13px; }}
+  .lightbox-close {{ border: 1px solid var(--border); background: var(--surface); color: var(--text); border-radius: 4px; padding: 3px 10px; font-size: 12px; cursor: pointer; }}
+  .lightbox-close:hover {{ border-color: var(--accent); color: var(--accent); }}
+  dialog.lightbox img {{ max-width: 88vw; max-height: 80vh; display: block; object-fit: contain; }}
+  .toast {{ position: fixed; right: 20px; bottom: 20px; background: var(--toast-bg); color: var(--toast-fg); padding: 6px 12px; border-radius: 6px; font-size: 12px; opacity: 0; transition: opacity 0.2s; pointer-events: none; }}
   .toast.show {{ opacity: 0.92; }}
 </style></head>
 <body>
 <main>
-<h1>AI 自愈看板（指标 + 视觉取证审计）</h1>
+<div class="header-bar">
+  <h1>AI 自愈看板（指标 + 视觉取证审计）</h1>
+  <button type="button" id="theme-toggle-btn" class="tool-btn" aria-label="切换暗色模式">切换暗色</button>
+</div>
 {_render_metrics(metrics)}
 {cost_html}
 <h2>自愈审计明细</h2>
 <div class="toolbar">
-  <input id="search-input" type="search" placeholder="搜索原定位器 / 新定位器 / 策略 / 根因…" aria-label="搜索自愈审计明细">
+  <input id="search-input" type="search" placeholder="按 / 聚焦，搜索定位器 / 策略 / 根因 / 用例 / 定义点…" aria-label="搜索自愈审计明细">
   <div class="filters" role="group" aria-label="按类型筛选">
-    <button type="button" class="filter-btn active" data-filter="all">全部</button>
-    <button type="button" class="filter-btn" data-filter="verified">真自愈</button>
-    <button type="button" class="filter-btn" data-filter="transient">flaky</button>
-    <button type="button" class="filter-btn" data-filter="failed">未成功</button>
-    <button type="button" class="filter-btn" data-filter="escalated">需人工</button>
+    <button type="button" class="filter-btn active" data-filter="all">全部 ({kind_counts["all"]})</button>
+    <button type="button" class="filter-btn" data-filter="verified">真自愈 ({kind_counts["verified"]})</button>
+    <button type="button" class="filter-btn" data-filter="transient">flaky ({kind_counts["transient"]})</button>
+    <button type="button" class="filter-btn" data-filter="failed">未成功 ({kind_counts["failed"]})</button>
+    <button type="button" class="filter-btn" data-filter="escalated">需人工 ({kind_counts["escalated"]})</button>
   </div>
+  <button type="button" id="toggle-all-btn" class="tool-btn" data-expanded-all="false">全部展开</button>
   <span id="row-count" class="count-note">显示 {total_rows} / {total_rows} 条</span>
 </div>
 <div class="table-wrap">
 <table>
-<thead><tr><th scope="col" class="col-toggle">取证</th><th scope="col">原定位器</th><th scope="col">新定位器</th><th scope="col">策略</th><th scope="col">置信度</th><th scope="col">根因</th><th scope="col">轮次</th><th scope="col">类型</th><th scope="col">结果</th></tr></thead>
+<thead><tr><th scope="col" class="col-toggle">取证</th><th scope="col">原定位器</th><th scope="col">新定位器</th><th scope="col" class="sortable" data-sort="strategy" aria-sort="none" tabindex="0">策略 <span class="sort-ind">⇅</span></th><th scope="col" class="sortable" data-sort="conf" aria-sort="none" tabindex="0">置信度 <span class="sort-ind">⇅</span></th><th scope="col">根因</th><th scope="col" class="sortable" data-sort="round" aria-sort="none" tabindex="0">轮次 <span class="sort-ind">⇅</span></th><th scope="col">类型</th><th scope="col">结果</th></tr></thead>
 <tbody id="audit-body">
 {body}
 </tbody></table>
 </div>
 </main>
-<dialog id="img-lightbox" class="lightbox"><img id="lightbox-img" alt="取证大图"></dialog>
+<dialog id="img-lightbox" class="lightbox" aria-label="取证大图预览"><div class="lightbox-inner"><div class="lightbox-bar"><span id="lightbox-caption">取证大图</span><button type="button" id="lightbox-close" class="lightbox-close" aria-label="关闭大图">✕ 关闭</button></div><img id="lightbox-img" alt="取证大图"></div></dialog>
 <div id="copy-toast" class="toast" role="status" aria-live="polite"></div>
 <script type="text/javascript">
 (function () {{
+  var tbody = document.getElementById("audit-body");
   var search = document.getElementById("search-input");
   var buttons = document.querySelectorAll(".filter-btn");
-  var rows = Array.prototype.slice.call(document.querySelectorAll("#audit-body tr[data-kind]"));
+  var toggleAllBtn = document.getElementById("toggle-all-btn");
+  var themeBtn = document.getElementById("theme-toggle-btn");
+  var sortHeaders = document.querySelectorAll("th.sortable");
   var counter = document.getElementById("row-count");
   var toast = document.getElementById("copy-toast");
   var dialog = document.getElementById("img-lightbox");
   var dialogImg = document.getElementById("lightbox-img");
+  var dialogCaption = document.getElementById("lightbox-caption");
+  var dialogClose = document.getElementById("lightbox-close");
   var currentFilter = "all";
+  var toastTimer = null;
+  var filterTimer = null;
+  var sortState = {{ key: null, dir: 0 }};
+
+  // 初始化一次性构建内存索引（主行 + 对应详情抽屉文本，后续过滤与排序零 querySelector）
+  var detailById = Object.create(null);
+  document.querySelectorAll("#audit-body tr.detail-row").forEach(function (dtr) {{
+    var did = dtr.getAttribute("data-detail-for");
+    if (did !== null) detailById[did] = dtr;
+  }});
+  var rowItems = [];
+  var itemById = Object.create(null);
+  document.querySelectorAll("#audit-body tr[data-kind]").forEach(function (tr, i) {{
+    var rid = tr.getAttribute("data-row-id");
+    var detail = rid !== null ? (detailById[rid] || null) : null;
+    var btn = tr.querySelector(".toggle-btn");
+    var arrow = btn ? btn.querySelector(".arrow") : null;
+    var item = {{
+      id: rid,
+      tr: tr,
+      detail: detail,
+      btn: btn,
+      arrow: arrow,
+      kind: tr.getAttribute("data-kind") || "",
+      text: ((tr.textContent || "") + " " + (detail ? (detail.textContent || "") : "")).toLowerCase(),
+      conf: parseFloat(tr.getAttribute("data-conf") || "0") || 0,
+      round: parseInt(tr.getAttribute("data-round") || "1", 10) || 1,
+      strategy: (tr.getAttribute("data-strategy") || "").toLowerCase(),
+      origIdx: i
+    }};
+    rowItems.push(item);
+    if (rid !== null) itemById[rid] = item;
+  }});
+
+  function setRowExpanded(item, expanded) {{
+    if (!item || !item.detail) return;
+    item.detail.hidden = !expanded;
+    if (item.btn) item.btn.setAttribute("aria-expanded", expanded ? "true" : "false");
+    if (item.arrow) item.arrow.textContent = expanded ? "▾" : "▸";
+  }}
+
+  function syncToggleAllLabel() {{
+    if (!toggleAllBtn) return;
+    var visible = rowItems.filter(function (it) {{ return it.tr.style.display !== "none" && it.detail; }});
+    var allOpen = visible.length > 0 && visible.every(function (it) {{ return !it.detail.hidden; }});
+    toggleAllBtn.setAttribute("data-expanded-all", allOpen ? "true" : "false");
+    toggleAllBtn.textContent = allOpen ? "全部收起" : "全部展开";
+  }}
+
   function showToast(msg) {{
     if (!toast) return;
     toast.textContent = msg;
     toast.classList.add("show");
-    setTimeout(function () {{ toast.classList.remove("show"); }}, 1500);
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () {{
+      toast.classList.remove("show");
+      toastTimer = null;
+    }}, 1500);
   }}
+
   function copyText(text, label) {{
     function fallbackCopy() {{
       try {{
@@ -487,26 +595,92 @@ def render_dashboard(
       fallbackCopy();
     }}
   }}
+
   function applyFilters() {{
     var kw = (search && search.value || "").trim().toLowerCase();
     var shown = 0;
-    rows.forEach(function (tr) {{
-      var kindOk = currentFilter === "all" || tr.getAttribute("data-kind") === currentFilter;
-      var textOk = !kw || tr.textContent.toLowerCase().indexOf(kw) !== -1;
+    for (var i = 0; i < rowItems.length; i++) {{
+      var item = rowItems[i];
+      var kindOk = currentFilter === "all" || item.kind === currentFilter;
+      var textOk = !kw || item.text.indexOf(kw) !== -1;
       var vis = kindOk && textOk;
-      tr.style.display = vis ? "" : "none";
-      var rowId = tr.getAttribute("data-row-id");
-      var detail = rowId ? document.querySelector('tr[data-detail-for="' + rowId + '"]') : null;
-      if (detail && !vis) {{
-        detail.hidden = true;
-        var btn = tr.querySelector(".toggle-btn");
-        if (btn) btn.setAttribute("aria-expanded", "false");
-      }}
+      item.tr.style.display = vis ? "" : "none";
+      if (!vis) setRowExpanded(item, false);
       if (vis) shown += 1;
-    }});
-    if (counter) counter.textContent = "显示 " + shown + " / " + rows.length + " 条";
+    }}
+    if (counter) counter.textContent = "显示 " + shown + " / " + rowItems.length + " 条";
+    syncToggleAllLabel();
   }}
-  if (search) search.addEventListener("input", applyFilters);
+
+  function applySort(key) {{
+    if (!tbody || rowItems.length < 2) return;
+    if (sortState.key === key) {{
+      sortState.dir = sortState.dir === 1 ? -1 : (sortState.dir === -1 ? 0 : 1);
+    }} else {{
+      sortState.key = key;
+      sortState.dir = key === "strategy" ? 1 : -1;
+    }}
+    if (sortState.dir === 0) sortState.key = null;
+    rowItems.sort(function (a, b) {{
+      if (!sortState.key) return a.origIdx - b.origIdx;
+      var cmp = 0;
+      if (sortState.key === "strategy") {{
+        cmp = a.strategy < b.strategy ? -1 : (a.strategy > b.strategy ? 1 : 0);
+      }} else {{
+        cmp = a[sortState.key] - b[sortState.key];
+      }}
+      return cmp !== 0 ? cmp * sortState.dir : a.origIdx - b.origIdx;
+    }});
+    var frag = document.createDocumentFragment();
+    for (var i = 0; i < rowItems.length; i++) {{
+      frag.appendChild(rowItems[i].tr);
+      if (rowItems[i].detail) frag.appendChild(rowItems[i].detail);
+    }}
+    tbody.appendChild(frag);
+    sortHeaders.forEach(function (th) {{
+      var k = th.getAttribute("data-sort");
+      var ind = th.querySelector(".sort-ind");
+      if (k === sortState.key) {{
+        th.setAttribute("aria-sort", sortState.dir === 1 ? "ascending" : "descending");
+        if (ind) ind.textContent = sortState.dir === 1 ? "▲" : "▼";
+      }} else {{
+        th.setAttribute("aria-sort", "none");
+        if (ind) ind.textContent = "⇅";
+      }}
+    }});
+  }}
+
+  function isDarkNow() {{
+    var attr = document.documentElement.getAttribute("data-theme");
+    if (attr === "dark") return true;
+    if (attr === "light") return false;
+    return !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+  }}
+
+  function syncThemeButton() {{
+    if (!themeBtn) return;
+    themeBtn.textContent = isDarkNow() ? "切换亮色" : "切换暗色";
+  }}
+  syncThemeButton();
+
+  if (themeBtn) {{
+    themeBtn.addEventListener("click", function () {{
+      var next = isDarkNow() ? "light" : "dark";
+      document.documentElement.setAttribute("data-theme", next);
+      syncThemeButton();
+    }});
+  }}
+
+  if (search) {{
+    search.addEventListener("input", function () {{
+      if (filterTimer) clearTimeout(filterTimer);
+      filterTimer = setTimeout(function () {{
+        filterTimer = null;
+        applyFilters();
+      }}, 120);
+    }});
+  }}
+
   buttons.forEach(function (btn) {{
     btn.addEventListener("click", function () {{
       currentFilter = btn.getAttribute("data-filter") || "all";
@@ -514,16 +688,50 @@ def render_dashboard(
       applyFilters();
     }});
   }});
+
+  if (toggleAllBtn) {{
+    toggleAllBtn.addEventListener("click", function () {{
+      var expand = toggleAllBtn.getAttribute("data-expanded-all") !== "true";
+      for (var i = 0; i < rowItems.length; i++) {{
+        var item = rowItems[i];
+        if (item.tr.style.display !== "none") setRowExpanded(item, expand);
+      }}
+      syncToggleAllLabel();
+    }});
+  }}
+
+  sortHeaders.forEach(function (th) {{
+    function trigger() {{ applySort(th.getAttribute("data-sort")); }}
+    th.addEventListener("click", trigger);
+    th.addEventListener("keydown", function (ev) {{
+      if (ev.key === "Enter" || ev.key === " ") {{
+        ev.preventDefault();
+        trigger();
+      }}
+    }});
+  }});
+
+  document.addEventListener("keydown", function (ev) {{
+    if (ev.key !== "/" || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    var active = document.activeElement;
+    var tag = active ? active.tagName : "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (active && active.isContentEditable)) return;
+    if (search) {{
+      ev.preventDefault();
+      search.focus();
+      search.select();
+    }}
+  }});
+
   document.addEventListener("click", function (ev) {{
     var target = ev.target;
     var toggle = target && target.closest ? target.closest(".toggle-btn") : null;
     if (toggle) {{
       var idx = toggle.getAttribute("data-toggle");
-      var detail = document.querySelector('tr[data-detail-for="' + idx + '"]');
-      if (detail) {{
-        var open = detail.hidden;
-        detail.hidden = !open;
-        toggle.setAttribute("aria-expanded", open ? "true" : "false");
+      var item = idx !== null ? itemById[idx] : null;
+      if (item && item.detail) {{
+        setRowExpanded(item, item.detail.hidden);
+        syncToggleAllLabel();
       }}
       return;
     }}
@@ -537,6 +745,7 @@ def render_dashboard(
     if (img && dialog && dialogImg && dialog.showModal) {{
       dialogImg.src = img.src;
       dialogImg.alt = img.alt || "取证大图";
+      if (dialogCaption) dialogCaption.textContent = img.alt || "取证大图";
       dialog.showModal();
       return;
     }}
@@ -545,8 +754,14 @@ def render_dashboard(
       copyText(code.textContent, "已复制定位器：");
     }}
   }});
+
+  if (dialogClose && dialog) {{
+    dialogClose.addEventListener("click", function () {{ dialog.close(); }});
+  }}
   if (dialog) {{
-    dialog.addEventListener("click", function () {{ dialog.close(); }});
+    dialog.addEventListener("click", function (ev) {{
+      if (ev.target === dialog) dialog.close();
+    }});
   }}
 }})();
 </script>
@@ -562,7 +777,7 @@ def write_dashboard(
     embed_images: bool = False,
     base_dir: str | Path | None = None,
 ) -> Path:
-    """把看板写入文件并返回路径（默认相对路径外链，`embed_images=True` 输出单文件版）。"""
+    """把看板原子写入文件并返回路径（默认相对路径外链，`embed_images=True` 输出单文件版）。"""
     path = Path(out_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     html_text = render_dashboard(
@@ -572,19 +787,31 @@ def write_dashboard(
         base_dir=base_dir,
         html_dir=path.resolve().parent,
     )
-    path.write_text(html_text, encoding="utf-8")
+    tmp = path.parent / f".tmp-{os.getpid()}-{uuid4().hex[:8]}-{path.name}"
+    try:
+        tmp.write_text(html_text, encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        if tmp.exists():
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+        raise
     return path
 
 
 def _load_records_payload(path: str | Path) -> tuple[list[HealingRecord], dict | None]:
     raw = json.loads(Path(path).read_text(encoding="utf-8"))
-    items = raw.get("records", []) if isinstance(raw, dict) else []
+    raw_records = raw.get("records") if isinstance(raw, dict) else None
+    items = raw_records if isinstance(raw_records, list) else []
     records: list[HealingRecord] = []
     for item in items:
         if not isinstance(item, dict):
             continue
         filtered = {k: v for k, v in item.items() if k in _RECORD_FIELD_NAMES}
-        records.append(HealingRecord(**filtered))
+        try:
+            records.append(HealingRecord(**filtered))
+        except (TypeError, ValueError):
+            continue
     cost = raw.get("cost") if isinstance(raw, dict) and isinstance(raw.get("cost"), dict) else None
     return records, cost
 
@@ -592,6 +819,8 @@ def _load_records_payload(path: str | Path) -> tuple[list[HealingRecord], dict |
 def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description="从 healing-records.json 导出自愈取证看板 HTML")
     parser.add_argument(
         "--records",
@@ -619,7 +848,11 @@ def main(argv: list[str] | None = None) -> int:
     if not records_path.exists():
         print(f"找不到自愈记录文件：{records_path}", file=sys.stderr)
         return 1
-    records, cost = _load_records_payload(records_path)
+    try:
+        records, cost = _load_records_payload(records_path)
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        print(f"自愈记录文件解析失败（{records_path}）：{exc}", file=sys.stderr)
+        return 1
     base_dir = args.base_dir
     if base_dir is None:
         resolved_rec = records_path.resolve()

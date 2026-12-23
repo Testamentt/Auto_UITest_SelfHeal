@@ -100,6 +100,11 @@ def apply_dynamic_labels(node: Any) -> bool:
     return True
 
 
+def _escape_properties_value(value: Any) -> str:
+    """转义 Java .properties 值中的反斜杠与换行符，防破坏属性文件结构。"""
+    return str(value).replace("\\", "\\\\").replace("\r", "\\r").replace("\n", "\\n")
+
+
 def write_environment(
     results_dir: str | os.PathLike | None,
     settings: Settings,
@@ -112,7 +117,7 @@ def write_environment(
     既有 results 目录，晚写不丢。
 
     trace_enabled：`Browser.Trace` 应记录**实际生效值**，而实际生效值由
-    `tests/conftest.py` 的 `context` fixture 决定（CLI `--trace-healing/--no-trace-healing`
+    `tests/conftest.py` 的 `context` fixture 决定（CLI `--selfheal-trace/--selfheal-no-trace`
     优先于 `settings.browser.trace`）。**调用方应传实际生效值**（如 pytest_sessionfinish
     里的 trace 决策），不传（None）则回落到配置值 `settings.browser.trace`（兼容既有调用点）。
     """
@@ -122,17 +127,18 @@ def write_environment(
     try:
         directory = Path(results_dir)
         directory.mkdir(parents=True, exist_ok=True)
-        lines = [
-            f"Python={sys.version.split()[0]}",
-            f"Platform={platform.platform()}",
-            f"Browser.Channel={settings.browser.channel}",
-            f"Browser.Trace={effective_trace}",
-            f"Healing.Enabled={settings.healing.enabled}",
-            f"Healing.ConfidenceThreshold={settings.healing.confidence_threshold}",
-            f"Healing.EarlyAcceptThreshold={settings.healing.early_accept_threshold}",
-            f"CI={'true' if os.getenv('CI') else 'false'}",
-            f"Git.Commit={os.getenv('GITHUB_SHA', 'local')}",
+        entries = [
+            ("Python", sys.version.split()[0]),
+            ("Platform", platform.platform()),
+            ("Browser.Channel", settings.browser.channel),
+            ("Browser.Trace", effective_trace),
+            ("Healing.Enabled", settings.healing.enabled),
+            ("Healing.ConfidenceThreshold", settings.healing.confidence_threshold),
+            ("Healing.EarlyAcceptThreshold", settings.healing.early_accept_threshold),
+            ("CI", "true" if os.getenv("CI") else "false"),
+            ("Git.Commit", os.getenv("GITHUB_SHA", "local")),
         ]
+        lines = [f"{key}={_escape_properties_value(val)}" for key, val in entries]
         (directory / "environment.properties").write_text("\n".join(lines) + "\n", encoding="utf-8")
         return True
     except Exception:  # noqa: BLE001 - 环境页失败不影响测试
@@ -147,7 +153,7 @@ def attach_json(payload: dict, name: str = "附件") -> bool:
         return False
     try:
         allure.attach(
-            json.dumps(payload, ensure_ascii=False, indent=2),
+            json.dumps(payload, ensure_ascii=False, indent=2, default=str),
             name=name,
             attachment_type=allure.attachment_type.JSON,
         )
@@ -180,7 +186,7 @@ def attach_file(path: str | os.PathLike, name: str, type_name: AttachmentTypeNam
             path,
         )
         return False
-    if not _HAS_ALLURE or not os.path.exists(path):
+    if not _HAS_ALLURE or not os.path.isfile(path):
         return False
     attachment_type = (
         getattr(allure.attachment_type, type_name, None)
