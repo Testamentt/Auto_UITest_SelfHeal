@@ -176,6 +176,8 @@ def stratified_kfold_indices(
 def fit_temperature(raw: np.ndarray, labels: np.ndarray) -> float:
     """1 参数凸 Temperature Scaling：最小化 log(T) ∈ [-3, 3] 上的 NLL（网格粗搜 + 黄金分割）。"""
     logits = _logit_vec(raw)
+    if logits.size == 0 or np.allclose(logits, 0.0, atol=1e-9):
+        return 1.0
     y = np.asarray(labels, dtype=np.float64)
 
     def _loss(log_t: float) -> float:
@@ -186,6 +188,8 @@ def fit_temperature(raw: np.ndarray, labels: np.ndarray) -> float:
 
     grid = np.linspace(-3.0, 3.0, 61)
     losses = [_loss(float(g)) for g in grid]
+    if any(not np.isfinite(v) for v in losses) or (max(losses) - min(losses) < 1e-12):
+        return 1.0
     best_idx = int(np.argmin(losses))
     left = float(grid[max(0, best_idx - 1)])
     right = float(grid[min(len(grid) - 1, best_idx + 1)])
@@ -288,42 +292,46 @@ def fit_isotonic(raw: np.ndarray, labels: np.ndarray) -> tuple[list[float], list
     xs = x[order]
     ys = y[order]
 
-    # 步骤 1：合并相同 x 的样本为加权块 [sum_x, sum_y, weight]
+    # 步骤 1：合并相同 x 的样本为加权块 [x_min, x_max, sum_y, weight]
     merged: list[list[float]] = []
     for xi, yi in zip(xs, ys, strict=False):
-        if merged and abs(float(xi) - (merged[-1][0] / merged[-1][2])) <= 1e-12:
-            merged[-1][0] += float(xi)
-            merged[-1][1] += float(yi)
-            merged[-1][2] += 1.0
+        fxi = float(xi)
+        fyi = float(yi)
+        if merged and abs(fxi - merged[-1][1]) <= 1e-12:
+            merged[-1][1] = max(merged[-1][1], fxi)
+            merged[-1][2] += fyi
+            merged[-1][3] += 1.0
         else:
-            merged.append([float(xi), float(yi), 1.0])
+            merged.append([fxi, fxi, fyi, 1.0])
 
-    # 步骤 2：栈式 PAVA（Pool Adjacent Violators Algorithm）保证 y 单调非降
+    # 步骤 2：栈式 PAVA（Pool Adjacent Violators Algorithm）保证 y 单调非降，同时保留块端点 [x_min, x_max]
     stack: list[list[float]] = []
     for blk in merged:
         stack.append(blk)
         while len(stack) >= 2:
-            prev_mean = stack[-2][1] / stack[-2][2]
-            curr_mean = stack[-1][1] / stack[-1][2]
+            prev_mean = stack[-2][2] / stack[-2][3]
+            curr_mean = stack[-1][2] / stack[-1][3]
             if prev_mean > curr_mean:
                 top = stack.pop()
-                stack[-1][0] += top[0]
-                stack[-1][1] += top[1]
+                stack[-1][1] = max(stack[-1][1], top[1])
                 stack[-1][2] += top[2]
+                stack[-1][3] += top[3]
             else:
                 break
 
-    # 步骤 3：构造严格递增的 (iso_x, iso_y) 拐点表（经舍入去重与单点平直兜底）
+    # 步骤 3：输出每个 PAVA 块的端点 (x_min, mean_y) 与 (x_max, mean_y)，保持阶梯块内常数不扭曲
     knots: list[tuple[float, float]] = []
-    for sum_x, sum_y, weight in stack:
-        kx = round(sum_x / weight, 6)
+    for x_min, x_max, sum_y, weight in stack:
         ky = round(min(max(sum_y / weight, 0.0), 1.0), 6)
-        if knots and kx <= knots[-1][0]:
-            # 舍入后极端碰撞时合并取保守均值，确保严格递增
-            px, py = knots[-1]
-            knots[-1] = (px, round(0.5 * (py + ky), 6))
-        else:
-            knots.append((kx, ky))
+        pts = [round(x_min, 6)]
+        if round(x_max, 6) > pts[0]:
+            pts.append(round(x_max, 6))
+        for kx in pts:
+            if knots and kx <= knots[-1][0]:
+                px, py = knots[-1]
+                knots[-1] = (px, max(py, ky))
+            else:
+                knots.append((kx, max(ky, knots[-1][1] if knots else 0.0)))
 
     if len(knots) < 2:
         const_y = knots[0][1] if knots else float(np.mean(y))
@@ -343,25 +351,30 @@ def apply_isotonic(raw: np.ndarray, iso_x: Sequence[float], iso_y: Sequence[floa
 
 def _eval_cv_identity(
     raw: np.ndarray, labels: np.ndarray, splits: list[tuple[np.ndarray, np.ndarray]]
-) -> list[float]:
-    return [compute_ece(raw[val], labels[val]) for _tr, val in splits]
+) -> tuple[list[float], float]:
+    eces = [compute_ece(raw[val], labels[val]) for _tr, val in splits]
+    nll = float(np.mean([compute_nll(raw[val], labels[val]) for _tr, val in splits]))
+    return eces, nll
 
 
 def _eval_cv_temperature(
     raw: np.ndarray, labels: np.ndarray, splits: list[tuple[np.ndarray, np.ndarray]]
-) -> list[float]:
+) -> tuple[list[float], float]:
     fold_eces: list[float] = []
+    fold_nlls: list[float] = []
     for tr, val in splits:
         t = fit_temperature(raw[tr], labels[tr])
         preds = apply_temperature(raw[val], t)
         fold_eces.append(compute_ece(preds, labels[val]))
-    return fold_eces
+        fold_nlls.append(compute_nll(preds, labels[val]))
+    return fold_eces, float(np.mean(fold_nlls))
 
 
 def _eval_cv_platt(
     raw: np.ndarray, labels: np.ndarray, splits: list[tuple[np.ndarray, np.ndarray]]
-) -> list[float] | None:
+) -> tuple[list[float], float] | None:
     fold_eces: list[float] = []
+    fold_nlls: list[float] = []
     for tr, val in splits:
         params = fit_platt(raw[tr], labels[tr])
         if params is None:
@@ -369,18 +382,21 @@ def _eval_cv_platt(
         a, b = params
         preds = apply_platt(raw[val], a, b)
         fold_eces.append(compute_ece(preds, labels[val]))
-    return fold_eces
+        fold_nlls.append(compute_nll(preds, labels[val]))
+    return fold_eces, float(np.mean(fold_nlls))
 
 
 def _eval_cv_isotonic(
     raw: np.ndarray, labels: np.ndarray, splits: list[tuple[np.ndarray, np.ndarray]]
-) -> list[float]:
+) -> tuple[list[float], float]:
     fold_eces: list[float] = []
+    fold_nlls: list[float] = []
     for tr, val in splits:
         ix, iy = fit_isotonic(raw[tr], labels[tr])
         preds = apply_isotonic(raw[val], ix, iy)
         fold_eces.append(compute_ece(preds, labels[val]))
-    return fold_eces
+        fold_nlls.append(compute_nll(preds, labels[val]))
+    return fold_eces, float(np.mean(fold_nlls))
 
 
 def _max_fold_degradation(cand_folds: Sequence[float], base_folds: Sequence[float]) -> float:
@@ -392,14 +408,27 @@ def calibrate_bucket(
     embedding_version: str,
     raw_scores: Sequence[float],
     labels: Sequence[bool | int],
+    *,
+    identity_max_ece: float = 0.05,
 ) -> BucketCalibrationResult:
-    """对单个分桶执行三档防过拟合校准与 5-Fold CV 门控裁决。"""
+    """对单个分桶执行三档防过拟合校准与 5-Fold CV 门控裁决（自动剔除非有限值，identity 须过绝对 ECE 门槛）。"""
     emb_ver = (
         (embedding_version or "").strip() if calibration_key in VECTOR_CALIBRATION_KEYS else ""
     )
     bkey = calibration_bucket_key(calibration_key, emb_ver) or calibration_key
-    raw = np.clip(np.asarray(raw_scores, dtype=np.float64), 0.0, 1.0)
-    y = np.asarray([1 if bool(v) else 0 for v in labels], dtype=np.int64)
+    filtered_scores: list[float] = []
+    filtered_labels: list[int] = []
+    for s, lbl in zip(raw_scores, labels, strict=False):
+        try:
+            fs = float(s)
+        except (TypeError, ValueError):
+            continue
+        if not np.isfinite(fs):
+            continue
+        filtered_scores.append(fs)
+        filtered_labels.append(1 if bool(lbl) else 0)
+    raw = np.clip(np.asarray(filtered_scores, dtype=np.float64), 0.0, 1.0)
+    y = np.asarray(filtered_labels, dtype=np.int64)
     n = int(len(y))
     pos = int(np.sum(y == 1))
     neg = int(n - pos)
@@ -454,13 +483,15 @@ def calibrate_bucket(
             reason="insufficient_minority_class",
         )
 
-    id_folds = _eval_cv_identity(raw, y, splits)
+    id_folds, id_cv_nll = _eval_cv_identity(raw, y, splits)
     id_cv_ece = float(np.mean(id_folds))
-    temp_folds = _eval_cv_temperature(raw, y, splits)
+    temp_folds, temp_cv_nll = _eval_cv_temperature(raw, y, splits)
     temp_cv_ece = float(np.mean(temp_folds))
     temp_gain = id_cv_ece - temp_cv_ece
     temp_max_deg = _max_fold_degradation(temp_folds, id_folds)
-    temp_ok = temp_gain >= 0.0 and temp_max_deg <= MAX_FOLD_ECE_DEGRADATION
+    # 必须对 identity 有实质性改善（> 1e-6）才算 temperature 胜出；
+    # 零增益（如全 0.5 退化 T=1.0）应回落 identity 分支，由绝对 ECE 门槛把关。
+    temp_ok = temp_gain > 1e-6 and temp_max_deg <= MAX_FOLD_ECE_DEGRADATION
 
     # 档位 2（50–199）：仅允许单参数凸 Temperature Scaling
     if n < TIER3_MIN_SAMPLES:
@@ -483,6 +514,8 @@ def calibrate_bucket(
                 max_fold_ece_degradation=round(temp_max_deg, 6),
                 temperature=t_full,
             )
+        # identity 胜出 CV 时不无条件标 calibrated：仅当绝对质量达标（id_cv_ece <= identity_max_ece）才认证
+        id_verified = id_cv_ece <= identity_max_ece
         return BucketCalibrationResult(
             bucket_key=bkey,
             calibration_key=calibration_key,
@@ -491,9 +524,11 @@ def calibrate_bucket(
             pos_count=pos,
             neg_count=neg,
             tier=tier,
-            status="uncalibrated",
+            status="calibrated" if id_verified else "uncalibrated",
             method="identity",
-            reason="tier2_temperature_cv_guard_failed",
+            reason="tier2_identity_verified"
+            if id_verified
+            else "tier2_temperature_cv_guard_failed",
             baseline_cv_ece=round(id_cv_ece, 6),
             selected_cv_ece=round(id_cv_ece, 6),
             cv_ece_gain=0.0,
@@ -505,28 +540,41 @@ def calibrate_bucket(
         base_method = "temperature"
         base_folds = temp_folds
         base_cv_ece = temp_cv_ece
+        base_cv_nll = temp_cv_nll
     else:
         base_method = "identity"
         base_folds = id_folds
         base_cv_ece = id_cv_ece
+        base_cv_nll = id_cv_nll
 
     qualified: list[tuple[float, int, str, float, float]] = []
 
-    platt_folds = _eval_cv_platt(raw, y, splits)
-    platt_full = fit_platt(raw, y) if platt_folds is not None else None
-    if platt_folds is not None and platt_full is not None:
+    platt_eval = _eval_cv_platt(raw, y, splits)
+    platt_full = fit_platt(raw, y) if platt_eval is not None else None
+    if platt_eval is not None and platt_full is not None:
+        platt_folds, platt_cv_nll = platt_eval
         platt_cv_ece = float(np.mean(platt_folds))
         platt_gain = base_cv_ece - platt_cv_ece
         platt_deg = _max_fold_degradation(platt_folds, base_folds)
-        if platt_gain >= CV_ECE_MIN_GAIN and platt_deg <= MAX_FOLD_ECE_DEGRADATION:
+        if (
+            platt_gain >= CV_ECE_MIN_GAIN
+            and platt_deg <= MAX_FOLD_ECE_DEGRADATION
+            and platt_cv_nll <= base_cv_nll
+        ):
             # 优先级 0（同分时 Platt 优先于 Isotonic，方差更低）
             qualified.append((platt_cv_ece, 0, "platt", platt_gain, platt_deg))
 
-    iso_folds = _eval_cv_isotonic(raw, y, splits)
+    iso_folds, iso_cv_nll = _eval_cv_isotonic(raw, y, splits)
     iso_cv_ece = float(np.mean(iso_folds))
     iso_gain = base_cv_ece - iso_cv_ece
     iso_deg = _max_fold_degradation(iso_folds, base_folds)
-    if iso_gain >= CV_ECE_MIN_GAIN and iso_deg <= MAX_FOLD_ECE_DEGRADATION:
+    # 除 ECE 收益与折间退化护栏外，叠加严格正则评分规则（CV NLL 不劣化）防止 Isotonic
+    # 在已良好校准的连续分布上借台阶分箱过拟合。
+    if (
+        iso_gain >= CV_ECE_MIN_GAIN
+        and iso_deg <= MAX_FOLD_ECE_DEGRADATION
+        and iso_cv_nll <= base_cv_nll
+    ):
         qualified.append((iso_cv_ece, 1, "isotonic", iso_gain, iso_deg))
 
     if qualified:
@@ -592,6 +640,7 @@ def calibrate_bucket(
             temperature=t_full,
         )
 
+    id_verified = id_cv_ece <= identity_max_ece
     return BucketCalibrationResult(
         bucket_key=bkey,
         calibration_key=calibration_key,
@@ -600,9 +649,9 @@ def calibrate_bucket(
         pos_count=pos,
         neg_count=neg,
         tier=tier,
-        status="uncalibrated",
+        status="calibrated" if id_verified else "uncalibrated",
         method="identity",
-        reason="tier3_cv_guard_fallback_identity",
+        reason="tier3_identity_verified" if id_verified else "tier3_cv_guard_fallback_identity",
         baseline_cv_ece=round(id_cv_ece, 6),
         selected_cv_ece=round(id_cv_ece, 6),
         cv_ece_gain=0.0,
@@ -625,6 +674,8 @@ def load_labeled_rows(path: Path) -> list[dict[str, Any]]:
 
 def calibrate_dataset(
     rows: Sequence[Mapping[str, Any]],
+    *,
+    identity_max_ece: float = 0.05,
 ) -> tuple[list[BucketCalibrationResult], dict[str, int]]:
     """按 `(calibration_key, embedding_version)` 聚合已标注样本并运行三档校准。"""
     grouped: dict[tuple[str, str], tuple[list[float], list[bool]]] = defaultdict(lambda: ([], []))
@@ -633,6 +684,7 @@ def calibrate_dataset(
         "labeled_rows": 0,
         "skipped_unlabeled": 0,
         "skipped_missing_vector_version": 0,
+        "skipped_non_finite": 0,
     }
     for row in rows:
         label = row.get("human_label")
@@ -655,14 +707,28 @@ def calibrate_dataset(
                 continue
         else:
             emb_ver = ""
-        raw_val = float(row.get("raw_confidence") or 0.0)
+        try:
+            raw_val = float(
+                row.get("raw_confidence") if row.get("raw_confidence") is not None else 0.0
+            )
+        except (TypeError, ValueError):
+            meta["skipped_non_finite"] += 1
+            continue
+        if not np.isfinite(raw_val):
+            meta["skipped_non_finite"] += 1
+            logger.warning(
+                "跳过非有限置信度样本（sample_id=%s, raw_confidence=%r）",
+                row.get("sample_id"),
+                row.get("raw_confidence"),
+            )
+            continue
         scores_list, labels_list = grouped[(cal_key, emb_ver)]
         scores_list.append(raw_val)
         labels_list.append(label)
         meta["labeled_rows"] += 1
 
     results = [
-        calibrate_bucket(cal_key, emb_ver, scores, lbls)
+        calibrate_bucket(cal_key, emb_ver, scores, lbls, identity_max_ece=identity_max_ece)
         for (cal_key, emb_ver), (scores, lbls) in sorted(grouped.items())
     ]
     return results, meta
@@ -733,10 +799,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--out-report", default=None, help="可选：写出 Markdown 校准报告路径")
     parser.add_argument("--out-yaml", default=None, help="可选：写出可粘贴配置 YAML 路径")
+    parser.add_argument(
+        "--identity-max-ece",
+        type=float,
+        default=0.05,
+        help="identity 胜出 CV 时标为 calibrated 的绝对 CV-ECE 上限（默认 0.05）",
+    )
     args = parser.parse_args(argv)
 
     rows = load_labeled_rows(Path(args.labels))
-    results, meta = calibrate_dataset(rows)
+    results, meta = calibrate_dataset(rows, identity_max_ece=args.identity_max_ece)
     report = render_calibration_report(results, meta)
     print(report)
 

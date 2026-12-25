@@ -88,6 +88,17 @@ _STRENGTH_NONE = 0
 _STRENGTH_WEAK = 1  # 子串命中：可能是业务文案（"关闭订单"），仅在无强信号时兜底
 _STRENGTH_STRONG = 2  # 整串命中精确标签 / 无歧义符号
 _CLICK_TIMEOUT_MS = 2000
+_QUERY_TIMEOUT_MS = (
+    1000  # 弹窗属性/文本探测短超时（防止瞬态浮层消失时触发 Playwright 30s 自动等待）
+)
+
+
+def _call_short(fn, *args):
+    """带短超时的 Playwright 属性/文本查询；兼容单测中不接受 timeout 参数的 fake locator。"""
+    try:
+        return fn(*args, timeout=_QUERY_TIMEOUT_MS)
+    except TypeError:
+        return fn(*args)
 
 
 def _normalize_signature(text: str | None) -> str | None:
@@ -222,8 +233,8 @@ class PopupGuard:
             try:
                 if not el.is_visible():
                     continue
-                label = el.get_attribute("aria-label") or ""
-                testid = el.get_attribute("data-testid") or ""
+                label = _call_short(el.get_attribute, "aria-label") or ""
+                testid = _call_short(el.get_attribute, "data-testid") or ""
                 text = self._safe_text(el)
             except Exception:  # noqa: BLE001 - 单元素读取失败则跳过
                 continue
@@ -251,7 +262,7 @@ class PopupGuard:
     @staticmethod
     def _safe_text(loc: Locator) -> str:
         try:
-            return (loc.inner_text() or "").strip()
+            return (_call_short(loc.inner_text) or "").strip()
         except Exception:  # noqa: BLE001 - 读取文本失败返回空串
             return ""
 
@@ -269,12 +280,12 @@ class PopupGuard:
             dom_el = Element(
                 "",
                 [
-                    ("data-testid", loc.get_attribute("data-testid")),
-                    ("id", loc.get_attribute("id")),
-                    ("aria-label", loc.get_attribute("aria-label")),
+                    ("data-testid", _call_short(loc.get_attribute, "data-testid")),
+                    ("id", _call_short(loc.get_attribute, "id")),
+                    ("aria-label", _call_short(loc.get_attribute, "aria-label")),
                 ],
             )
-            dom_el.text = (loc.inner_text() or "").strip()
+            dom_el.text = (_call_short(loc.inner_text) or "").strip()
             return build_stable_selector(dom_el)
         except Exception:  # noqa: BLE001 - 读取属性失败则无法沉淀
             return None

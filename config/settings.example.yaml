@@ -14,7 +14,7 @@ browser:
   evidence_screenshots: true   # 阶段 4：Before/After 脱敏视觉取证开关（false 时零图像落盘开销）
   evidence_dir: reports/evidence   # 阶段 4：取证 WebP 输出目录（相对路径按项目根解析）
 
-# LLM（已定选型，见 docs/architecture.md「已定选型」）：DeepSeek OpenAI 兼容端点
+# LLM（默认可移植基线，见 docs/architecture.md「模型抽象层与韧性治理」）：DeepSeek OpenAI 兼容端点
 # 注意：base_url 与 model 必须与 api_key_env 指向的密钥**属同一平台**，否则一律 401
 # （2026-10-08 实证：把 CommandCode 的 key 指向 api.deepseek.com 会得到 AuthenticationError）。
 llm:
@@ -49,8 +49,10 @@ vision:
   model: qwen3-vl-plus      # 代码默认（可移植基线）；本项目当前值见本机 settings.yaml：deepseek/deepseek-v4.1-flash
   api_key_env: DASHSCOPE_API_KEY   # 代码默认变量名；本项目当前用 COMMANDCODE_API_KEY（与 LLM 共用）
   base_url: https://dashscope.aliyuncs.com/compatible-mode/v1   # 代码默认端点；本项目当前为 https://api.commandcode.ai/provider/v1
+  temperature: 0.0
   timeout_s: 60.0           # plus 级模型响应慢，默认放宽（20s 曾导致被测系统场景超时）；推理型 VLM 可用时建议 120
   max_tokens: 1000
+  max_tokens_field: max_tokens   # max_tokens | max_completion_tokens
   max_retries: 2
   # D25：VLM 独立的退避与熔断（与 LLM 端点隔离：一方故障不影响另一方）
   retry:
@@ -140,6 +142,8 @@ replay:
   cache_dir: .cache/llm-replay   # 已 gitignore，相对路径按项目根解析
   key_mode: snapshot        # snapshot（离线固定快照） | scenario（在线 E2E，须经 replay_scenario_scope 注入 ID）
   overwrite: false          # record 模式下是否覆盖同键已有条目
+  # 落盘前对消息文本脱敏的正则列表（默认覆盖 JWT / 手机号 / 邮箱 / 密钥 token，可按业务扩展）
+  # redact_patterns: []
 
 # 被测系统（票多星票务平台）：UI 测试目标为前端；后端 API 仅用于测试数据造数/清理与
 # 落库校验（非被测对象）。管理端与客户端商城同源部署（/login 与 /shop）。

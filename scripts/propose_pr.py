@@ -284,6 +284,55 @@ def create_draft_pr(head_branch: str, title: str, body: str, label: str) -> bool
         return False
 
 
+def _commit_and_push_patches(
+    repo_root: str | Path,
+    applied_files: tuple[str, ...] | list[str],
+    head_branch: str,
+    run_url: str = "",
+) -> bool:
+    """将已应用的 LibCST 白名单补丁文件提交并推送到 head_branch（best-effort，不炸流水线）。"""
+    if not applied_files:
+        return True
+    cwd = str(Path(repo_root).resolve())
+    try:
+        add_res = subprocess.run(
+            ["git", "add", "--", *applied_files],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=30.0,
+        )
+        if add_res.returncode != 0:
+            logger.warning("git add 补丁文件失败：%s", (add_res.stderr or "")[:300])
+            return False
+        suffix = f" ({run_url})" if run_url else ""
+        msg = f"chore(selfheal): 自动应用 LibCST 白名单定位器补丁（{len(applied_files)} 文件）{suffix}"
+        commit_res = subprocess.run(
+            ["git", "commit", "-m", msg],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=30.0,
+        )
+        if commit_res.returncode != 0:
+            logger.warning("git commit 补丁文件失败：%s", (commit_res.stderr or "")[:300])
+            return False
+        push_res = subprocess.run(
+            ["git", "push", "--force-with-lease", "origin", f"HEAD:{head_branch}"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=60.0,
+        )
+        if push_res.returncode != 0:
+            logger.warning("git push 补丁分支失败：%s", (push_res.stderr or "")[:300])
+            return False
+        return True
+    except Exception:  # noqa: BLE001
+        logger.warning("提交/推送自动补丁异常", exc_info=True)
+        return False
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="修复建议自动开草稿 PR")
     parser.add_argument("--proposals-dir", default="reports/fix-proposals")
@@ -295,6 +344,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         default=False,
         help="启用 LibCST 白名单补丁修改本地代码（缺 libcst 自动降级为纯 Markdown 建议）",
+    )
+    parser.add_argument(
+        "--commit-patches",
+        action="store_true",
+        default=False,
+        help="配合 --apply-patches：将已修改的白名单 .py 补丁文件 git commit 并推送至 --head-branch",
     )
     parser.add_argument(
         "--patch-multi-ref",
@@ -320,6 +375,11 @@ def main(argv: list[str] | None = None) -> int:
         print("无修复建议产物，跳过开 PR（exit 0）")
         return 0
 
+    # 先查重再改盘：已有同名标签 open PR 时直接短路，绝不在本地工作区留下未提交脏改动
+    if has_open_pr(args.label):
+        print(f"已存在标签 [{args.label}] 的 open PR，跳过重复创建（exit 0）")
+        return 0
+
     patch_report = None
     if args.apply_patches:
         patch_report = _run_code_patcher(
@@ -328,14 +388,22 @@ def main(argv: list[str] | None = None) -> int:
             min_confidence=args.min_confidence,
             patch_multi_ref=args.patch_multi_ref,
         )
+        applied_files = tuple(getattr(patch_report, "applied_files", ()) or ())
+        if (
+            args.commit_patches
+            and applied_files
+            and not _commit_and_push_patches(
+                args.repo_root, applied_files, args.head_branch, args.run_url
+            )
+        ):
+            warn_annotation(
+                f"LibCST 补丁文件提交/推送至 {args.head_branch} 失败，草稿 PR 正文仍保留 Diff 预览"
+            )
 
     suffix = f"（run: {args.run_url}）" if args.run_url else ""
     title = f"🔧 自愈修复建议人审清单（{len(proposals)} 条）{suffix}".strip()
     body = build_pr_body(proposals, patch_report=patch_report)
 
-    if has_open_pr(args.label):
-        print(f"已存在标签 [{args.label}] 的 open PR，跳过重复创建（exit 0）")
-        return 0
     ok = create_draft_pr(args.head_branch, title, body, args.label)
     if not ok:
         # 开 PR 失败仍 exit 0（人审链路的产物已上传 artifact，不炸流水线），但

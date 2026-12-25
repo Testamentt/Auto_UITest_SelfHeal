@@ -120,7 +120,7 @@ def _load_pillow():
         if not _PILLOW_MISSING_WARNED:
             _PILLOW_MISSING_WARNED = True
             logger.warning(
-                "未安装 Pillow（pip install -e '.[llm]'），取证截图已降级为无画框原始格式落盘"
+                "未安装 Pillow（pip install pillow），取证截图已降级为无画框原始格式落盘"
             )
         return None
 
@@ -147,6 +147,7 @@ def _encode_compressed(
 
     fmt = "WEBP"
     ext = "webp"
+    best_data: bytes | None = None
     # 试探当前 Pillow 构建是否支持 WebP；不支持则切 JPEG
     probe = BytesIO()
     try:
@@ -154,6 +155,7 @@ def _encode_compressed(
         first_data = probe.getvalue()
         if len(first_data) <= max_bytes:
             return first_data, ext
+        best_data = first_data
     except Exception:  # noqa: BLE001 - 某些精简 Pillow 构建未编入 libwebp
         fmt = "JPEG"
         ext = "jpg"
@@ -161,13 +163,14 @@ def _encode_compressed(
             _WEBP_FALLBACK_WARNED = True
             logger.warning("当前 Pillow 构建不支持 WebP 编码，取证截图已降级为 JPEG")
 
-    best_data: bytes | None = None
     for scale in scale_ladder:
         target = source
         if scale != 1.0:
             size = (max(1, int(source.width * scale)), max(1, int(source.height * scale)))
             target = source.resize(size)
         for quality in quality_ladder:
+            if fmt == "WEBP" and scale == 1.0 and quality == quality_ladder[0]:
+                continue  # 探测阶段已以相同参数编码并计入 best_data，避免重复编码
             buf = BytesIO()
             save_kwargs = {"quality": quality}
             if fmt == "WEBP":

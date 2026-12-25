@@ -26,18 +26,54 @@ def _escape(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ").replace("\r", " ")
 
 
+def _split_chain_outside_quotes(selector: str) -> list[str]:
+    """按引号外的 `>>` 拆出 Playwright 链式定位器各段（不误拆属性值内的 `>>`）。"""
+    parts: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    i = 0
+    n = len(selector)
+    while i < n:
+        ch = selector[i]
+        if quote is not None:
+            buf.append(ch)
+            if ch == "\\" and i + 1 < n:
+                buf.append(selector[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == ">" and i + 1 < n and selector[i + 1] == ">":
+            parts.append("".join(buf))
+            buf = []
+            i += 2
+            continue
+        buf.append(ch)
+        i += 1
+    parts.append("".join(buf))
+    return parts
+
+
 def is_xpath_selector(selector: str | None) -> bool:
     """判断定位器是否包含 XPath 语法（Shadow DOM 内禁止使用，因 Playwright XPath 不穿透 shadowRoot）。"""
     s = (selector or "").strip()
     if not s:
         return False
-    low = s.lower()
-    return (
-        s.startswith(("//", "..", "(//", ".//"))
-        or low.startswith("xpath=")
-        or ">> xpath=" in low
-        or ">> //" in s
-    )
+    for raw_seg in _split_chain_outside_quotes(s):
+        seg = raw_seg.strip()
+        if not seg:
+            continue
+        low = seg.lower()
+        if seg.startswith(("//", "..", "(//", ".//")) or low.startswith("xpath="):
+            return True
+    return False
 
 
 def build_stable_selector(el: Element) -> str | None:

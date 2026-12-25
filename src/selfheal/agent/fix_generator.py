@@ -165,9 +165,8 @@ class FixGenerator:
             context.scene, context.original_selector, failure
         )
         # 3) 策略链调度：**逐候选**先按自身阈值 + 定位器唯一性过滤，再在合格候选里取最优。
-        #    旧实现先按原始置信度取最大、再用赢家自己的阈值裁决：高置信但未达自身阈值的候选
-        #    会遮蔽低置信但已达标的候选（heuristic 0.75/阈值 0.8 遮蔽 visual 0.62/阈值 0.6）。
-        best, rejected = self._select_candidates(context, action)
+        #    透传 use_knowledge，确保 Round 2（use_knowledge=False）与 dry_run 不误走 L3 知识缓存。
+        best, rejected = self._select_candidates(context, action, use_knowledge=use_knowledge)
         if _candidate_meets_threshold(best, self._settings.healing):
             assert best is not None
             # 低置信度成功（[threshold, llm_diagnose_threshold)）也补 LLM 归因，
@@ -234,26 +233,37 @@ class FixGenerator:
             if conf is None or not (0.0 <= conf <= 1.0):
                 continue
             effective_conf = conf * fail_decay_weight(case.fail_count)
-            if effective_conf < self._settings.healing.accept_threshold(
-                case.strategy or "knowledge"
-            ):
-                continue
+            cal_key = KEY_KNOWLEDGE_L1 if source == "l1" else KEY_KNOWLEDGE_LEGACY
+            cal_cfg = self._settings.healing.calibration
+            if cal_cfg.enabled:
+                mapped_conf, is_cal = apply_bucket_calibration(cal_key, effective_conf, cal_cfg)
+                if is_cal:
+                    if mapped_conf < cal_cfg.prob_threshold:
+                        continue
+                    out_conf = mapped_conf
+                else:
+                    if effective_conf < self._settings.healing.accept_threshold(
+                        case.strategy or "knowledge"
+                    ):
+                        continue
+                    out_conf = mapped_conf
+            else:
+                if effective_conf < self._settings.healing.accept_threshold(
+                    case.strategy or "knowledge"
+                ):
+                    continue
+                out_conf = round(effective_conf, 3)
             if not selector_exists(self._page, case.new_selector, frame_chain=fc_chain):
                 continue
-            if source == "l1":
-                self._bump_hit(case)
-                root_cause = "cached_l1"
-                cal_key = KEY_KNOWLEDGE_L1
-            else:
-                root_cause = "cached"
-                cal_key = KEY_KNOWLEDGE_LEGACY
+            root_cause = "cached_l1" if source == "l1" else "cached"
             outcome = HealOutcome(
                 success=True,
                 new_selector=case.new_selector,
-                confidence=round(effective_conf, 3),
+                confidence=out_conf,
                 strategy="knowledge",
                 root_cause=root_cause,
                 calibration_key=cal_key,
+                raw_confidence=round(effective_conf, 3),
             )
             return outcome, CaseRef.from_case(case), source
         return None
@@ -305,7 +315,11 @@ class FixGenerator:
         return best
 
     def _select_candidates(
-        self, context: HealingContext, action: str | None = None
+        self,
+        context: HealingContext,
+        action: str | None = None,
+        *,
+        use_knowledge: bool = True,
     ) -> tuple[RepairCandidate | None, RepairCandidate | None]:
         """策略链调度：返回 `(合格最优, 被拒最优)`。
 
@@ -351,9 +365,9 @@ class FixGenerator:
                 continue
             candidate = None
             try:
-                candidate = self._build_strategy(strategy_cls, context).repair(
-                    context.scene, context.original_selector, context.description
-                )
+                candidate = self._build_strategy(
+                    strategy_cls, context, use_knowledge=use_knowledge
+                ).repair(context.scene, context.original_selector, context.description)
             except Exception:  # noqa: BLE001 - 单个策略内部异常（数据/embedding 等）不中断策略链
                 logger.warning("策略 %s 执行异常，已跳过（继续后续策略）", name, exc_info=True)
             if candidate is None:
@@ -428,7 +442,7 @@ class FixGenerator:
                 elif candidate.confidence == best.confidence and actionable and not best_actionable:
                     best, best_actionable = candidate, True
                 if (
-                    best is not None
+                    best is candidate
                     and (best_actionable or not require_actionable)
                     and candidate.confidence >= self._settings.healing.early_accept_for(name)
                 ):
@@ -518,7 +532,7 @@ class FixGenerator:
                 if (
                     best is None
                     and not downstream_has_calibrated
-                    and uncal_best is not None
+                    and uncal_best is uncal_cand
                     and (uncal_best_actionable or not require_actionable)
                     and raw_conf >= self._settings.healing.early_accept_for(name)
                 ):
@@ -549,21 +563,24 @@ class FixGenerator:
             )
         return best, rejected
 
-    def _build_strategy(self, strategy_cls, context: HealingContext):
+    def _build_strategy(self, strategy_cls, context: HealingContext, *, use_knowledge: bool = True):
         """实例化策略；语义/视觉策略透传（计数代理包裹的）LLM/VLM client。
 
-        语义策略注入 knowledge/embedding/页面指纹/元素上下文，执行 L3 向量检索。
+        语义策略在 use_knowledge=True 且非 dry_run 时注入 knowledge/embedding 执行 L3 向量检索。
         L3 阈值由 `settings.knowledge.semantic` 注入（可按被测系统标定，不必发版）。
         client 包一层计数代理，真实 LLM/VLM 调用计入 reporter.stats。
         """
         if isinstance(strategy_cls, type) and issubclass(strategy_cls, SemanticStrategy):
+            # use_knowledge=False 时同步跳过 L3；dry_run=True 下 L3 仍可只读提案（零 bump_hit、
+            # 零 _reuse_refs、零 review_writer 落盘，由 PersistenceHandler 截断为 root_cause="dry_run"）。
+            allow_l3 = use_knowledge and self._embedding is not None
             return strategy_cls(
                 client=self._counting_client(self._llm_client, "llm_calls"),
-                knowledge=self._knowledge if self._embedding is not None else None,
+                knowledge=self._knowledge if allow_l3 else None,
                 embedding=self._embedding,
                 page_fingerprint=context.page_fingerprint,
                 element_context=context.element_context,
-                review_writer=self._review_writer,  # L3 人审清单收敛出口
+                review_writer=None if self._settings.healing.dry_run else self._review_writer,
                 page=self._page,  # 兼容既有调用点
                 shrink_self_reported=self._settings.healing.shrink_self_reported,  # 自报置信度收缩
                 thresholds=L3Thresholds.from_config(self._settings.knowledge.semantic),  # 阈值外置
@@ -574,8 +591,14 @@ class FixGenerator:
                 ),  # 显式唯一性校验注入（含帧链）
             )
         if isinstance(strategy_cls, type) and issubclass(strategy_cls, VisualStrategy):
-            return strategy_cls(client=self._counting_client(self._vision_client, "vlm_calls"))
-        return strategy_cls()
+            return strategy_cls(
+                client=self._counting_client(self._vision_client, "vlm_calls"),
+                excluded_selectors=context.excluded_selectors,
+            )
+        try:
+            return strategy_cls(excluded_selectors=context.excluded_selectors)
+        except TypeError:
+            return strategy_cls()
 
     def _review_writer(self, **kwargs) -> None:
         """L3 人审清单写出（收敛出口）：策略不直连 reporting，由编排侧统一落盘。best-effort。"""

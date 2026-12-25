@@ -144,7 +144,7 @@ def test_commit_unknown_id_noop():
 
 
 def test_l1_cached_path_not_staged():
-    """L1/旧式知识复用路径：不暂存、不重复沉淀，仅记录审计。"""
+    """L1/旧式知识复用路径：不进入 _pending（attempt_id=None），重试成功 confirm_reuse_success 后才落审计。"""
     store = KnowledgeStore()
     store.add_repair(
         RepairCase(
@@ -158,9 +158,12 @@ def test_l1_cached_path_not_staged():
     orch = _orch(store=store)
     out = orch.run("#old", description="登录")
     assert out.success and out.root_cause == "cached"
-    assert out.attempt_id is None  # 知识复用不产生暂存
+    assert out.attempt_id is None  # 知识复用不产生 _pending 暂存
     assert orch._persister._pending == {}
-    assert len(orch._reporter.records) == 1  # 复用仍记录审计（供指标统计）
+    assert out.reuse_id is not None
+    assert len(orch._reporter.records) == 0  # 未经重试确认前不提前写 success=True 审计
+    orch.confirm_reuse_success(out.reuse_id)
+    assert len(orch._reporter.records) == 1  # 重试确认后正式记入审计（供指标统计）
 
 
 # --- 引擎层：重试成功才提交 ---

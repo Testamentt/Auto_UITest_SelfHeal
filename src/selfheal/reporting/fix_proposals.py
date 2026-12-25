@@ -39,11 +39,6 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _needs_header(path: Path) -> bool:
-    """Markdown 目标文件不存在或为空 → 需要先写表头 + 分隔行。"""
-    return not path.exists() or path.stat().st_size == 0
-
-
 def append_review_proposal(
     *,
     original_selector: str,

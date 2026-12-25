@@ -29,20 +29,81 @@ pytestmark = pytest.mark.unit
 
 _SRC = Path(__file__).resolve().parents[2] / "src" / "selfheal"
 
-# 层 → 禁止 import 的上层包（按"包或子模块"前缀匹配）
+# 层 → 禁止 import 的包（按"包或子模块"前缀匹配）
 _FORBIDDEN: dict[str, tuple[str, ...]] = {
-    "llm": ("selfheal.agent",),
-    "knowledge": ("selfheal.agent",),
-    "engine": ("selfheal.agent", "selfheal.knowledge", "selfheal.reporting"),
-    "collect": ("selfheal.agent", "selfheal.knowledge", "selfheal.reporting"),
+    "llm": (
+        "selfheal.agent",
+        "selfheal.plugin",
+        "selfheal.reporting",
+        "selfheal.engine",
+        "selfheal.collect",
+    ),
+    "knowledge": (
+        "selfheal.agent",
+        "selfheal.plugin",
+        "selfheal.reporting",
+        "selfheal.engine",
+        "selfheal.collect",
+    ),
+    "engine": (
+        "selfheal.agent",
+        "selfheal.knowledge",
+        "selfheal.reporting",
+        "selfheal.plugin",
+        "selfheal.llm",
+    ),
+    "collect": (
+        "selfheal.agent",
+        "selfheal.knowledge",
+        "selfheal.reporting",
+        "selfheal.plugin",
+        "selfheal.llm",
+    ),
     "dom": (
         "selfheal.agent",
         "selfheal.knowledge",
         "selfheal.reporting",
         "selfheal.engine",
         "selfheal.collect",
+        "selfheal.plugin",
+        "selfheal.llm",
+    ),
+    "reporting": (
+        "selfheal.agent",
+        "selfheal.plugin",
+        "selfheal.engine",
+        "selfheal.knowledge",
+        "selfheal.llm",
     ),
 }
+
+# pytest11 插件顶层禁区（守住 Stage 5 B7：默认休眠顶层零重导入）
+_PYTEST_PLUGIN_TOP_LEVEL_FORBIDDEN: tuple[str, ...] = (
+    "playwright",
+    "PIL",
+    "libcst",
+    "fastembed",
+    "openai",
+    "numpy",
+    "bs4",
+    "pydantic",
+    "yaml",
+    "selfheal",
+)
+
+# contracts.py 保持中立纯标准库契约（不得依赖任何业务层或重型第三方库）
+_CONTRACTS_FORBIDDEN: tuple[str, ...] = (
+    "selfheal",
+    "playwright",
+    "pydantic",
+    "yaml",
+    "PIL",
+    "numpy",
+    "libcst",
+    "openai",
+    "fastembed",
+    "bs4",
+)
 
 
 def _imported_modules(source: str) -> list[tuple[int, str]]:
@@ -114,3 +175,43 @@ def test_guard_ignores_layer_internal_and_unrelated_imports():
         "from selfheal.engine.popup_guard import PopupGuard\n"
     )
     assert _hits(source, _FORBIDDEN["engine"]) == []
+
+
+def test_contracts_and_config_stay_neutral():
+    """contracts.py 保持纯标准库中立 DTO；config.py 不得反向依赖任何 selfheal 业务层。"""
+    contracts_src = (_SRC / "contracts.py").read_text(encoding="utf-8")
+    assert _hits(contracts_src, _CONTRACTS_FORBIDDEN) == []
+
+    config_src = (_SRC / "config.py").read_text(encoding="utf-8")
+    assert _hits(config_src, ("selfheal",)) == []
+
+
+def test_pytest_plugin_has_zero_heavy_top_level_imports():
+    """pytest11 插件顶层仅允许标准库与 pytest（AST 守卫：模块顶层语句含 if TYPE_CHECKING 均不得引重库）。"""
+    plugin_src = (_SRC / "plugin" / "pytest_plugin.py").read_text(encoding="utf-8")
+    tree = ast.parse(plugin_src)
+    top_imports: list[tuple[int, str]] = []
+
+    def _collect_top(nodes) -> None:
+        for node in nodes:
+            if isinstance(node, ast.Import):
+                top_imports.extend((node.lineno, alias.name) for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                if node.level == 0:
+                    top_imports.append((node.lineno, node.module or ""))
+            elif isinstance(node, (ast.If, ast.Try, ast.With)):
+                _collect_top(getattr(node, "body", ()))
+                _collect_top(getattr(node, "orelse", ()))
+                _collect_top(getattr(node, "finalbody", ()))
+                for handler in getattr(node, "handlers", ()):
+                    _collect_top(handler.body)
+
+    _collect_top(tree.body)
+    bad = [
+        f"pytest_plugin.py:{lineno} -> {mod}"
+        for lineno, mod in top_imports
+        if any(
+            mod == pfx or mod.startswith(f"{pfx}.") for pfx in _PYTEST_PLUGIN_TOP_LEVEL_FORBIDDEN
+        )
+    ]
+    assert bad == [], f"pytest_plugin.py 顶层出现重型或 selfheal 导入: {bad}"

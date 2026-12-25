@@ -30,6 +30,11 @@ _KIND_TO_METHOD: dict[str, str] = {
     "placeholder": "get_by_placeholder",
     "testid": "get_by_test_id",
 }
+_CHAIN_KIND_TO_METHOD: dict[str, str] = {
+    **_KIND_TO_METHOD,
+    "alt_text": "get_by_alt_text",
+    "title": "get_by_title",
+}
 
 
 def skip_selfheal_frame(fn):
@@ -305,9 +310,9 @@ def resolve_playwright_locator(
                 if step_opts
                 else target.locator(str(step["value"]))
             )
-        elif op in _KIND_TO_METHOD:
+        elif op in _CHAIN_KIND_TO_METHOD:
             step_opts = decode_pattern_value(step.get("options") or {})
-            target = getattr(target, _KIND_TO_METHOD[op])(
+            target = getattr(target, _CHAIN_KIND_TO_METHOD[op])(
                 decode_pattern_value(step.get("value")), **step_opts
             )
         elif op == "filter":
@@ -347,6 +352,9 @@ class HealOutcome:
     # 阶段 3：细粒度标尺/分桶子键（semantic_l25 / semantic_l3 / semantic_llm / knowledge_l1 等，
     # 与粗粒度向后兼容字段 strategy 职责分离）
     calibration_key: str | None = None
+    # 校准闭环字段：保存校准/封顶前的原始分与向量版本，供知识库沉淀与运行时记录回流校准消费
+    raw_confidence: float | None = None
+    embedding_version: str | None = None
 
 
 @dataclass

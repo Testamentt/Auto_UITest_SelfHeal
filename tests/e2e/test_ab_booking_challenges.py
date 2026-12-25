@@ -34,6 +34,7 @@ from selfheal.llm.base import ChatMessage, LLMClient
 from selfheal.llm.embedding import NgramEmbedding
 from selfheal.llm.replay import ReplayLLMClient, ReplayStore, replay_scenario_scope
 from selfheal.plugin.healing_page import HealingPage
+from tests.conftest import _session_reporters
 from tests.e2e.pages.booking.shop_page import BookingShopPage
 
 pytestmark = [pytest.mark.e2e, pytest.mark.healing, pytest.mark.booking, pytest.mark.ab]
@@ -87,6 +88,8 @@ def test_ab_bc1_shop_synonym_search(context, settings, tmp_path, booking_challen
             knowledge=KnowledgeStore(),
             enabled_override=(booking_challenge_variant == "healing"),
         )
+        if hp.healing_enabled:
+            _session_reporters.append(hp.reporter)
         if not hp.healing_enabled:
             hp.set_default_timeout(800)
         try:
@@ -181,6 +184,8 @@ def test_ab_bc2_shop_search_l3_drift(context, settings, booking_challenge_varian
         hp = HealingPage(
             raw, s, knowledge=kb, enabled_override=(booking_challenge_variant == "healing")
         )
+        if hp.healing_enabled:
+            _session_reporters.append(hp.reporter)
         if not hp.healing_enabled:
             hp.set_default_timeout(800)
         try:

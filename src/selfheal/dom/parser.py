@@ -139,7 +139,11 @@ class _DOMParser(HTMLParser):
 
     def _make_element(self, tag: str, attrs: list[tuple[str, str | None]]) -> Element:
         el = Element(tag, attrs)
-        if tag == "input" and el.attr("type").lower() in {"submit", "button", "reset"}:
+        input_type = el.attr("type").lower() if tag == "input" else ""
+        if tag == "input" and input_type == "password":
+            # 隐私防线：密码框静态 value 属性绝不进入 DOM 候选、快照或模型上下文
+            el.attrs.pop("value", None)
+        elif tag == "input" and input_type in {"submit", "button", "reset"}:
             el.text = el.attr("value")
         return el
 
@@ -271,12 +275,14 @@ _NATIVE_ATTRS_JS = """els => {
     };
     return els.map(el => {
         const get = (n) => el.getAttribute(n);
+        const tag = el.tagName.toLowerCase();
+        const isPassword = tag === 'input' && (get('type') || '').toLowerCase() === 'password';
         const attrs = {};
         for (const n of ['data-testid', 'id', 'aria-label', 'name', 'placeholder', 'role', 'title', 'alt', 'type', 'value', 'contenteditable']) {
+            if (isPassword && n === 'value') continue;
             const v = get(n);
             if (v !== null && v !== '') attrs[n] = v;
         }
-        const tag = el.tagName.toLowerCase();
         let text = el.innerText || '';
         if (!text.trim() && tag === 'input' && ['submit', 'button', 'reset'].includes((get('type') || '').toLowerCase())) {
             text = get('value') || '';

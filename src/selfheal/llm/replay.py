@@ -28,6 +28,7 @@ from collections.abc import Iterator, Sequence
 from datetime import datetime, timezone
 from pathlib import Path, PurePath
 from typing import Any, Literal
+from uuid import uuid4
 
 from selfheal.config import DEFAULT_REPLAY_REDACT_PATTERNS, PROJECT_ROOT, ReplayConfig
 from selfheal.llm._exceptions import UnavailableError
@@ -230,19 +231,28 @@ class ReplayStore:
         *,
         overwrite: bool = False,
     ) -> bool:
-        """原子写盘；`overwrite=False` 且目标已存在时直接跳过返回 False（防并发覆写）。"""
+        """原子写盘；`overwrite=False` 通过 O_CREAT|O_EXCL 消除 TOCTOU 覆写，临时文件带随机后缀防线程碰撞。"""
         target = self.entry_path(kind, key)
         if not overwrite and target.exists():
             return False
         target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(f"{key}.{os.getpid()}.tmp")
-        try:
-            tmp.write_text(
-                json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-            )
-            if not overwrite and target.exists():
-                tmp.unlink(missing_ok=True)
+        serialized = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        if not overwrite:
+            try:
+                fd = os.open(str(target), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            except FileExistsError:
                 return False
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(serialized)
+                return True
+            except Exception:
+                with contextlib.suppress(OSError):
+                    target.unlink(missing_ok=True)
+                raise
+        tmp = target.with_name(f"{key}.{os.getpid()}.{uuid4().hex[:8]}.tmp")
+        try:
+            tmp.write_bytes(serialized)
             os.replace(tmp, target)
             return True
         except Exception:

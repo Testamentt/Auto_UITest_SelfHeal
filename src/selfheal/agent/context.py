@@ -268,6 +268,31 @@ class ContextAssembler:
     ) -> HealingContext:
         """采集当前现场并组装上下文；excluded 标记高风险页豁免命中。"""
         fc = normalize_frame_chain(frame_chain)
+        # 高风险页豁免前置短路：先轻量读取 URL，命中 exclude_url_patterns 立即返回，
+        # 绝不触发截图、DOM 冻结样式注入或 inline-trace-*.zip 落盘（隐私护栏）。
+        if self._settings.healing.exclude_url_patterns:
+            capture_url = getattr(self._collector, "capture_url", None)
+            current_url = (
+                capture_url()
+                if callable(capture_url)
+                else str(getattr(self._page, "url", "") or "")
+            )
+            if self._is_excluded(current_url):
+                return HealingContext(
+                    scene=Scene(url=current_url, frame_chain=format_frame_chain(fc)),
+                    original_selector=selector,
+                    description=description,
+                    excluded=True,
+                    dom_fingerprint=None,
+                    page_fingerprint="",
+                    element_context=None,
+                    defined_at=defined_at,
+                    invoked_at=invoked_at,
+                    test_nodeid=test_nodeid,
+                    locator_spec=locator_spec,
+                    excluded_selectors=frozenset(s for s in (excluded_selectors or ()) if s),
+                    frame_chain=fc,
+                )
         scene = self._collector.capture(frame_chain=fc) if fc else self._collector.capture()
         has_shadow = bool(
             scene.native_elements

@@ -99,9 +99,15 @@ jobs:
           printf 'browser:\n  channel: chromium\nhealing:\n  fix_proposals: true\n' > config/settings.yaml
 
       - name: Integration / e2e tests (-m e2e)
-        run: pytest -m "e2e and not booking and not live and not ab" --trace-healing --alluredir=allure-results
+        run: pytest -m "e2e and not booking and not live and not ab" --selfheal-trace --alluredir=allure-results
         # booking 用例（票多星票务平台）需本地被测环境，CI 排除（本地/演示环境运行）
         # live 用例外呼付费模型（test_llm_smoke / test_visual_smoke），CI 不跑
+
+      - name: Ensure fix-proposals artifact marker
+        if: always()
+        run: |
+          mkdir -p reports/fix-proposals
+          touch reports/fix-proposals/.uploaded
 
       - name: Upload fix proposals (草稿 PR 数据源)
         if: always()
@@ -109,6 +115,7 @@ jobs:
         with:
           name: fix-proposals
           path: reports/fix-proposals
+          include-hidden-files: true
           if-no-files-found: ignore
 
       - name: Upload e2e allure results
@@ -182,9 +189,10 @@ jobs:
               needs.publish.result == 'failure' && ', publish' || ''
             }}
           CONCLUSION: ${{ contains(needs.*.result, 'failure') && 'failure' || 'success' }}
+          NOTIFY_PROVIDER: ${{ vars.NOTIFY_PROVIDER || 'dingtalk' }}
         run: |
           python scripts/notify.py \
-            --provider "${{ vars.NOTIFY_PROVIDER || 'dingtalk' }}" \
+            --provider "$NOTIFY_PROVIDER" \
             --summary-file reports/healing-records.json \
             --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
             --conclusion "$CONCLUSION" \
@@ -215,7 +223,7 @@ jobs:
           path: reports/fix-proposals
         continue-on-error: true
 
-      # 无产物（本次运行无自愈成功 / 未装 key）时脚本自跳过；下载失败则显式告警
+      # 产物必含 .uploaded 占位文件，故 download failure 仅表示真实下载失败（artifact 过期/网络故障）
       - name: Skip check (no proposals)
         id: check
         run: |
@@ -258,6 +266,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          gh label create selfheal-proposal --description "AutoAiSelfHeal 自愈修复建议人审草稿 PR" --color "0E8A16" --force || true
           python scripts/propose_pr.py \
             --proposals-dir reports/fix-proposals \
             --head-branch selfheal/proposals \

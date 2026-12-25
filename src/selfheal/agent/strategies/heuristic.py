@@ -17,6 +17,7 @@ DOM 解析与稳定定位器生成复用 agent/dom.py 公共工具。
 from __future__ import annotations
 
 import re
+from collections.abc import Collection
 
 from selfheal.agent.confidence import KEY_HEURISTIC, calibrate
 from selfheal.agent.strategies.base import RepairCandidate, RepairStrategy
@@ -89,6 +90,18 @@ def _strong_contain(val_norm: str, desc_norm: str) -> bool:
     return False
 
 
+def _token_overlap_ratio(el: Element, intent_tokens: set[str]) -> float:
+    """计算候选元素在全部打分字段上的最高词元重叠率（0~1）。"""
+    if not intent_tokens:
+        return 0.0
+    ratio = 0.0
+    for name in _FIELDS:
+        tokens = _tokenize(el.field(name))
+        if tokens:
+            ratio = max(ratio, len(intent_tokens & tokens) / len(intent_tokens))
+    return ratio
+
+
 def _score(el: Element, intent_tokens: set[str], description: str | None) -> float:
     """计算候选元素与意图的相似度，归一化到 [0, 1]。"""
     # 1) 强信号：描述与候选文本/aria-label/accessible_name 互为强包含（大小写不敏感；ASCII 按词边界）
@@ -102,12 +115,7 @@ def _score(el: Element, intent_tokens: set[str], description: str | None) -> flo
                     contained = True
                     break
     # 2) 词元重叠：取所有字段中的最佳重叠比例
-    ratio = 0.0
-    if intent_tokens:
-        for name in _FIELDS:
-            tokens = _tokenize(el.field(name))
-            if tokens:
-                ratio = max(ratio, len(intent_tokens & tokens) / len(intent_tokens))
+    ratio = _token_overlap_ratio(el, intent_tokens)
     if contained:
         return min(_CONTAIN_BASE + (0.10 if ratio > 0 else 0.0), 1.0)
     return min(ratio * _TOKEN_CAP, 1.0)
@@ -116,28 +124,47 @@ def _score(el: Element, intent_tokens: set[str], description: str | None) -> flo
 class HeuristicStrategy(RepairStrategy):
     name = "heuristic"
 
+    def __init__(self, *, excluded_selectors: Collection[str] = ()):
+        self._excluded_selectors = frozenset(s for s in excluded_selectors if s)
+
     def repair(self, scene: Scene, original_selector: str, description: str | None = None):
         candidates = interactive_candidates(scene)
         if not candidates:
             return None
         intent_tokens = _tokenize(original_selector) | _tokenize(description)
-        best_el, best_key, best_score = None, (-1.0, False, 0), 0.0
+        desc_norm = (description or "").strip().lower()
+        best_el, best_sel, best_key, best_score = (
+            None,
+            None,
+            (-1.0, False, -1.0, False, 0),
+            0.0,
+        )
         # 候选来源优先 Playwright 原生解析（有 page 采集），静态 DOM 快照解析兜底；
-        # 同分时优先原生交互控件（<button>/<input> 等），其次偏好文本更紧凑的内层元素，避免误点外层容器。
+        # 同分裁决顺序：精确等值文案/可访问名 > 更高词元重叠率 > 原生交互控件 > 更紧凑文案/可访问名
+        # （避免空文本 <input placeholder="搜索..."> 因 -len("")==0 反超精确按钮 <button>搜索</button>）。
         for el in candidates:
+            sel = build_stable_selector(el)
+            if not sel or sel in self._excluded_selectors:
+                continue
             score = _score(el, intent_tokens, description)
             if score <= 0:
                 continue
-            rank_key = (score, is_native_control(el), -len(el.field("text")))
+            exact_desc = bool(
+                desc_norm
+                and any(
+                    (v or "").strip().lower() == desc_norm
+                    for v in (el.field("text"), el.attr("aria-label"), el.field("accessible_name"))
+                )
+            )
+            ratio = _token_overlap_ratio(el, intent_tokens)
+            label_len = len(el.field("text") or el.field("accessible_name") or "")
+            rank_key = (score, exact_desc, ratio, is_native_control(el), -label_len)
             if best_el is None or rank_key > best_key:
-                best_el, best_key, best_score = el, rank_key, score
-        if best_el is None or best_score <= 0:
-            return None
-        selector = build_stable_selector(best_el)
-        if not selector:
+                best_el, best_sel, best_key, best_score = el, sel, rank_key, score
+        if best_el is None or best_sel is None or best_score <= 0:
             return None
         return RepairCandidate(
-            selector=selector,
+            selector=best_sel,
             # 统一置信度标尺出口（本策略恒等，契约见 agent/confidence.py）
             confidence=calibrate(KEY_HEURISTIC, best_score),
             strategy=self.name,

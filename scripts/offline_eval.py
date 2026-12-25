@@ -380,6 +380,8 @@ def evaluate_offline_dataset(
             "retrieval_hit": 0,
             "e2e_accept_hit": 0,
             "neg_total": 0,
+            "pos_false_positive": 0,
+            "neg_false_positive": 0,
             "false_positive": 0,
             "l1_miss_violations": [],
         },
@@ -600,10 +602,12 @@ def evaluate_offline_dataset(
                 if accepted_sel == expected:
                     stats["l3_local"]["e2e_accept_hit"] += 1
                 elif accepted_sel is not None:
+                    stats["l3_local"]["pos_false_positive"] += 1
                     stats["l3_local"]["false_positive"] += 1
             else:
                 stats["l3_local"]["neg_total"] += 1
                 if accepted_sel is not None:
+                    stats["l3_local"]["neg_false_positive"] += 1
                     stats["l3_local"]["false_positive"] += 1
 
             predictions.append(
@@ -662,6 +666,14 @@ def render_offline_report(
     else:
         l25_row = f"| `L2.5` | — | **{l25}** | **{l25}** | 仅在真实语义向量后端（`is_semantic=True`）启用 |"
 
+    l3_neg_fp = l3.get("neg_false_positive", l3["false_positive"])
+    l3_pos_fp = l3.get("pos_false_positive", 0)
+    l3_fp_cell = (
+        f"负样本误采纳 {_pct(l3_neg_fp, l3['neg_total'])}；正例误愈 {_pct(l3_pos_fp, l3['pos_total'])}"
+        if l3_pos_fp > 0
+        else f"负样本误采纳 {_pct(l3_neg_fp, l3['neg_total'])}"
+    )
+
     lines = [
         "<!-- 本项目统一使用 UTF-8（无 BOM）编码。 -->",
         f"# 离线结构化快照基线报告（{stats['embedding_version']}）",
@@ -679,7 +691,7 @@ def render_offline_report(
         f"| `L1` | `l1_exact` | 正例 {_pct(l1['pos_hit'], l1['pos_total'])}；路径漂移 miss {_pct(l1['neg_miss'], l1['neg_total'])} | {_pct(l1['false_positive'], l1['pos_total'] + l1['neg_total'])} | `repair_key` 同路径命中 + 容器包裹失效验证 |",
         f"| `L2` | `l2_standard` + `cold_zero_shot` | 标准 {_pct(l2['standard_hit'], l2['standard_total'])}；必败自检 {_pct(l2['cold_must_fail_passed'], l2['cold_total'])} | {_pct(l2['standard_false_positive'], l2['standard_total'])} | 与在线 `FixGenerator` 同源执行唯一性（`match_count == 1`）过滤 |",
         l25_row,
-        f"| `L3-local` | `l3_drift` | 纯向量 Top-1 {_pct(l3['retrieval_hit'], l3['pos_total'])}；叠加护栏自动采纳 {_pct(l3['e2e_accept_hit'], l3['pos_total'])} | 负样本误采纳 {_pct(l3['false_positive'], l3['neg_total'])} | 前置硬断言 L1 miss 与同桶违规数：{len(l3['l1_miss_violations'])} |",
+        f"| `L3-local` | `l3_drift` | 纯向量 Top-1 {_pct(l3['retrieval_hit'], l3['pos_total'])}；叠加护栏自动采纳 {_pct(l3['e2e_accept_hit'], l3['pos_total'])} | {l3_fp_cell} | 前置硬断言 L1 miss 与同桶违规数：{len(l3['l1_miss_violations'])} |",
         "| `L4` | — | **N/A (offline)** | **N/A (offline)** | 视觉策略依赖渲染截图，由在线 E2E + 录放缓存评估 |",
         "",
         f"- 样本总数：{stats['total_cases']}；因唯一性门禁丢弃的无效变异数：{stats['dropped_invalid_mutations']}。",

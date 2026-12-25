@@ -30,7 +30,7 @@ dev = [
     "pytest-html>=4.1",
     "ruff>=0.4",
 ]
-# LLM / VLM provider（已定，见 docs/architecture.md「已定选型」）：DeepSeek + 通义 qwen3-vl-flash，经 llm/ 抽象层接入
+# LLM / VLM provider（OpenAI 兼容接口，默认可移植基线 DeepSeek + qwen3-vl-plus，经 llm/ 抽象层接入）
 llm = [
     "openai>=1.30",
 ]

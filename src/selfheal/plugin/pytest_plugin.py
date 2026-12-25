@@ -216,7 +216,7 @@ def write_shard(directory: Path | str, worker_id: str, records: list, stats: dic
 
 
 def read_shards(directory: Path | str) -> tuple[list, dict[str, int]]:
-    """合并全部 worker 分片 → `(records, stats)`；无分片返回空。"""
+    """合并全部 worker 分片 → `(records, stats)`；损坏分片/非法记录单条跳过，不阻塞聚合。"""
     target_dir = Path(directory)
     records: list = []
     stats: dict[str, int] = {}
@@ -225,16 +225,35 @@ def read_shards(directory: Path | str) -> tuple[list, dict[str, int]]:
     shard_files = sorted(target_dir.glob(".healing-shard-*.json"))
     if not shard_files:
         return records, stats
+    from dataclasses import fields
+
     from selfheal.reporting.hooks import HealingRecord
 
+    allowed_fields = {f.name for f in fields(HealingRecord)}
     for shard in shard_files:
         try:
             data = json.loads(shard.read_text(encoding="utf-8"))
         except Exception:  # noqa: BLE001 - 单个分片损坏不阻塞聚合
             continue
-        records.extend(HealingRecord(**d) for d in data.get("records", []))
-        for key, value in data.get("stats", {}).items():
-            stats[key] = stats.get(key, 0) + value
+        if not isinstance(data, dict):
+            continue
+        raw_records = data.get("records", [])
+        if isinstance(raw_records, list):
+            for item in raw_records:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    filtered = {k: v for k, v in item.items() if k in allowed_fields}
+                    records.append(HealingRecord(**filtered))
+                except (TypeError, ValueError):
+                    continue
+        raw_stats = data.get("stats", {})
+        if isinstance(raw_stats, dict):
+            for key, value in raw_stats.items():
+                try:
+                    stats[key] = stats.get(key, 0) + int(value)
+                except (TypeError, ValueError):
+                    continue
     return records, stats
 
 
@@ -282,25 +301,34 @@ def finalize_healing_reports(
     records: list,
     stats: dict,
     reports_dir: Path | str | None = None,
+    *,
+    base_dir: Path | str | None = None,
 ) -> None:
     """看板与记录 JSON 的统一写出出口（xdist 分片感知）。"""
     target_dir = Path(reports_dir) if reports_dir is not None else Path("reports")
     if is_xdist_worker(config):
-        if records:
+        if records or any(v for v in (stats or {}).values()):
             write_shard(target_dir, config.workerinput["workerid"], records, stats)
         return
-    shard_records, shard_stats = read_shards(target_dir)
-    all_records = list(records) + shard_records
-    merged_stats = dict(stats)
-    for key, value in shard_stats.items():
-        merged_stats[key] = merged_stats.get(key, 0) + value
-    if not all_records:
-        return
     try:
+        shard_records, shard_stats = read_shards(target_dir)
+        all_records = list(records) + shard_records
+        merged_stats = dict(stats)
+        for key, value in shard_stats.items():
+            merged_stats[key] = merged_stats.get(key, 0) + value
+        if not all_records:
+            return
         from selfheal.reporting.dashboard import write_dashboard
 
         cost = merged_cost(merged_stats)
-        write_dashboard(all_records, target_dir / "dashboard.html", cost=cost)
+        resolved_base = (
+            Path(base_dir).resolve()
+            if base_dir is not None
+            else Path(getattr(config, "rootpath", target_dir.resolve().parent)).resolve()
+        )
+        write_dashboard(
+            all_records, target_dir / "dashboard.html", cost=cost, base_dir=resolved_base
+        )
         write_healing_records_json(all_records, cost, reports_dir=target_dir)
     except Exception:  # noqa: BLE001 - 看板生成失败不影响测试结果
         pass
@@ -322,7 +350,10 @@ def _resolve_settings_paths(settings: Any, base_root: Path) -> Any:
         raw = getattr(section, field_name, None)
         if not raw or not str(raw).strip():
             continue
-        candidate = Path(str(raw).strip()).expanduser()
+        stripped = str(raw).strip()
+        if stripped == ":memory:" or stripped.startswith("file:"):
+            continue
+        candidate = Path(stripped).expanduser()
         if not candidate.is_absolute():
             setattr(section, field_name, str((base_root / candidate).resolve()))
     return settings
@@ -335,6 +366,13 @@ def _load_plugin_settings(config: Any) -> Any:
     from selfheal.config import Settings
 
     rootpath = Path(getattr(config, "rootpath", Path.cwd())).resolve()
+    # 外部工程根 .env 自动加载（override=False 不覆盖宿主机环境变量；缺 python-dotenv 优雅跳过）
+    env_file = rootpath / ".env"
+    if env_file.is_file():
+        with contextlib.suppress(ImportError):
+            from dotenv import load_dotenv
+
+            load_dotenv(env_file, override=False)
     selfheal_override, trace_override = resolve_selfheal_cli(config)
     explicit_cfg = _safe_getoption(config, "selfheal_config", None)
 
@@ -443,9 +481,10 @@ def pytest_sessionfinish(session: Any, exitstatus: int) -> None:  # noqa: ARG001
         for key, value in reporter.stats.items():
             stats[key] = stats.get(key, 0) + value
     has_shards = reports_dir.exists() and any(reports_dir.glob(".healing-shard-*.json"))
-    if not records and not is_xdist_worker(config) and not has_shards:
+    if not records and not any(stats.values()) and not is_xdist_worker(config) and not has_shards:
         return
-    finalize_healing_reports(config, records, stats, reports_dir=reports_dir)
+    rootpath = Path(getattr(config, "rootpath", Path.cwd())).resolve()
+    finalize_healing_reports(config, records, stats, reports_dir=reports_dir, base_dir=rootpath)
     config._selfheal_reports_finalized = True
 
 
@@ -496,14 +535,16 @@ def _selfheal_context(
     active = is_plugin_active(request.config)
     trace_enabled = bool(active and selfheal_settings.browser.trace)
     ctx = _selfheal_browser_manager.new_context()
-    if trace_enabled:
-        from selfheal.collect.collector import TRACE_RECORDING_KWARGS
-
-        ctx.tracing.start(**TRACE_RECORDING_KWARGS)
+    trace_started = False
     try:
+        if trace_enabled:
+            from selfheal.collect.collector import TRACE_RECORDING_KWARGS
+
+            ctx.tracing.start(**TRACE_RECORDING_KWARGS)
+            trace_started = True
         yield ctx
     finally:
-        if trace_enabled:
+        if trace_started:
             trace_dir = Path(selfheal_settings.browser.trace_dir)
             trace_dir.mkdir(parents=True, exist_ok=True)
             safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", request.node.name)
@@ -513,6 +554,231 @@ def _selfheal_context(
         ctx.close()
 
 
+# ---------------------------------------------------------------------------
+# 休眠态零重依赖透传代理（纯 Python，不导入 playwright 或任何 selfheal 重模块）
+# 守住 Stage 5 B7（顶层零重导入）与 D5（POM 在休眠 / 激活 / 禁用下写法完全一致）。
+# ---------------------------------------------------------------------------
+
+_PASSTHROUGH_CHAIN_PROPS = frozenset({"first", "last"})
+_PASSTHROUGH_CHAIN_METHODS = frozenset(
+    {
+        "nth",
+        "locator",
+        "filter",
+        "get_by_role",
+        "get_by_text",
+        "get_by_label",
+        "get_by_placeholder",
+        "get_by_alt_text",
+        "get_by_title",
+        "get_by_test_id",
+    }
+)
+
+
+def _unwrap_has_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
+    if "has" not in kwargs and "has_not" not in kwargs:
+        return kwargs
+    cleaned = dict(kwargs)
+    for key in ("has", "has_not"):
+        if key in cleaned and cleaned[key] is not None:
+            cleaned[key] = getattr(cleaned[key], "native", cleaned[key])
+    return cleaned
+
+
+class _PassthroughLocator:
+    """休眠态轻量 Locator 代理：吞掉 description/fallback、提供 .native、透传全部原生动作。"""
+
+    __slots__ = ("_raw",)
+
+    def __init__(self, raw: Any) -> None:
+        object.__setattr__(self, "_raw", raw)
+
+    @property
+    def native(self) -> Any:
+        return object.__getattribute__(self, "_raw")
+
+    def _wrap_call(self, method: str, *args: Any, **kwargs: Any) -> Any:
+        kwargs.pop("description", None)
+        kwargs.pop("fallback", None)
+        cleaned = _unwrap_has_kwargs(kwargs)
+        res = getattr(object.__getattribute__(self, "_raw"), method)(*args, **cleaned)
+        return _PassthroughLocator(res) if res is not None else res
+
+    def locator(
+        self, selector: str, *, description: Any = None, fallback: Any = None, **kwargs: Any
+    ) -> _PassthroughLocator:
+        return self._wrap_call("locator", selector, **kwargs)
+
+    def filter(
+        self, *, description: Any = None, fallback: Any = None, **kwargs: Any
+    ) -> _PassthroughLocator:
+        return self._wrap_call("filter", **kwargs)
+
+    def get_by_role(
+        self, role: Any, *, description: Any = None, fallback: Any = None, **kwargs: Any
+    ) -> _PassthroughLocator:
+        return self._wrap_call("get_by_role", role, **kwargs)
+
+    def get_by_label(
+        self, text: Any, *, description: Any = None, fallback: Any = None, **kwargs: Any
+    ) -> _PassthroughLocator:
+        return self._wrap_call("get_by_label", text, **kwargs)
+
+    def get_by_placeholder(
+        self, text: Any, *, description: Any = None, fallback: Any = None, **kwargs: Any
+    ) -> _PassthroughLocator:
+        return self._wrap_call("get_by_placeholder", text, **kwargs)
+
+    def get_by_text(
+        self, text: Any, *, description: Any = None, fallback: Any = None, **kwargs: Any
+    ) -> _PassthroughLocator:
+        return self._wrap_call("get_by_text", text, **kwargs)
+
+    def get_by_test_id(
+        self, test_id: Any, *, description: Any = None, fallback: Any = None, **kwargs: Any
+    ) -> _PassthroughLocator:
+        return self._wrap_call("get_by_test_id", test_id, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            raw = object.__getattribute__(self, "_raw")
+        except AttributeError:
+            raise AttributeError(name) from None
+        if name in _PASSTHROUGH_CHAIN_PROPS:
+            return _PassthroughLocator(getattr(raw, name))
+        if name in _PASSTHROUGH_CHAIN_METHODS:
+            return lambda *a, **kw: self._wrap_call(name, *a, **kw)
+        return getattr(raw, name)
+
+
+class _PassthroughFrameLocator:
+    """休眠态轻量 FrameLocator 代理：支持嵌套 frame_locator 与帧内 .native / description 透传。"""
+
+    __slots__ = ("_raw",)
+
+    def __init__(self, raw: Any) -> None:
+        object.__setattr__(self, "_raw", raw)
+
+    @property
+    def native(self) -> Any:
+        return object.__getattribute__(self, "_raw")
+
+    def frame_locator(self, selector: str) -> _PassthroughFrameLocator:
+        return _PassthroughFrameLocator(
+            object.__getattribute__(self, "_raw").frame_locator(selector)
+        )
+
+    def _wrap_call(self, method: str, *args: Any, **kwargs: Any) -> _PassthroughLocator:
+        kwargs.pop("description", None)
+        kwargs.pop("fallback", None)
+        cleaned = _unwrap_has_kwargs(kwargs)
+        return _PassthroughLocator(
+            getattr(object.__getattribute__(self, "_raw"), method)(*args, **cleaned)
+        )
+
+    def locator(
+        self, selector: str, *, description: Any = None, fallback: Any = None, **kwargs: Any
+    ) -> _PassthroughLocator:
+        return self._wrap_call("locator", selector, **kwargs)
+
+    def get_by_role(
+        self, role: Any, *, description: Any = None, fallback: Any = None, **kwargs: Any
+    ) -> _PassthroughLocator:
+        return self._wrap_call("get_by_role", role, **kwargs)
+
+    def get_by_label(
+        self, text: Any, *, description: Any = None, fallback: Any = None, **kwargs: Any
+    ) -> _PassthroughLocator:
+        return self._wrap_call("get_by_label", text, **kwargs)
+
+    def get_by_placeholder(
+        self, text: Any, *, description: Any = None, fallback: Any = None, **kwargs: Any
+    ) -> _PassthroughLocator:
+        return self._wrap_call("get_by_placeholder", text, **kwargs)
+
+    def get_by_text(
+        self, text: Any, *, description: Any = None, fallback: Any = None, **kwargs: Any
+    ) -> _PassthroughLocator:
+        return self._wrap_call("get_by_text", text, **kwargs)
+
+    def get_by_test_id(
+        self, test_id: Any, *, description: Any = None, fallback: Any = None, **kwargs: Any
+    ) -> _PassthroughLocator:
+        return self._wrap_call("get_by_test_id", test_id, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            raw = object.__getattribute__(self, "_raw")
+        except AttributeError:
+            raise AttributeError(name) from None
+        return getattr(raw, name)
+
+
+class _PassthroughPage:
+    """休眠态轻量 Page 代理：零重模块导入、零 DB/报告副作用，兼容全部自愈 POM 写法。"""
+
+    supports_healing_kwargs = True
+    healing_enabled = False
+
+    def __init__(self, raw: Any) -> None:
+        object.__setattr__(self, "_raw", raw)
+
+    @property
+    def native(self) -> Any:
+        return object.__getattribute__(self, "_raw")
+
+    def frame_locator(self, selector: str) -> _PassthroughFrameLocator:
+        return _PassthroughFrameLocator(
+            object.__getattribute__(self, "_raw").frame_locator(selector)
+        )
+
+    def _wrap_call(self, method: str, *args: Any, **kwargs: Any) -> _PassthroughLocator:
+        kwargs.pop("description", None)
+        kwargs.pop("fallback", None)
+        cleaned = _unwrap_has_kwargs(kwargs)
+        return _PassthroughLocator(
+            getattr(object.__getattribute__(self, "_raw"), method)(*args, **cleaned)
+        )
+
+    def locator(
+        self, selector: str, *, description: Any = None, fallback: Any = None, **kwargs: Any
+    ) -> _PassthroughLocator:
+        return self._wrap_call("locator", selector, **kwargs)
+
+    def get_by_role(
+        self, role: Any, *, description: Any = None, fallback: Any = None, **kwargs: Any
+    ) -> _PassthroughLocator:
+        return self._wrap_call("get_by_role", role, **kwargs)
+
+    def get_by_label(
+        self, text: Any, *, description: Any = None, fallback: Any = None, **kwargs: Any
+    ) -> _PassthroughLocator:
+        return self._wrap_call("get_by_label", text, **kwargs)
+
+    def get_by_placeholder(
+        self, text: Any, *, description: Any = None, fallback: Any = None, **kwargs: Any
+    ) -> _PassthroughLocator:
+        return self._wrap_call("get_by_placeholder", text, **kwargs)
+
+    def get_by_text(
+        self, text: Any, *, description: Any = None, fallback: Any = None, **kwargs: Any
+    ) -> _PassthroughLocator:
+        return self._wrap_call("get_by_text", text, **kwargs)
+
+    def get_by_test_id(
+        self, test_id: Any, *, description: Any = None, fallback: Any = None, **kwargs: Any
+    ) -> _PassthroughLocator:
+        return self._wrap_call("get_by_test_id", test_id, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            raw = object.__getattribute__(self, "_raw")
+        except AttributeError:
+            raise AttributeError(name) from None
+        return getattr(raw, name)
+
+
 @pytest.fixture
 def healing_page(
     selfheal_settings: Any,
@@ -520,10 +786,10 @@ def healing_page(
     _selfheal_context: Any,
     request: pytest.FixtureRequest,
 ) -> Any:
-    """公开函数级自愈页面夹具（默认休眠态透传原生 Playwright Page，零 DB/报告副作用）。"""
+    """公开函数级自愈页面夹具（默认休眠态返回零重依赖透传代理，零 DB/报告副作用且兼容 .native / description）。"""
     raw_page = _selfheal_context.new_page()
     if not is_plugin_active(request.config):
-        yield raw_page
+        yield _PassthroughPage(raw_page)
         return
     from selfheal.plugin.healing_page import HealingPage
 

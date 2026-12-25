@@ -124,6 +124,21 @@ class ElementClip:
     clip_height: float
 
 
+def _frame_locator_chain(page: Any, frame_chain: Sequence[str]) -> tuple[Any, ...]:
+    """沿 frame_chain 收集从外到内的全部 FrameLocator（含中间层），供跨帧隐私遮罩使用。"""
+    if page is None or not frame_chain:
+        return ()
+    scopes: list[Any] = []
+    cur = page
+    try:
+        for frame_sel in frame_chain:
+            cur = cur.frame_locator(frame_sel)
+            scopes.append(cur)
+    except Exception:  # noqa: BLE001
+        return tuple(scopes)
+    return tuple(scopes)
+
+
 def resolve_real_frame(
     page: Any,
     frame_chain: Sequence[str] | str,
@@ -330,15 +345,7 @@ def capture_element_clip(
         if rel_w <= 0.0 or rel_h <= 0.0:
             return None
 
-        extra_scopes: tuple[Any, ...] = ()
-        if fc:
-            try:
-                fl = page
-                for frame_sel in fc:
-                    fl = fl.frame_locator(frame_sel)
-                extra_scopes = (fl,)
-            except Exception:  # noqa: BLE001
-                extra_scopes = ()
+        extra_scopes = _frame_locator_chain(page, fc) if fc else ()
 
         raw = screenshot_with_safe_mask(
             page,
@@ -594,14 +601,19 @@ class SceneCollector:
         scene = Scene(url=self._safe_url(), frame_chain=fc_str)
         if fc:
             target_fl, real_frame = resolve_real_frame(self._page, fc)
-            extra_scopes = (target_fl,) if target_fl is not None else ()
-            scene.screenshot = self._safe_screenshot(extra_mask_scopes=extra_scopes)
             if real_frame is not None:
+                # 包含全部中间层与目标帧，避免嵌套 iframe 中间层密码框在全页截图中明文暴露
+                extra_scopes = _frame_locator_chain(self._page, fc) or (
+                    (target_fl,) if target_fl is not None else ()
+                )
+                scene.screenshot = self._safe_screenshot(extra_mask_scopes=extra_scopes)
                 scene.dom_snapshot = self._safe_dom(real_frame)
                 self._try_native_cross_check(scene, scope=real_frame)
             else:
-                # 不可达 / 跨域 / detached iframe：立即安全降级，绝不回退到 target_fl.locator(...).evaluate_all
-                # 避免白白卡满 Playwright 30s 默认超时。
+                # 不可达 / 跨域 / detached iframe：绝不把不可达 target_fl 送入 mask，也绝不回退
+                # target_fl.locator(...).evaluate_all，避免白白卡满 Playwright 30s 默认超时。
+                parent_scopes = _frame_locator_chain(self._page, fc[:-1]) if len(fc) > 1 else ()
+                scene.screenshot = self._safe_screenshot(extra_mask_scopes=parent_scopes)
                 logger.warning(
                     "跳过不可达 iframe 内部 DOM/候选采集（frame_chain=%s），保持优雅降级", fc_str
                 )

@@ -2,7 +2,7 @@
 # 本项目统一使用 UTF-8（无 BOM）编码。
 """OpenAI 兼容视觉模型（VLM）客户端。
 
-qwen3-vl-flash 等多模态模型走 OpenAI 兼容端点；analyze_image 把 base64 图片经
+qwen3-vl-plus 等多模态模型走 OpenAI 兼容端点；analyze_image 把 base64 图片经
 chat completions（content 数组含 image_url）发给模型，返回文本分析。
 openai SDK 惰性导入，缺失时抛 UnavailableError，由上层优雅降级（决策 D7）。
 

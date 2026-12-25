@@ -459,25 +459,38 @@ def reindex_embeddings(
             last_rowid = int(rows[-1]["_rid"])
             texts = [str(row["semantic_text"]) for row in rows]
             vectors = embedding.embed_many(texts)
-            updates: list[tuple[bytes, str, int]] = []
+            updates: list[tuple[bytes, str, int, str, str]] = []
             for row, vec in zip(rows, vectors, strict=False):
                 if embedding.is_comparable(vec):
-                    updates.append((vec, target_version, int(row["_rid"])))
+                    updates.append(
+                        (
+                            vec,
+                            target_version,
+                            int(row["_rid"]),
+                            str(row["semantic_text"]),
+                            target_version,
+                        )
+                    )
                 else:
                     skipped += 1
             if updates:
                 conn.execute("BEGIN IMMEDIATE")
                 try:
-                    conn.executemany(
-                        "UPDATE repairs SET embedding = ?, embedding_version = ? WHERE rowid = ?",
+                    # 乐观并发锁：仅当 semantic_text 未被并发进程篡改且版本仍旧时才覆盖（防 Lost Update）
+                    cur = conn.executemany(
+                        "UPDATE repairs SET embedding = ?, embedding_version = ?"
+                        " WHERE rowid = ? AND semantic_text = ?"
+                        "   AND COALESCE(embedding_version, '') != ?",
                         updates,
                     )
                     conn.execute("COMMIT")
-                except Exception:
+                except BaseException:
                     if conn.in_transaction:
                         conn.execute("ROLLBACK")
                     raise
-                updated += len(updates)
+                updated += (
+                    cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else len(updates)
+                )
             batches += 1
 
         return {

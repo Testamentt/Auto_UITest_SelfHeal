@@ -12,6 +12,8 @@ dom.build_stable_selector 生成），编造的定位器直接拒绝。
 
 from __future__ import annotations
 
+from collections.abc import Collection
+
 from selfheal.agent.confidence import KEY_VISUAL, calibrate
 from selfheal.agent.strategies.base import RepairCandidate, RepairStrategy
 from selfheal.agent.strategies.heuristic import score_selector
@@ -35,23 +37,33 @@ _MAX_VISUAL_CANDIDATES = 80
 class VisualStrategy(RepairStrategy):
     name = "visual"
 
-    def __init__(self, client: VisionClient | None = None):
+    def __init__(
+        self,
+        client: VisionClient | None = None,
+        *,
+        excluded_selectors: Collection[str] = (),
+    ):
         self._client = client
+        self._excluded_selectors = frozenset(s for s in excluded_selectors if s)
 
     def repair(self, scene: Scene, original_selector: str, description: str | None = None):
         if self._client is None or not description or not scene.screenshot:
             return None
         # 候选来源优先 Playwright 原生解析（有 page 采集），静态 DOM 快照解析兜底；
-        # 优先保留稳定属性（data-testid/id）齐全的元素并去重限长，防大页面撑爆上下文。
+        # 优先保留稳定属性（data-testid/id）齐全的元素并去重限长，过滤已失败定位器避免浪费 VLM 调用。
         elements = interactive_candidates(scene)
         ordered = sorted(
             elements,
             key=lambda el: bool(el.attr("data-testid")) + bool(el.attr("id")),
             reverse=True,
         )
-        candidates = list(dict.fromkeys(s for el in ordered if (s := build_stable_selector(el))))[
-            :_MAX_VISUAL_CANDIDATES
-        ]
+        candidates = list(
+            dict.fromkeys(
+                s
+                for el in ordered
+                if (s := build_stable_selector(el)) and s not in self._excluded_selectors
+            )
+        )[:_MAX_VISUAL_CANDIDATES]
         if not candidates:
             return None
         prompt = _PROMPT_TEMPLATE.format(

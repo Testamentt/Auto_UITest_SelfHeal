@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from pathlib import Path
@@ -270,13 +271,25 @@ class CalibrationBucketParams(_StrictModel):
 
     @model_validator(mode="after")
     def _validate_isotonic(self) -> CalibrationBucketParams:
+        if (
+            not math.isfinite(self.temperature)
+            or not math.isfinite(self.platt_a)
+            or not math.isfinite(self.platt_b)
+        ):
+            raise ValueError("校准参数 temperature / platt_a / platt_b 必须为有限数值")
         if self.method == "isotonic":
             if len(self.iso_x) < 2 or len(self.iso_x) != len(self.iso_y):
                 raise ValueError("isotonic 校准要求 iso_x 与 iso_y 等长且至少 2 个点")
+            if any(not math.isfinite(x) for x in self.iso_x) or any(
+                not math.isfinite(y) for y in self.iso_y
+            ):
+                raise ValueError("isotonic iso_x / iso_y 不得包含 NaN 或 Inf")
             if any(self.iso_x[i] >= self.iso_x[i + 1] for i in range(len(self.iso_x) - 1)):
                 raise ValueError("isotonic iso_x 必须严格递增（同 x 需先加权合并）")
             if any(not (0.0 <= y <= 1.0) for y in self.iso_y):
                 raise ValueError("isotonic iso_y 必须落在 [0, 1]")
+            if any(self.iso_y[i] > self.iso_y[i + 1] + 1e-12 for i in range(len(self.iso_y) - 1)):
+                raise ValueError("isotonic iso_y 必须单调非递减")
         return self
 
 
@@ -303,7 +316,10 @@ class CalibrationConfig(_StrictModel):
         if self.prob_early_accept <= self.prob_threshold:
             raise ValueError("calibration.prob_early_accept 应 > calibration.prob_threshold")
         for key in self.buckets:
-            if key in _VECTOR_CALIBRATION_BUCKET_PREFIXES:
+            stripped = key.strip()
+            if stripped != key or not stripped:
+                raise ValueError(f"校准桶键 {key!r} 不得为空或含首尾空白")
+            if stripped in _VECTOR_CALIBRATION_BUCKET_PREFIXES:
                 raise ValueError(
                     f"向量策略校准桶键 {key!r} 必须包含非空 embedding_version"
                     f"（格式：{key}@<embedding_version>）"
@@ -580,7 +596,7 @@ DEFAULT_REPLAY_REDACT_PATTERNS: tuple[str, ...] = (
     r"(?<!\d)1[3-9]\d{9}(?!\d)",  # 11 位中国大陆手机号
     r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",  # 邮箱
     r"\bORD-[A-Za-z0-9_-]+\b",  # 订单号 ORD-\w+
-    r"(?i)\b(?:bearer\s+[A-Za-z0-9._~+/=-]{8,}|(?:sk|pk|tok|token|apikey|api_key)[_-]?[A-Za-z0-9._-]{8,})\b",  # Bearer / Token 凭据
+    r"(?i)(?:\bbearer\s+[A-Za-z0-9._~+/=-]{8,}|\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|token)\s*[:=]\s*['\"]?[A-Za-z0-9._~+/=-]{8,}['\"]?|\b(?:sk|pk)[_-][A-Za-z0-9._-]{12,})\b",  # Bearer / 显式键值凭据 / sk- pk- 密钥（不误伤 skip-navigation / skeleton-loader / sku-selector / token-input）
 )
 
 
@@ -642,19 +658,33 @@ class Settings(_StrictModel):
 
 
 def _resolve_relative(raw: str) -> str:
-    """把已知路径字段的**相对**取值解析到 `PROJECT_ROOT`；绝对路径原样返回。
+    """把已知路径字段的**相对**取值解析到 `PROJECT_ROOT`；绝对路径与 SQLite 特殊串原样返回。
 
     - 空串 / 空白：原样返回（空值由消费方判断，不在这里编造路径）；
+    - SQLite 内存库与 URI（`:memory:` / `file:...`）：原样保留，绝不拼进文件系统路径；
     - `~` 展开后再判断绝对性（`Path.is_absolute()` 不认 `~`）；
+    - Windows 下缺盘符根相对路径（`/foo`、`\\foo`）与盘符相对路径（`C:foo`）在 `pathlib` 中
+      `is_absolute()` 为 False 且与 `PROJECT_ROOT` 拼接会静默丢弃 `PROJECT_ROOT`，直接报
+      ``ValueError`` 拦截；
     - 解析失败（非法路径）抛 ``ValueError`` 并带上原值：宁可加载失败，也不返回一个
       看似正常却指向 CWD 的路径（避免静默失败）。
     """
     if not raw or not raw.strip():
         return raw
+    stripped = raw.strip()
+    if stripped == ":memory:" or stripped.startswith("file:"):
+        return stripped
     try:
-        candidate = Path(raw.strip()).expanduser()
-        if candidate.is_absolute():
-            return str(candidate)
+        candidate = Path(stripped).expanduser()
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"配置路径无法解析为绝对路径: {raw!r}（项目根 {PROJECT_ROOT}）") from exc
+    if candidate.is_absolute():
+        return str(candidate)
+    if candidate.drive or candidate.root:
+        raise ValueError(
+            f"配置路径禁止使用缺盘符根相对路径或盘符相对路径（请写相对路径或带盘符绝对路径）: {raw!r}"
+        )
+    try:
         return str((PROJECT_ROOT / candidate).resolve())
     except (OSError, ValueError) as exc:
         raise ValueError(f"配置路径无法解析为绝对路径: {raw!r}（项目根 {PROJECT_ROOT}）") from exc

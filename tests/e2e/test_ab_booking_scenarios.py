@@ -62,19 +62,23 @@ def _ensure_sut(base_url: str) -> None:
 
 
 @pytest.fixture
-def ab_booking_page(request, settings, knowledge, context):
-    """A/B 双变体页面（真实 SUT，匿名会话；不依赖登录凭证）。"""
+def ab_booking_page(request, settings, context):
+    """A/B 双变体页面（真实 SUT，匿名会话；隔离内存知识库，避免污染同会话其他 booking 用例）。"""
+    from selfheal.knowledge.store import KnowledgeStore
     from selfheal.plugin.healing_page import HealingPage  # 惰性导入（装配层在 plugin/）
     from tests.conftest import _session_reporters
 
     _ensure_sut(settings.sut.base_url)
+    isolated_kb = KnowledgeStore()
     if request.param == "disabled":
         page = HealingPage(
-            context.new_page(), settings, knowledge=knowledge, enabled_override=False
+            context.new_page(), settings, knowledge=isolated_kb, enabled_override=False
         )
         page.set_default_timeout(800)  # 旧定位器快速失败，缩短 A 组耗时
     else:
-        page = HealingPage(context.new_page(), settings, knowledge=knowledge, enabled_override=True)
+        page = HealingPage(
+            context.new_page(), settings, knowledge=isolated_kb, enabled_override=True
+        )
     _session_reporters.append(page.reporter)
     yield page
     page.close()

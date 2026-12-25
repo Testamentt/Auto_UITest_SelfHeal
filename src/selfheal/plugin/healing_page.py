@@ -179,8 +179,22 @@ class HealingPage:
         及 `expect` 断言原样透传不自愈，完整边界见类 docstring。
         """
         defined_at = _capture_call_site()
-        spec = LocatorSpec.from_selector(selector)
-        raw = self._page.locator(selector, **kwargs)
+        unwrapped = dict(kwargs)
+        spec_opts: dict[str, Any] = {}
+        for key in ("has", "has_not"):
+            if key in unwrapped and unwrapped[key] is not None:
+                unwrapped[key] = getattr(unwrapped[key], "native", unwrapped[key])
+                spec_opts[key] = "*"
+        for key in ("has_text", "has_not_text"):
+            if key in unwrapped and unwrapped[key] is not None:
+                spec_opts[key] = unwrapped[key]
+        base_spec = LocatorSpec.from_selector(selector)
+        spec = (
+            LocatorSpec.create(base_spec.kind, base_spec.value, options=spec_opts)
+            if spec_opts
+            else base_spec
+        )
+        raw = self._page.locator(selector, **unwrapped)
         return self._wrap_locator(
             raw,
             spec,
@@ -190,14 +204,12 @@ class HealingPage:
         )
 
     def frame_locator(self, selector: str) -> Any:
-        """返回跨 iframe 自愈代理 `HealingFrameLocator`（关闭自愈时原样透传原生 FrameLocator）。
+        """返回跨 iframe 自愈代理 `HealingFrameLocator`（关闭自愈时仍保留轻包装透传，确保 .native / description 一致）。
 
         支持任意嵌套 `.frame_locator(...)` 与帧内自愈定位；断言请使用
         `page.frame_locator(...).locator(...).native`。
         """
         raw = self._page.frame_locator(selector)
-        if not self._enabled:
-            return raw
         return HealingFrameLocator(
             raw,
             self._page,

@@ -119,7 +119,7 @@ def save_labels(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
         _validate_human_label(row.get("human_label"))
         lines.append(json.dumps(dict(row), ensure_ascii=False))
     content = ("\n".join(lines) + "\n") if lines else ""
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{id(rows):x}.tmp")
     try:
         tmp.write_text(content, encoding="utf-8")
         os.replace(tmp, path)
@@ -147,7 +147,19 @@ def _load_import_source(source_path: Path) -> list[dict[str, Any]]:
         for rec in records:
             if not isinstance(rec, dict):
                 continue
+            # 过滤非修复记录（升级人工/高风险豁免/dry_run/无策略/无新定位器），避免污染标注队列
+            if rec.get("escalate") or rec.get("root_cause") in (
+                "rounds_exhausted",
+                "high_risk_page_excluded",
+                "dry_run",
+            ):
+                continue
+            if not rec.get("strategy") or not rec.get("new_selector"):
+                continue
             strategy = _normalize_record_strategy(rec)
+            raw_conf = rec.get("raw_confidence")
+            if raw_conf is None:
+                raw_conf = rec.get("confidence")
             imported.append(
                 {
                     "sample_id": build_healing_record_sample_id(rec),
@@ -155,7 +167,7 @@ def _load_import_source(source_path: Path) -> list[dict[str, Any]]:
                     "caliber": "runtime_e2e",
                     "strategy": strategy,
                     "embedding_version": str(rec.get("embedding_version") or ""),
-                    "raw_confidence": round(float(rec.get("confidence") or 0.0), 3),
+                    "raw_confidence": round(float(raw_conf or 0.0), 3),
                     "expected_selector": None,
                     "predicted_selector": rec.get("new_selector"),
                     "human_label": None,  # 严禁自动填充 human_label

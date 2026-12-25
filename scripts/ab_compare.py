@@ -111,8 +111,14 @@ def collect_count(variant: str, scenario_file: str = SCENARIO_FILE) -> int:
 
 
 def parse_junit(path: str | Path) -> dict[str, dict[str, float | str]]:
-    """解析 junitxml 文件 → {用例名: {result, time}}。"""
-    return _parse_tree(ET.parse(path).getroot())
+    """解析 junitxml 文件 → {用例名: {result, time}}；文件缺失或损坏返回空字典。"""
+    p = Path(path)
+    if not p.exists():
+        return {}
+    try:
+        return _parse_tree(ET.parse(p).getroot())
+    except ET.ParseError:
+        return {}
 
 
 def parse_junit_from_str(text: str) -> dict[str, dict[str, float | str]]:
@@ -168,7 +174,9 @@ def build_rows(
         b = junit_healing.get(f"{base}[healing]", {"result": "未运行", "time": 0.0})
         a_res, b_res = str(a["result"]), str(b["result"])
         no_heal_broken = a_res in ("failed", "xfail")  # xfail = 无自愈时预期失败（需人工修复）
-        if no_heal_broken and b_res == "passed":
+        if a_res == "skipped" or b_res == "skipped":
+            value = "—"
+        elif no_heal_broken and b_res == "passed":
             value = "自愈修复 ✓"
         elif no_heal_broken:
             value = "自愈未救回（需人工）"
@@ -189,7 +197,11 @@ def build_rows(
     healed = sum(1 for r in rows if r["value"] == "自愈修复 ✓")
     # 任一轮缺该场景结果（junit 未收集到）→ 该行结论无意义；统计出来供报告显式告警，
     # 避免"部分未运行"的作废表格被当成有效对比（render_markdown 会渲染 ⚠️ 行）。
-    not_run = sum(1 for r in rows if r["no_heal"] == "未运行" or r["with_heal"] == "未运行")
+    not_run = sum(
+        1
+        for r in rows
+        if r["no_heal"] in ("未运行", "skipped") or r["with_heal"] in ("未运行", "skipped")
+    )
     summary = {
         "no_heal_pass": str(sum(1 for r in rows if r["no_heal"] == "passed")),
         "with_heal_pass": str(sum(1 for r in rows if r["with_heal"] == "passed")),
@@ -220,20 +232,27 @@ def build_rows_multi(
     for base in bases:
         a_pass = b_pass = 0
         missing = False
+        skipped = False
         for run in disabled_runs:
             item = run.get(f"{base}[disabled]")
             if item is None:
                 missing = True
+            elif item["result"] == "skipped":
+                skipped = True
             elif item["result"] == "passed":
                 a_pass += 1
         for run in healing_runs:
             item = run.get(f"{base}[healing]")
             if item is None:
                 missing = True
+            elif item["result"] == "skipped":
+                skipped = True
             elif item["result"] == "passed":
                 b_pass += 1
         if missing:
             value = "—（未运行）"
+        elif skipped:
+            value = "—（已跳过）"
         elif a_pass == 0 and b_pass == rounds:
             value = "自愈修复 ✓"
         elif b_pass == 0:
@@ -561,8 +580,8 @@ def main(argv: list[str] | None = None) -> int:
                         shutil.copyfile(HEALING_RECORDS, snapshot)
                         records_paths.append(snapshot)
 
-    if not records_paths:
-        # --skip-run 或本轮无新记录：按轮次优先级选单一数据源，绝不把 ab-records 与 healing-records 双算
+    if not records_paths and args.skip_run:
+        # 仅 --skip-run 时从既有快照重渲染；实跑但本轮未产生新记录时不回退旧快照，避免错读历史数据
         if args.rounds > 1:
             round_snaps = [
                 _round_path(AB_RECORDS_BASE, r, args.rounds) for r in range(1, args.rounds + 1)
@@ -570,7 +589,7 @@ def main(argv: list[str] | None = None) -> int:
             records_paths = [p for p in round_snaps if p.exists()]
         if not records_paths:
             records_paths = [AB_RECORDS_BASE] if AB_RECORDS_BASE.exists() else [HEALING_RECORDS]
-    records = _load_records(records_paths)
+    records = _load_records(records_paths) if records_paths else None
 
     disabled_runs = [
         parse_junit(_round_path(base_disabled, r, args.rounds)) for r in range(1, args.rounds + 1)
@@ -591,9 +610,9 @@ def main(argv: list[str] | None = None) -> int:
         rows, summary = build_rows_multi(disabled_runs, healing_runs)
     else:
         rows, summary = build_rows(disabled_runs[0], healing_runs[0])
-    effective_cost = (
-        records.get("cost") if records and records.get("cost") else None
-    ) or _load_cost()
+    effective_cost = (records.get("cost") if records and records.get("cost") else None) or (
+        _load_cost() if args.skip_run else None
+    )
     report = render_markdown(
         rows, summary, effective_cost, rounds=args.rounds, records=records, caliber=args.caliber
     )

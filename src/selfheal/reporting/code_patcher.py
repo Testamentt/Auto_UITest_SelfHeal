@@ -27,6 +27,7 @@ import ast
 import contextlib
 import difflib
 import logging
+import math
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -148,7 +149,7 @@ class PatchBatchReport:
 
     @property
     def multi_ref_items(self) -> list[PatchResult]:
-        return [r for r in self.results if r.constant_refs]
+        return [r for r in self.results if len(r.constant_refs) >= 2]
 
 
 def is_libcst_available() -> bool:
@@ -346,13 +347,25 @@ def _find_class_by_name(cst: Any, mod: Any, class_name: str) -> Any | None:
     return found[0] if len(found) == 1 else None
 
 
+def _strict_options_equal(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
+    """严格比对语义定位器选项：避免 Python 中 True == 1 / False == 0 造成的跨类型误匹配。"""
+    if set(left.keys()) != set(right.keys()):
+        return False
+    for k, lv in left.items():
+        rv = right[k]
+        if type(lv) is not type(rv) or lv != rv:
+            return False
+    return True
+
+
 def _find_class_constant_assign(
     cst: Any, mod: Any, cls_node: Any, const_name: str
 ) -> tuple[str, Any | None, str | None]:
-    """在类体顶层查找唯一静态字符串常量赋值 → (status, value_node, str_value)。
+    """在类体顶层查找唯一静态字符串常量赋值，并检测类体/方法/同模块属性重赋值 → (status, value_node, str_value)。
 
     status 取值：'ok' | 'missing' | 'reassigned' | 'complex' | 'dynamic'
     """
+    cls_name = cls_node.name.value
     matches: list[tuple[str, Any | None]] = []
     for stmt in cls_node.body.body:
         if not isinstance(stmt, cst.SimpleStatementLine):
@@ -383,6 +396,62 @@ def _find_class_constant_assign(
     kind, val_node = matches[0]
     if kind != "assign" or val_node is None:
         return kind, None, None
+
+    # 检测同类方法内 self/cls.CONST 重赋值，以及同模块 Cls.CONST 重赋值/删除
+    mutated = False
+
+    def _is_attr_mutating(target_node: Any, in_class: bool) -> bool:
+        if (
+            isinstance(target_node, cst.Attribute)
+            and target_node.attr.value == const_name
+            and isinstance(target_node.value, cst.Name)
+        ):
+            rname = target_node.value.value
+            if rname == cls_name or (in_class and rname in ("self", "cls")):
+                return True
+        return False
+
+    class _MutationFinder(cst.CSTVisitor):
+        def __init__(self) -> None:
+            self._class_depth = 0
+
+        def visit_ClassDef(self, node: Any) -> bool | None:
+            if node is cls_node:
+                self._class_depth += 1
+            return True
+
+        def leave_ClassDef(self, node: Any) -> None:
+            if node is cls_node:
+                self._class_depth -= 1
+
+        def visit_AssignTarget(self, node: Any) -> bool | None:
+            nonlocal mutated
+            if _is_attr_mutating(node.target, self._class_depth > 0):
+                mutated = True
+            return True
+
+        def visit_AnnAssign(self, node: Any) -> bool | None:
+            nonlocal mutated
+            if _is_attr_mutating(node.target, self._class_depth > 0):
+                mutated = True
+            return True
+
+        def visit_AugAssign(self, node: Any) -> bool | None:
+            nonlocal mutated
+            if _is_attr_mutating(node.target, self._class_depth > 0):
+                mutated = True
+            return True
+
+        def visit_Del(self, node: Any) -> bool | None:
+            nonlocal mutated
+            if _is_attr_mutating(node.target, self._class_depth > 0):
+                mutated = True
+            return True
+
+    mod.visit(_MutationFinder())
+    if mutated:
+        return "reassigned", None, None
+
     ok, scalar = _extract_static_scalar(cst, mod, val_node)
     if not ok or not isinstance(scalar, str):
         return "dynamic", None, None
@@ -399,7 +468,7 @@ def _collect_class_constant_refs(
     positions: Mapping[Any, Any],
     parents: Mapping[Any, Any],
 ) -> tuple[ConstantRef, ...]:
-    """统计同类（及同模块直接子类）中 self/cls.CONST 与全模块 Cls.CONST 的全部读引用。"""
+    """统计同类（及同模块直接子类）中 self/cls.CONST、类体裸名 CONST、全模块 Cls.CONST 及已知实例 obj.CONST 的全部读引用。"""
     cls_name = cls_node.name.value
     # 收集同模块内自身及直接/间接继承自 cls_name 的类节点
     owner_classes: set[Any] = {cls_node}
@@ -425,8 +494,46 @@ def _collect_class_constant_refs(
                     changed = True
                     break
 
+    # 收集同模块中显式实例化 `obj = Cls(...)` 的变量名（保守计入 obj.CONST 读引用）
+    instance_names: set[str] = set()
+
+    class _InstFinder(cst.CSTVisitor):
+        def visit_Assign(self, node: Any) -> bool | None:
+            if (
+                isinstance(node.value, cst.Call)
+                and isinstance(node.value.func, cst.Name)
+                and node.value.func.value in owner_names
+            ):
+                for t in node.targets:
+                    if isinstance(t.target, cst.Name):
+                        instance_names.add(t.target.value)
+            return True
+
+        def visit_AnnAssign(self, node: Any) -> bool | None:
+            if (
+                isinstance(node.target, cst.Name)
+                and isinstance(node.value, cst.Call)
+                and isinstance(node.value.func, cst.Name)
+                and node.value.func.value in owner_names
+            ):
+                instance_names.add(node.target.value)
+            return True
+
+    wrapper.module.visit(_InstFinder())
+
     ref_nodes: list[tuple[int, int, Any]] = []
     seen_ids: set[int] = set()
+
+    def _is_in_class_body_direct(node: Any) -> bool:
+        """判断是否位于 owner_classes 类体顶层表达式（未进入方法/嵌套函数）。"""
+        cur = parents.get(node)
+        while cur is not None:
+            if isinstance(cur, (cst.FunctionDef, cst.Lambda)):
+                return False
+            if isinstance(cur, cst.ClassDef):
+                return cur in owner_classes
+            cur = parents.get(cur)
+        return False
 
     class _RefFinder(cst.CSTVisitor):
         def visit_Attribute(self, node: Any) -> bool | None:
@@ -437,7 +544,7 @@ def _collect_class_constant_refs(
             if isinstance(node.value, cst.Name):
                 recv_name = node.value.value
                 matched = False
-                if recv_name in owner_names:
+                if recv_name in owner_names or recv_name in instance_names:
                     matched = True
                 elif recv_name in ("self", "cls"):
                     enc = _find_enclosing_class(cst, node, parents)
@@ -447,6 +554,23 @@ def _collect_class_constant_refs(
                     seen_ids.add(id(node))
                     pos = positions[node]
                     ref_nodes.append((pos.start.line, pos.start.column, node))
+            return True
+
+        def visit_Name(self, node: Any) -> bool | None:
+            if node.value != const_name:
+                return True
+            if _is_assignment_target(cst, node, parents):
+                return True
+            parent = parents.get(node)
+            # 跳过 Attribute.attr（由 visit_Attribute 单独处理）与关键字参数名
+            if isinstance(parent, cst.Attribute) and parent.attr is node:
+                return True
+            if isinstance(parent, cst.Arg) and parent.keyword is node:
+                return True
+            if _is_in_class_body_direct(node) and id(node) not in seen_ids:
+                seen_ids.add(id(node))
+                pos = positions[node]
+                ref_nodes.append((pos.start.line, pos.start.column, node))
             return True
 
     wrapper.visit(_RefFinder())
@@ -590,6 +714,8 @@ def _evaluate_call_candidate(
     positions: Mapping[Any, Any],
     parents: Mapping[Any, Any],
     scopes: Mapping[Any, Any],
+    frozen_module_refs: Mapping[str, tuple[ConstantRef, ...]] | None = None,
+    frozen_class_refs: Mapping[str, tuple[ConstantRef, ...]] | None = None,
 ) -> tuple[_PlannedEdit | None, str | None, str | None, tuple[ConstantRef, ...]]:
     """对单个候选 cst.Call 做完整白名单与常量引用裁决。
 
@@ -653,6 +779,8 @@ def _evaluate_call_candidate(
                 return None, "complex_constant_assignment", const_name, ()
             if str_val != original_selector:
                 return None, None, None, ()
+            if frozen_module_refs is not None and const_name in frozen_module_refs:
+                refs = frozen_module_refs[const_name]
             if len(refs) == 0:
                 return None, "constant_unreferenced_or_external", const_name, ()
             if len(refs) == 1:
@@ -707,9 +835,12 @@ def _evaluate_call_candidate(
                 return None, "complex_constant_assignment", full_name, ()
             if str_val != original_selector:
                 return None, None, None, ()
-            refs = _collect_class_constant_refs(
-                cst, wrapper, cls_node, const_name, rel_file, lines, positions, parents
-            )
+            if frozen_class_refs is not None and full_name in frozen_class_refs:
+                refs = frozen_class_refs[full_name]
+            else:
+                refs = _collect_class_constant_refs(
+                    cst, wrapper, cls_node, const_name, rel_file, lines, positions, parents
+                )
             if len(refs) == 0:
                 return None, "constant_unreferenced_or_external", full_name, ()
             if len(refs) == 1:
@@ -820,8 +951,8 @@ def _evaluate_call_candidate(
         else:
             return None, "unsupported_kwargs_or_star_args", None, ()
 
-    # 校验 CST 中的语义选项与 locator_spec["options"] 严格一致（防错改同行的其他按钮）
-    if parsed_semantic_opts != dict(spec_options):
+    # 校验 CST 中的语义选项与 locator_spec["options"] 严格一致（含类型严格一致，防 True == 1 误匹配）
+    if not _strict_options_equal(parsed_semantic_opts, spec_options):
         return None, None, None, ()
 
     return (
@@ -898,6 +1029,64 @@ def _apply_planned_edit(cst: Any, mod: Any, edit: _PlannedEdit) -> str:
     return mod.visit(_Rewriter()).code
 
 
+def _snapshot_initial_constant_refs(
+    cst: Any,
+    source: str,
+    rel_file: str,
+) -> tuple[dict[str, tuple[ConstantRef, ...]], dict[str, tuple[ConstantRef, ...]]]:
+    """在单文件补丁循环前冻结初始模块常量 / 类常量引用表。
+
+    防止 `--patch-multi-ref` 连续改写同一多引用常量的第 1 处调用点后，
+    后续迭代重解析源码时剩余引用计数缩水为 1 而误改原常量定义。
+    """
+    from libcst.metadata import MetadataWrapper, ParentNodeProvider, PositionProvider, ScopeProvider
+
+    try:
+        mod = cst.parse_module(source)
+        wrapper = MetadataWrapper(mod)
+        positions = wrapper.resolve(PositionProvider)
+        parents = wrapper.resolve(ParentNodeProvider)
+        scopes = wrapper.resolve(ScopeProvider)
+    except Exception:  # noqa: BLE001 - 解析失败交由单条补丁报告 cst_parse_failed
+        return {}, {}
+
+    lines = source.splitlines()
+    mod_refs: dict[str, tuple[ConstantRef, ...]] = {}
+    cls_refs: dict[str, tuple[ConstantRef, ...]] = {}
+
+    class _Scan(cst.CSTVisitor):
+        def visit_Call(self, node: Any) -> bool | None:
+            if isinstance(node.func, cst.Attribute) and node.func.attr.value == _SAME_KIND_METHOD:
+                arg, _ = _extract_primary_arg(node, _SAME_KIND_METHOD)
+                if arg is None:
+                    return True
+                val = arg.value
+                if isinstance(val, cst.Name) and val.value not in mod_refs:
+                    status, _av, _sv, refs = _resolve_module_constant(
+                        cst, wrapper, val, rel_file, lines, positions, parents, scopes
+                    )
+                    if status == "ok":
+                        mod_refs[val.value] = refs
+                elif isinstance(val, cst.Attribute) and isinstance(val.value, cst.Name):
+                    rname = val.value.value
+                    cname = val.attr.value
+                    cls_node = (
+                        _find_enclosing_class(cst, node, parents)
+                        if rname in ("self", "cls")
+                        else _find_class_by_name(cst, wrapper.module, rname)
+                    )
+                    if cls_node is not None:
+                        full = f"{cls_node.name.value}.{cname}"
+                        if full not in cls_refs:
+                            cls_refs[full] = _collect_class_constant_refs(
+                                cst, wrapper, cls_node, cname, rel_file, lines, positions, parents
+                            )
+            return True
+
+    wrapper.visit(_Scan())
+    return mod_refs, cls_refs
+
+
 def _patch_single_proposal_in_source(
     cst: Any,
     source: str,
@@ -910,8 +1099,14 @@ def _patch_single_proposal_in_source(
     locator_kind: str,
     locator_spec: Mapping[str, Any] | None,
     patch_multi_ref: bool,
-) -> tuple[str, PatchResult]:
-    """在内存源码中尝试对单条提案执行 LibCST 改写，返回 ``(new_source, PatchResult)``。"""
+    frozen_module_refs: Mapping[str, tuple[ConstantRef, ...]] | None = None,
+    frozen_class_refs: Mapping[str, tuple[ConstantRef, ...]] | None = None,
+) -> tuple[str, PatchResult, int | None, int]:
+    """在内存源码中尝试对单条提案执行 LibCST 改写。
+
+    返回 ``(new_source, PatchResult, edit_start_line, line_delta)``，供上层同步校正
+    位于改动节点下方的剩余提案目标行号（如多行拼接常量替换为单行字面量）。
+    """
     from libcst.metadata import MetadataWrapper, ParentNodeProvider, PositionProvider, ScopeProvider
 
     try:
@@ -922,13 +1117,18 @@ def _patch_single_proposal_in_source(
         scopes = wrapper.resolve(ScopeProvider)
     except Exception:  # noqa: BLE001 - 源码解析失败直接保守跳过
         logger.warning("LibCST 解析目标文件失败（跳过）：%s", rel_file, exc_info=True)
-        return source, _make_skipped(
-            proposal_id,
-            original_selector,
-            new_selector,
-            "cst_parse_failed",
-            target_file=rel_file,
-            target_line=target_line,
+        return (
+            source,
+            _make_skipped(
+                proposal_id,
+                original_selector,
+                new_selector,
+                "cst_parse_failed",
+                target_file=rel_file,
+                target_line=target_line,
+            ),
+            None,
+            0,
         )
 
     lines = source.splitlines()
@@ -947,13 +1147,18 @@ def _patch_single_proposal_in_source(
 
     wrapper.visit(_CallFinder())
     if not candidate_calls:
-        return source, _make_skipped(
-            proposal_id,
-            original_selector,
-            new_selector,
-            "call_site_not_found",
-            target_file=rel_file,
-            target_line=target_line,
+        return (
+            source,
+            _make_skipped(
+                proposal_id,
+                original_selector,
+                new_selector,
+                "call_site_not_found",
+                target_file=rel_file,
+                target_line=target_line,
+            ),
+            None,
+            0,
         )
 
     planned: list[_PlannedEdit] = []
@@ -973,6 +1178,8 @@ def _patch_single_proposal_in_source(
             positions=positions,
             parents=parents,
             scopes=scopes,
+            frozen_module_refs=frozen_module_refs,
+            frozen_class_refs=frozen_class_refs,
         )
         if edit is not None:
             planned.append(edit)
@@ -980,38 +1187,56 @@ def _patch_single_proposal_in_source(
             skip_hits.append((reason, cname, crefs))
 
     if len(planned) > 1:
-        return source, _make_skipped(
-            proposal_id,
-            original_selector,
-            new_selector,
-            "ambiguous_call_site",
-            target_file=rel_file,
-            target_line=target_line,
+        return (
+            source,
+            _make_skipped(
+                proposal_id,
+                original_selector,
+                new_selector,
+                "ambiguous_call_site",
+                target_file=rel_file,
+                target_line=target_line,
+            ),
+            None,
+            0,
         )
     if len(planned) == 0:
         if skip_hits:
             reason, cname, crefs = skip_hits[0]
-            return source, _make_skipped(
+            return (
+                source,
+                _make_skipped(
+                    proposal_id,
+                    original_selector,
+                    new_selector,
+                    reason,
+                    target_file=rel_file,
+                    target_line=target_line,
+                    constant_name=cname,
+                    constant_refs=crefs,
+                ),
+                None,
+                0,
+            )
+        return (
+            source,
+            _make_skipped(
                 proposal_id,
                 original_selector,
                 new_selector,
-                reason,
+                "call_site_not_found",
                 target_file=rel_file,
                 target_line=target_line,
-                constant_name=cname,
-                constant_refs=crefs,
-            )
-        return source, _make_skipped(
-            proposal_id,
-            original_selector,
-            new_selector,
-            "call_site_not_found",
-            target_file=rel_file,
-            target_line=target_line,
+            ),
+            None,
+            0,
         )
 
     chosen = planned[0]
+    edit_pos = positions.get(chosen.target_node)
+    edit_start_line = edit_pos.start.line if edit_pos is not None else target_line
     updated = _apply_planned_edit(cst, wrapper.module, chosen)
+    line_delta = len(updated.splitlines()) - len(lines)
     diff = "".join(
         difflib.unified_diff(
             source.splitlines(keepends=True),
@@ -1021,18 +1246,23 @@ def _patch_single_proposal_in_source(
             n=2,
         )
     )
-    return updated, PatchResult(
-        proposal_id=proposal_id,
-        original_selector=original_selector,
-        new_selector=new_selector,
-        target_file=rel_file,
-        target_line=target_line,
-        status="applied",
-        action=chosen.action,
-        reason="applied",
-        constant_name=chosen.constant_name,
-        constant_refs=chosen.constant_refs,
-        diff_preview=diff,
+    return (
+        updated,
+        PatchResult(
+            proposal_id=proposal_id,
+            original_selector=original_selector,
+            new_selector=new_selector,
+            target_file=rel_file,
+            target_line=target_line,
+            status="applied",
+            action=chosen.action,
+            reason="applied",
+            constant_name=chosen.constant_name,
+            constant_refs=chosen.constant_refs,
+            diff_preview=diff,
+        ),
+        edit_start_line,
+        line_delta,
     )
 
 
@@ -1078,7 +1308,7 @@ def apply_proposals(
             conf = float(p.get("confidence") or 0.0)
         except (TypeError, ValueError):
             conf = 0.0
-        if conf < min_confidence:
+        if not math.isfinite(conf) or conf < min_confidence:
             results[idx] = _make_skipped(pid, orig, new, "low_confidence")
             continue
         if not new or new == orig:
@@ -1178,23 +1408,35 @@ def apply_proposals(
                 )
             continue
 
-        # 同文件按目标行号降序应用，杜绝上方多行改写导致下方行号漂移
+        # 在单文件循环前冻结初始常量引用计数表，防止 --patch-multi-ref 后续轮次误改共享常量
+        frozen_mod_refs, frozen_cls_refs = _snapshot_initial_constant_refs(
+            cst, original_source, rel_file
+        )
+        # 同文件按目标行号降序应用，并跟踪发生在目标行上方的多行改写（如顶部多行常量）引起的行号偏移
         items_desc = sorted(items, key=lambda it: it["line"], reverse=True)
         working_source = original_source
         file_results: list[tuple[int, PatchResult]] = []
+        line_shifts: list[tuple[int, int]] = []  # (edit_start_line, delta)
         for it in items_desc:
-            working_source, res = _patch_single_proposal_in_source(
+            effective_line = it["line"] + sum(
+                delta for edit_line, delta in line_shifts if edit_line < it["line"]
+            )
+            working_source, res, edit_start_line, line_delta = _patch_single_proposal_in_source(
                 cst,
                 working_source,
                 proposal_id=it["pid"],
                 rel_file=rel_file,
-                target_line=it["line"],
+                target_line=effective_line,
                 original_selector=it["orig"],
                 new_selector=it["new"],
                 locator_kind=it["locator_kind"],
                 locator_spec=it["locator_spec"],
                 patch_multi_ref=patch_multi_ref,
+                frozen_module_refs=frozen_mod_refs,
+                frozen_class_refs=frozen_cls_refs,
             )
+            if res.status == "applied" and edit_start_line is not None and line_delta != 0:
+                line_shifts.append((edit_start_line, line_delta))
             file_results.append((it["idx"], res))
 
         has_applied = any(res.status == "applied" for _, res in file_results)

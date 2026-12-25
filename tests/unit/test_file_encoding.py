@@ -19,7 +19,19 @@ _ROOT = Path(__file__).resolve().parents[2]
 
 _PY_SUFFIXES = (".py",)
 _HTML_SUFFIXES = (".md", ".html")
-_HASH_SUFFIXES = (".yml", ".yaml", ".toml", ".example", ".cfg", ".ini", ".sh", ".txt")
+_HASH_SUFFIXES = (
+    ".yml",
+    ".yaml",
+    ".toml",
+    ".example",
+    ".cfg",
+    ".ini",
+    ".sh",
+    ".txt",
+    ".json",
+    ".jsonl",
+    ".ps1",
+)
 _HASH_NAMES = (".gitignore", ".gitattributes", ".editorconfig")
 
 _SKIP_PREFIXES = ("docs/archive/",)

@@ -47,6 +47,9 @@ class HealingRecord:
     trace_path: str | None = None
     # 阶段 5 跨 iframe 规范帧链（主 frame 为 ""，非空如 "frame:#outer >> frame:#inner"）。
     frame_chain: str = ""
+    # 校准闭环字段：记录校准/封顶前的原始置信度与向量版本（供 label_eval_cases / calibrate_confidence 消费）。
+    raw_confidence: float | None = None
+    embedding_version: str | None = None
 
     def __post_init__(self) -> None:
         self.defined_at = CallSite.from_mapping(self.defined_at)

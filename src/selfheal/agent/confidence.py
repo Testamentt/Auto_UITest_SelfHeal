@@ -107,6 +107,8 @@ def calibrate(strategy_key: str, raw: float, *, shrink_self_reported: bool = Fal
     未知策略键按恒等处理并保持值域（防御：新策略忘登记不改变行为，而非抛异常）。
     raw 必须为 [0, 1] 内数值（调用方策略已做护栏校验）；越界按原值返回并保留 round 精度。
     """
+    if not isinstance(raw, (int, float)) or isinstance(raw, bool) or not math.isfinite(float(raw)):
+        return 0.0
     fn = CALIBRATORS.get(strategy_key, _identity)
     effective = fn(raw, shrink_self_reported)
     # 防御值域漂移：收缩/校准实现不得把有效置信度推出 [0, 1]（如出现则钳制，不静默吞掉）
@@ -203,7 +205,13 @@ def apply_bucket_calibration(
       返回 `(min(raw, uncalibrated_prob_cap), False)`；
     - 匹配有效已校准桶：按 `temperature` / `platt` / `isotonic` / `identity` 映射并返回 `True`。
     """
-    clamped = min(max(float(raw), 0.0), 1.0)
+    try:
+        numeric = float(raw)
+    except (TypeError, ValueError):
+        return 0.0, False
+    if not math.isfinite(numeric):
+        return 0.0, False
+    clamped = min(max(numeric, 0.0), 1.0)
     if cal_cfg is None or not cal_cfg.enabled:
         return round(clamped, 3), False
     bkey = calibration_bucket_key(calibration_key, embedding_version)

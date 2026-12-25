@@ -25,14 +25,15 @@ pytestmark = [pytest.mark.e2e, pytest.mark.live]
 
 @pytest.fixture(autouse=True)
 def _require_llm_env():
-    """无 OPENAI_API_KEY → 跳过（由模块级 skip 改为用例级 skip）。
+    """按实际配置读取 `llm.api_key_env`；未配置 key 或禁用 LLM → 用例级 skip（收集恒可见）。"""
+    from selfheal.config import load_settings
 
-    模块级 skip 会让本模块在无 key 环境**收集不到**任何用例，`-m live` 的隔离
-    就无从验证、也看不见"哪些用例要付费"；改为 fixture 级 skip 后：收集恒可见，
-    运行仍安全跳过（语义不变：无 key 不跑真实模型）。
-    """
-    if not os.getenv("OPENAI_API_KEY"):
-        pytest.skip("未设置 OPENAI_API_KEY，跳过真实 LLM 冒烟")
+    cfg = load_settings().llm
+    if not cfg.enabled:
+        pytest.skip("当前配置 llm.enabled=false，跳过真实 LLM 冒烟")
+    key_env = cfg.api_key_env or "OPENAI_API_KEY"
+    if not os.getenv(key_env):
+        pytest.skip(f"未设置 {key_env}，跳过真实 LLM 冒烟")
 
 
 def test_semantic_healing_smoke(healing_page):

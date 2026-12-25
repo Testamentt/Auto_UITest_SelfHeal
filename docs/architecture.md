@@ -21,9 +21,11 @@ Agent 层      agent/              编排器、诊断器、分桶置信度校准
 
 依赖方向由 `tests/unit/test_layering.py` 做 AST 静态强制（包含 `if TYPE_CHECKING:` 块）：
 
-- `llm/` 与 `knowledge/` 不得依赖 `agent/`。
-- `engine/` 与 `collect/` 只允许依赖 `contracts.py`、`dom/` 与 `config.py`，不得依赖 `agent/`、`knowledge/` 或 `reporting/`。
-- `dom/` 不得依赖 `agent/`、`knowledge/`、`reporting/`、`engine/` 或 `collect/`。
+- `contracts.py` 保持纯标准库中立 DTO；`config.py` 不得依赖任何业务层；`plugin/pytest_plugin.py` 顶层仅允许标准库与 `pytest`（零重导入）。
+- `llm/` 与 `knowledge/` 不得依赖 `agent/`、`plugin/`、`reporting/`、`engine/` 或 `collect/`。
+- `engine/` 与 `collect/` 只允许依赖 `contracts.py`、`dom/` 与 `config.py`，不得依赖 `agent/`、`knowledge/`、`reporting/`、`plugin/` 或 `llm/`。
+- `dom/` 不得依赖任何业务层（`agent/`、`knowledge/`、`reporting/`、`engine/`、`collect/`、`plugin/`、`llm/`）。
+- `reporting/` 不得依赖 `agent/`、`plugin/`、`engine/`、`knowledge/` 或 `llm/`（仅 `reporting/evidence.py` 消费 `collect/collector.py` 的 `ElementClip` DTO；`agent/` 通过 `reporting/hooks.py` 与 `reporting/evidence.py` 输出审计与取证）。
 - 跨层装配只发生在 `plugin/healing_page.py`；引擎通过窄协议（`HealRunner`、`PopupKnowledge`）回调上层能力，避免分层倒置（D19）。
 
 ## 自愈闭环与执行链路
@@ -153,8 +155,8 @@ flowchart TD
 | 快速探测耗时收益（单条失效用例） | `python scripts/benchmark_probe.py` | 关闭 34.72s → 开启 7.09s（-80%） | 同机仅切换 `SELFHEAL_PROBE_DISABLED`；[probe-benchmark.md](evidence/probe-benchmark.md) |
 | 快速探测耗时收益（全量常规 e2e） | `python scripts/benchmark_probe.py --full` | 关闭 726.53s → 开启 169.94s（-77%） | 含固定浏览器开销，与单条口径不可直接换算；[probe-benchmark.md](evidence/probe-benchmark.md) |
 | 模型端点韧性演示（持续 429，15 次调用） | `python scripts/resilience_demo.py` | 仅重试 31.55s（45 请求）→ 重试 + 熔断 6.30s（9 请求 / 12 熔断短路，-80%） | 模拟故障延时演示，两组均终态失败 15 次；[resilience-demo.md](evidence/resilience-demo.md) |
-| 修复简报人审字段覆盖 | `python scripts/heal_brief.py` | 10 条样本输出 11 字段视图（3 个未采集字段如实标注「未采集」） | 只读渲染 `reports/healing-records.json`；[heal-brief-sample.md](evidence/heal-brief-sample.md) |
-| 回归测试基线（2026-12-19 阶段 5 收官） | `pytest -m unit` / 常规 e2e | `unit` 923 passed；常规 `e2e` 43 passed / 0 xfailed | CI 每次提交在 `unit`（`[dev,llm,patch]`）+ `e2e` 两个 job 强制校验（`unit` 已在阻断 `fastembed` 条件下 923/923 全绿，含 `pytester.runpytest_subprocess` 真实 `pytest11` 休眠零重导入与 5 项跨 `iframe`/Shadow DOM 实机 E2E） |
+| 修复简报人审字段覆盖 | `python scripts/heal_brief.py` | 10 条历史归档样本输出 11 字段视图（阶段 1 归因接入前的旧样本 3 字段如实标「未采集」，当前运行时全量采集 `defined_at`/`invoked_at`/`test_nodeid`） | 只读渲染 `reports/healing-records.json`；[heal-brief-sample.md](evidence/heal-brief-sample.md) |
+| 回归测试基线（2026-12-25 全量审阅与深度测试收官） | `pytest -m unit` / 常规 e2e / `-m booking` | `unit` 969 passed；常规 `e2e` 49 passed / 0 xfailed；`-m booking` 10 passed / 6 xfailed | CI 每次提交在 `unit`（`[dev,llm,patch]`）+ `e2e` 两个 job 强制校验（`unit` 已在阻断 `fastembed` 条件下 969/969 全绿、阻断 `libcst` 条件下优雅降级 0 failed，覆盖真浏览器 `pytest11` 子进程插件、运行时校准、3 层嵌套 `iframe`/Closed Shadow DOM、L1 失败零孤儿与真实 LibCST POM 补丁闭环） |
 
 ### 区域 2：受控基准评测指标（Controlled Benchmarks）
 
@@ -176,5 +178,5 @@ flowchart TD
 | 真自愈率（`verified_rate`） | `verified / success`（仅在成功记录中区分真自愈与 `flaky`） | `reporting/metrics.py` |
 | 策略分布 / 根因分布 | 各 `strategy` 与 `root_cause` 在记录中的计数分布 | `reporting/metrics.py` |
 | 需人工升级（`escalate`） | `escalate == True` 的记录单列统计，不计入成功数与真自愈/flaky 分母 | `reporting/dashboard.py`、`scripts/heal_brief.py` |
-| 误愈率 | A/B 对比中自愈通过但触发错误目标的占比 | `scripts/ab_compare.py` |
+| 误愈率（`misheal_rate`） | `flaky / success`（原定位器已恢复可用 = 偶发变绿，不算真修复） | `scripts/ab_compare.py` |
 | 模型成本（`cost_summary`） | 按真实请求数 `llm_attempts` / `vlm_attempts`（含重试、不含熔断短路）乘单价估算 | `reporting/hooks.py`、`reporting/fix_proposals.py` |

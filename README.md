@@ -63,7 +63,7 @@ AutoAiSelfHeal 围绕 Playwright 执行超时后的自动恢复与风险控制�
 
 框架通过默认休眠的 `pytest11` 插件（`auto_ai_selfheal = "selfheal.plugin.pytest_plugin"`）与 `HealingPage` / `HealingFrameLocator` 代理对象接入，不修改 Playwright 全局行为（D5 / D34）：
 
-- **默认休眠、顶层零重导入**：外部工程安装后不传 `--selfheal` 时插件完全休眠（`pytest --collect-only` 零重模块导入、零 DB/报告产物，即使请求 `healing_page` 也仅返回原生 `Page`）；显式传 `--selfheal` 即开箱启用 `selfheal_settings` / `healing_page` 两个公开夹具（不覆写 `pytest-playwright` 的 `page` 夹具）。
+- **默认休眠、顶层零重导入**：外部工程安装后不传 `--selfheal` 时插件完全休眠（`pytest --collect-only` 零重模块导入、零 DB/报告产物；即使请求 `healing_page` 也仅返回零重依赖轻量透传代理，原样透传原生 Playwright 行为同时兼容 `description` / `fallback` / `.native` 写法，守住 D5 开关自愈 POM 零改动）；显式传 `--selfheal` 即开箱启用 `selfheal_settings` / `healing_page` 两个公开夹具（不覆写 `pytest-playwright` 的 `page` 夹具）。
 - **跨 `iframe` 与 open Shadow DOM 自愈**：开启自愈时代理 `locator(sel, description=..., fallback=...)`、5 个常用语义入口（`get_by_role` / `get_by_label` / `get_by_placeholder` / `get_by_text` / `get_by_test_id`）、任意嵌套 `frame_locator(...)`（含跨帧 L1 隔离与跨帧密码框遮罩、跨域/不可达快速降级）及链式派生上的 10 个核心交互动作，并原生穿透嵌套 open Shadow DOM（自动禁用不可穿透的 XPath）。
 - **断言刻意不自愈**：断言须使用 `expect(locator(...).native)`、`expect(get_by_*(...).native)`、`expect(page.frame_locator(...).locator(...).native)`（勿把 `HealingFrameLocator.native` 传给 `expect()`）或 `BasePage.expect_text()`，防止掩盖真实业务缺陷。
 
@@ -201,7 +201,7 @@ AutoAiSelfHeal/
 │   └── reporting/                # 展示层：Allure 桥、指标、离屏视觉取证（evidence.py）、HTML 看板、LibCST 补丁（code_patcher.py）与修复建议
 ├── tests/
 │   ├── conftest.py               # 仓内基座与 SUT fixtures、基线守卫、xdist 聚合
-│   ├── unit/                     # 单元测试（-m unit，含分层/编码/卫生/pytester 插件守卫）
+│   ├── unit/                     # 单元测试（-m unit，含分层/编码/配置/pytester 插件守卫）
 │   ├── fixtures/eval/            # 阶段 2 浏览器归档结构化快照与 30 条离线评测样本集
 │   └── e2e/                      # 演示页、弹窗页、风控边界、语义定位器、跨 iframe/Shadow DOM、双口径挑战与票多星 pages/api
 ├── scripts/                      # 初始化、A/B 对比、离线评测、标注与三档校准、基准、简报、知识库运维、PR 与通知

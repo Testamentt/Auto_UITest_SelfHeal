@@ -255,7 +255,7 @@ def test_e2e_baseline_violation_flags_dry_run():
     violation = e2e_baseline_violation(_fake_settings(dry_run=True))
     assert violation is not None
     assert "本机配置会污染 e2e" in violation and "dry_run" in violation
-    assert "--no-selfheal" in violation  # 给出显式 CLI 覆盖的出路
+    assert "--selfheal-disable" in violation  # 给出显式 CLI 覆盖的出路
 
 
 def test_e2e_baseline_violation_flags_disabled_healing():

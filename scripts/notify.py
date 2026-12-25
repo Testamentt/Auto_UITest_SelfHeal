@@ -23,7 +23,9 @@ import argparse
 import json
 import logging
 import os
+import re
 import sys
+import urllib.parse
 import urllib.request
 from collections import Counter
 from datetime import datetime, timezone
@@ -151,11 +153,36 @@ def _business_error(provider: str, body: bytes) -> str | None:
     return f"errcode={errcode} errmsg={errmsg}"
 
 
-def send(url: str, payload: dict[str, Any], timeout_s: float = 10.0, *, provider: str = "") -> bool:
-    """POST JSON 到 webhook；2xx **且业务 errcode 为 0** 才算成功。
+_URL_CREDENTIAL_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
 
-    best-effort：失败记 warning 返回 False，不抛异常、不炸 CI。
+
+def _sanitize_url(url: str) -> str:
+    """脱敏 Webhook URL：剥离 userinfo、query（access_token/key 等）与 fragment。"""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return "<invalid-url>"
+    host = parsed.hostname or ""
+    if parsed.port is not None:
+        host = f"{host}:{parsed.port}"
+    return urllib.parse.urlunsplit((parsed.scheme, host, parsed.path, "", ""))
+
+
+def _sanitize_error_text(exc: BaseException) -> str:
+    """清洗异常文本中的完整 URL（防止 HTTPError/URLError 泄露 webhook query token）。"""
+    raw = f"{type(exc).__name__}: {exc}"
+    return _URL_CREDENTIAL_RE.sub(lambda m: _sanitize_url(m.group(0)), raw)
+
+
+def send(url: str, payload: dict[str, Any], timeout_s: float = 10.0, *, provider: str = "") -> bool:
+    """POST JSON 到 webhook；仅允许 http/https，2xx **且业务 errcode 为 0** 才算成功。
+
+    best-effort：失败记脱敏 warning 返回 False，不抛异常、不炸 CI、不泄露 query token。
     """
+    scheme = urllib.parse.urlsplit(url).scheme.lower()
+    if scheme not in ("http", "https"):
+        logger.warning("webhook URL 协议非法（仅允许 http/https）：scheme=%r", scheme)
+        return False
     try:
         req = urllib.request.Request(
             url,
@@ -170,8 +197,12 @@ def send(url: str, payload: dict[str, Any], timeout_s: float = 10.0, *, provider
             logger.warning("webhook 返回业务错误（HTTP 成功但未送达）：%s", error)
             return False
         return True
-    except Exception:  # noqa: BLE001 - 通知失败不影响 CI 结果
-        logger.warning("webhook 推送失败（best-effort 忽略）", exc_info=True)
+    except Exception as exc:  # noqa: BLE001 - 通知失败不影响 CI 结果
+        logger.warning(
+            "webhook 推送失败（url=%s，best-effort 忽略）：%s",
+            _sanitize_url(url),
+            _sanitize_error_text(exc),
+        )
         return False
 
 
@@ -198,7 +229,14 @@ def main(argv: list[str] | None = None) -> int:
     if summary_path.exists():  # 摘要缺失（如 unit 阶段失败）不阻塞告警
         try:
             data = json.loads(summary_path.read_text(encoding="utf-8"))
-            records, cost = data.get("records", []), data.get("cost")
+            if not isinstance(data, dict):
+                raise ValueError(f"摘要顶层应为对象，实得 {type(data).__name__}")
+            raw_records = data.get("records", [])
+            if not isinstance(raw_records, list):
+                raise ValueError(f"records 应为列表，实得 {type(raw_records).__name__}")
+            records = [r for r in raw_records if isinstance(r, dict)]
+            raw_cost = data.get("cost")
+            cost = raw_cost if isinstance(raw_cost, dict) else None
         except Exception:  # noqa: BLE001 - 摘要解析失败降级为空摘要
             logger.warning("摘要文件解析失败（按空摘要告警）", exc_info=True)
             # 降级不静默——摘要内容失真会影响告警判断，必须冒泡到注解面板

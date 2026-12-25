@@ -96,14 +96,29 @@ def pytest_configure(config):
 
 
 @pytest.fixture(scope="session")
-def settings() -> Settings:
-    """会话级配置（从 `config/settings.yaml` 加载，缺失时用默认值）。
+def settings(request) -> Settings:
+    """会话级配置（优先 `--selfheal-config`，否则从 `config/settings.yaml` 加载，缺失时用默认值）。
 
     `SELFHEAL_PROBE_DISABLED=1` 时把 `healing.probe.enabled` 覆盖为 False——供
     `scripts/benchmark_probe.py` 做「探测开/关」对比基准，**无需改仓库配置文件**。
     取不到该字段（老配置对象）时静默跳过，不影响既有用例。
     """
-    loaded = load_settings()
+    from pathlib import Path
+
+    cli_cfg = request.config.getoption("selfheal_config", None)
+    if cli_cfg:
+        raw_path = Path(str(cli_cfg)).expanduser()
+        cfg_path = raw_path if raw_path.is_absolute() else (PROJECT_ROOT / raw_path).resolve()
+        if not cfg_path.exists():
+            raise pytest.UsageError(f"--selfheal-config 指定的配置文件不存在: {cfg_path}")
+        try:
+            loaded = load_settings(cfg_path)
+        except Exception as exc:  # noqa: BLE001
+            raise pytest.UsageError(
+                f"--selfheal-config 配置文件加载或校验失败 ({cfg_path}): {exc}"
+            ) from exc
+    else:
+        loaded = load_settings()
     if os.getenv("SELFHEAL_PROBE_DISABLED"):
         probe = getattr(loaded.healing, "probe", None)
         if probe is not None:
@@ -139,7 +154,7 @@ def e2e_baseline_violation(settings: Settings, cli_selfheal: bool | None = None)
     return (
         "本机配置会污染 e2e：config/settings.yaml（gitignored）里的 "
         + "；".join(polluted)
-        + "。请在本机配置中关闭上述开关，或用 CLI --selfheal / --no-selfheal 显式覆盖"
+        + "。请在本机配置中关闭上述开关，或用 CLI --selfheal / --selfheal-disable 显式覆盖"
         "（显式 CLI 覆盖不算污染）。"
     )
 
@@ -211,21 +226,25 @@ def context(browser_manager, settings, request):
     cli = request.config.getoption("trace_healing")
     trace_enabled = settings.browser.trace if cli is None else cli
     ctx = browser_manager.new_context()
-    if trace_enabled:
-        ctx.tracing.start(
-            **TRACE_RECORDING_KWARGS
-        )  # 与 collector 内联 trace 恢复参数同源（两处取值必须一致）
-    yield ctx
-    if trace_enabled:
-        trace_dir = Path(settings.browser.trace_dir)
-        trace_dir.mkdir(parents=True, exist_ok=True)
-        safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", request.node.name)
-        trace_path = trace_dir / f"trace-{safe}.zip"
-        # trace 保存失败不影响用例结果
-        with contextlib.suppress(Exception):
-            ctx.tracing.stop(path=str(trace_path))
-            _attach_trace_to_allure(trace_path)  # trace 作为证据附件进报告
-    ctx.close()
+    trace_started = False
+    try:
+        if trace_enabled:
+            ctx.tracing.start(
+                **TRACE_RECORDING_KWARGS
+            )  # 与 collector 内联 trace 恢复参数同源（两处取值必须一致）
+            trace_started = True
+        yield ctx
+    finally:
+        if trace_started:
+            trace_dir = Path(settings.browser.trace_dir)
+            trace_dir.mkdir(parents=True, exist_ok=True)
+            safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", request.node.name)
+            trace_path = trace_dir / f"trace-{safe}.zip"
+            # trace 保存失败不影响用例结果
+            with contextlib.suppress(Exception):
+                ctx.tracing.stop(path=str(trace_path))
+                _attach_trace_to_allure(trace_path)  # trace 作为证据附件进报告
+        ctx.close()
 
 
 def _attach_trace_to_allure(trace_path) -> None:
@@ -359,6 +378,7 @@ def _open_booking_page(settings, knowledge, context, request):
         context.new_page(),
         settings,
         knowledge=knowledge,
+        enabled_override=request.config.getoption("selfheal"),
         trace_active=_trace_active_provider(request.config, settings),  # trace 状态显式注入
         test_nodeid=request.node.nodeid,
     )
@@ -462,21 +482,42 @@ def pytest_sessionfinish(session, exitstatus):  # noqa: ARG001 - pytest 钩子�
     本仓保留自身显式报告汇总（并用 `config._selfheal_reports_finalized` 与 pytest11 插件互斥去重），
     确保不传 `--selfheal` 运行 `pytest -m "e2e ..."` 时仍照常产出 `reports/dashboard.html`。
     """
-    # Allure 环境页（--alluredir 启用时写入；会话结束后写，不被 allure-pytest 清理）
+    # Allure 环境页（--alluredir 启用时仅主进程写入，避免 xdist worker 并发覆写）
     try:
         results_dir = session.config.getoption("allure_report_dir", None)
-        if results_dir:
-            # 把 CLI 实际生效的 trace 开关写进环境页（此前只写配置值，--trace-healing
-            # 覆盖时报告显示 False 而附件里却有 trace，审计口径相反）
+        if results_dir and not is_xdist_worker(session.config):
+            from pathlib import Path
+
+            cli_cfg = session.config.getoption("selfheal_config", None)
+            if cli_cfg:
+                raw_path = Path(str(cli_cfg)).expanduser()
+                cfg_path = (
+                    raw_path if raw_path.is_absolute() else (PROJECT_ROOT / raw_path).resolve()
+                )
+                eff_settings = load_settings(cfg_path) if cfg_path.exists() else load_settings()
+            else:
+                eff_settings = load_settings()
+            cli_selfheal = session.config.getoption("selfheal", None)
+            if cli_selfheal is not None:
+                eff_settings.healing.enabled = cli_selfheal
             cli_trace = session.config.getoption("trace_healing", None)
-            write_environment(results_dir, load_settings(), trace_enabled=cli_trace)
+            write_environment(results_dir, eff_settings, trace_enabled=cli_trace)
     except Exception:  # noqa: BLE001 - 环境页失败不影响测试结果
         pass
-    records = []
-    stats: dict[str, int] = {}
-    for reporter in _session_reporters:
-        records.extend(reporter.records)
-        for key, value in reporter.stats.items():
-            stats[key] = stats.get(key, 0) + value
-    _finalize_healing_reports(session.config, records, stats, reports_dir=PROJECT_ROOT / "reports")
-    session.config._selfheal_reports_finalized = True
+    try:
+        records = []
+        stats: dict[str, int] = {}
+        for reporter in _session_reporters:
+            records.extend(reporter.records)
+            for key, value in reporter.stats.items():
+                stats[key] = stats.get(key, 0) + value
+        _finalize_healing_reports(
+            session.config,
+            records,
+            stats,
+            reports_dir=PROJECT_ROOT / "reports",
+            base_dir=PROJECT_ROOT,
+        )
+        session.config._selfheal_reports_finalized = True
+    finally:
+        _session_reporters.clear()

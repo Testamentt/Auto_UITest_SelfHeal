@@ -4,6 +4,7 @@
 
 import pytest
 
+from selfheal.agent.context import FixProposal, HealingContext
 from selfheal.agent.orchestrator import HealOutcome, SelfHealOrchestrator
 from selfheal.agent.strategies.semantic import SemanticStrategy
 from selfheal.collect.collector import Scene
@@ -91,10 +92,37 @@ def test_lookup_l1_miss_falls_back_to_find_repair():
 
 
 def test_lookup_l1_hit_bumps_hit_count():
+    """L1 命中后不提前递增 hit_count，待动作重试确认（confirm_reuse_success）后再落库递增。"""
     store = KnowledgeStore()
     case = _store_case(store, text="确定")
     orch = SelfHealOrchestrator(page=None, settings=Settings(), knowledge=store)
-    orch._lookup_knowledge(Scene(url="https://x/pg1"), "#old", "fp", "pg1", _ctx("确定"))
+    hit = orch._fix_gen.lookup_knowledge_with_ref(
+        HealingContext(
+            scene=Scene(url="https://x/pg1"),
+            original_selector="#old",
+            description=None,
+            dom_fingerprint="fp",
+            page_fingerprint="pg1",
+            element_context=_ctx("确定"),
+        )
+    )
+    assert hit is not None
+    # 尚未执行重试确认，hit_count 仍为 0（防未验证复用污染命中计数）
+    assert store.find_by_repair_key(case.repair_key).hit_count == 0
+    ctx = HealingContext(
+        scene=Scene(url="https://x/pg1"),
+        original_selector="#old",
+        description=None,
+        dom_fingerprint="fp",
+        page_fingerprint="pg1",
+        element_context=_ctx("确定"),
+    )
+    out = orch._persister.resolve(
+        ctx,
+        FixProposal(cached_outcome=hit[0], reused_case=hit[1], reused_source="l1"),
+    )
+    assert out.reuse_id is not None
+    orch.confirm_reuse_success(out.reuse_id)
     assert store.find_by_repair_key(case.repair_key).hit_count == 1
 
 

@@ -561,7 +561,7 @@ def test_l1_and_l3_reuse_failure_unified_feedback_and_fresh_evidence(monkeypatch
     )
     page.counts["#l3-target"] = 1
     settings.healing.strategy_order = ["semantic"]
-    out_l3 = orch.run("#old-l3-drifted", description="提交订单", use_knowledge=False)
+    out_l3 = orch.run("#old-l3-drifted", description="提交订单")
     assert out_l3.success and out_l3.new_selector == "#l3-target"
     assert out_l3.attempt_id is not None and out_l3.reuse_id is not None
     assert out_l3.calibration_key == KEY_SEMANTIC_L3

@@ -10,8 +10,7 @@
       "attrs": {
         "data-testid": "secret-pin",
         "id": "secret-pin",
-        "type": "password",
-        "value": "987654"
+        "type": "password"
       },
       "text": "",
       "accessible_name": "",

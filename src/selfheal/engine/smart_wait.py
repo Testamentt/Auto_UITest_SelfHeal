@@ -60,10 +60,13 @@ def wait_until_stable(
     last_box: Any = None
     stable_since: float | None = None
     while True:
-        box = _safe_box(locator)
+        remaining_ms = max(50, int((deadline - time.monotonic()) * 1000))
+        box = _safe_box(locator, timeout_ms=min(1000, remaining_ms))
         now = time.monotonic()
         if box is None:  # 元素暂不可测（如重渲染瞬间），重置稳定计时
             last_box, stable_since = None, None
+        elif stable_ms == 0:
+            return
         elif box == last_box:
             if stable_since is not None and (now - stable_since) * 1000 >= stable_ms:
                 return
@@ -71,12 +74,17 @@ def wait_until_stable(
             last_box, stable_since = box, now
         if now >= deadline:
             raise TimeoutError(f"元素已可见但在 {timeout_ms}ms 预算内未达到稳定状态")
-        time.sleep(poll / 1000)
+        sleep_s = min(poll / 1000, max(0.0, deadline - now))
+        if sleep_s > 0:
+            time.sleep(sleep_s)
 
 
-def _safe_box(locator: Locator) -> Any:
-    """读取 bounding_box，失败返回 None（视为暂不可测）。"""
+def _safe_box(locator: Locator, *, timeout_ms: int = 1000) -> Any:
+    """读取 bounding_box（带短超时防元素 detach 时卡满 30s 默认等待），失败返回 None。"""
     try:
-        return locator.bounding_box()
+        try:
+            return locator.bounding_box(timeout=timeout_ms)
+        except TypeError:
+            return locator.bounding_box()
     except Exception:  # noqa: BLE001 - 读取失败按暂不可测处理
         return None

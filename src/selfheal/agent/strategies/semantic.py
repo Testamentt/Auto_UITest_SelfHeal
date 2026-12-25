@@ -319,7 +319,7 @@ class SemanticStrategy(RepairStrategy):
         if query_vec is None:
             logger.debug("L3 跳过：元素自身无语义字段或向量不可比较（不进入知识库检索）")
             return None
-        fetch_k = max(1, 1 + len(self._excluded_selectors))
+        fetch_k = max(3, 1 + len(self._excluded_selectors) * 2)
         if frame_chain:
             hits = self._knowledge.find_semantic(
                 query_vec,
@@ -377,10 +377,10 @@ class SemanticStrategy(RepairStrategy):
                 )
             return None
         if self._accept(case, sim):
-            self._bump(case)
             return RepairCandidate(
                 selector=case.new_selector,
-                # L3 相似度段统一标尺出口（恒等，契约见 agent/confidence.py）
+                # L3 相似度段统一标尺出口（恒等，契约见 agent/confidence.py）；
+                # 热度递增 bump_hit 延迟至引擎重试验证成功后的 confirm_reuse_success，避免脏案例逃逸 prune。
                 confidence=calibrate(KEY_SEMANTIC_L3, sim),
                 strategy=self.name,
                 reused_case=CaseRef.from_case(case),
@@ -536,14 +536,15 @@ class SemanticStrategy(RepairStrategy):
     ) -> RepairCandidate | None:
         if self._client is None or not description:
             return None
-        # 护栏白名单：页面中真实存在、可由 build_stable_selector 生成的稳定定位器。
-        # 候选来源优先 Playwright 原生解析（有 page 采集），静态 DOM 快照解析兜底。
-        candidates = interactive_candidates(scene)
-        real_selectors = {
-            s
-            for el in candidates
+        # 护栏白名单：页面中真实存在、可由 build_stable_selector 生成的稳定定位器；
+        # 同步从送给 LLM 的紧凑 DOM 中剔除已失败定位器，避免浪费模型调用。
+        all_candidates = interactive_candidates(scene)
+        candidates = [
+            el
+            for el in all_candidates
             if (s := build_stable_selector(el)) and s not in self._excluded_selectors
-        }
+        ]
+        real_selectors = {s for el in candidates if (s := build_stable_selector(el))}
         if not real_selectors:
             return None
         # 意图依据闸门（见模块 docstring）：描述与页面候选毫无词元/子串/同义词交集 → 拒绝。

@@ -26,6 +26,7 @@ import html
 import json
 import math
 import os
+import shlex
 import sys
 from dataclasses import fields
 from pathlib import Path
@@ -40,6 +41,9 @@ from selfheal.reporting.metrics import MetricsSnapshot, compute_metrics
 # 审计主表固定列数（展开按钮 + 原定位器 + 新定位器 + 策略 + 置信度 + 根因 + 轮次 + 类型 + 结果）；
 # 空表占位行与展开详情行统一引用本常量，保证 colspan 与 <thead> 列数严格对齐不撑歪布局。
 TABLE_COLSPAN = 9
+
+# --embed-images 单文件内联图片累计字节上限（防大批量或原图降级导致超大 HTML 爆内存）
+EMBED_MAX_TOTAL_BYTES = 2_000_000
 
 _RECORD_FIELD_NAMES = frozenset(f.name for f in fields(HealingRecord))
 
@@ -66,26 +70,37 @@ def _resolve_image_file(raw_path: str, base_dir: Path) -> Path:
     return (base_dir / candidate).resolve()
 
 
+def _is_within_allowed_roots(resolved: Path, base_dir: Path, html_dir: Path | None) -> bool:
+    """路径穿越防线：仅允许读取位于 base_dir 或 html_dir 内的文件。"""
+    roots = [base_dir.resolve()]
+    if html_dir is not None:
+        roots.append(html_dir.resolve())
+    return any(resolved.is_relative_to(root) for root in roots)
+
+
 def _format_image_src(
     raw_path: str | None,
     *,
     embed_images: bool,
     base_dir: Path,
     html_dir: Path | None,
+    embed_budget: list[int] | None = None,
 ) -> tuple[str | None, str | None]:
     """生成 `<img src>` 或返回降级占位原因 → ``(src, fallback_note)``。
 
     - ``embed_images=False``：优先输出相对 ``html_dir`` 的 POSIX 外链路径；
       Windows 跨盘符（如 C: 与 E:）下 ``os.path.relpath`` 会抛 ``ValueError``，
       自动回退 ``resolved.as_uri()``（跨机器/跨盘符分享推荐开启 ``--embed-images``）。
-    - ``embed_images=True``：读取磁盘图片并按魔术字节编码为 ``data:<mime>;base64,...``；
-      文件缺失或不可读时返回 ``(None, note)`` 降级展示占位文案，不崩溃整页。
+    - ``embed_images=True``：严格校验路径位于允许根目录内且魔术字节为合法图片，并受
+      ``EMBED_MAX_TOTAL_BYTES`` 累计体积预算约束；越界、非图片、缺失或超预算时降级展示占位文案。
     """
     if not raw_path or not str(raw_path).strip():
         return None, None
     cleaned = str(raw_path).strip()
     resolved = _resolve_image_file(cleaned, base_dir)
     if embed_images:
+        if not _is_within_allowed_roots(resolved, base_dir, html_dir):
+            return None, f"图片路径越界，已拒绝内联（{cleaned}）"
         if not resolved.is_file():
             return None, f"图片文件不可用（{cleaned}）"
         try:
@@ -93,7 +108,14 @@ def _format_image_src(
         except OSError:
             return None, f"图片读取失败（{cleaned}）"
         fmt = detect_image_format(data)
-        mime = fmt[1] if fmt is not None else "image/png"
+        if fmt is None:
+            return None, f"非合法图片文件，已拒绝内联（{cleaned}）"
+        b64_len = 4 * ((len(data) + 2) // 3)
+        if embed_budget is not None:
+            if embed_budget[0] + b64_len > EMBED_MAX_TOTAL_BYTES:
+                return None, f"超过单文件内联体积上限（2MB），已跳过内联（{cleaned}）"
+            embed_budget[0] += b64_len
+        mime = fmt[1]
         b64 = base64.b64encode(data).decode("ascii")
         return f"data:{mime};base64,{b64}", None
 
@@ -127,9 +149,14 @@ def _render_evidence_card(
     base_dir: Path,
     html_dir: Path | None,
     empty_hint: str,
+    embed_budget: list[int] | None = None,
 ) -> str:
     src, note = _format_image_src(
-        raw_path, embed_images=embed_images, base_dir=base_dir, html_dir=html_dir
+        raw_path,
+        embed_images=embed_images,
+        base_dir=base_dir,
+        html_dir=html_dir,
+        embed_budget=embed_budget,
     )
     esc_title = html.escape(title, quote=True)
     if src:
@@ -151,6 +178,7 @@ def _render_detail_row(
     embed_images: bool,
     base_dir: Path,
     html_dir: Path | None,
+    embed_budget: list[int] | None = None,
 ) -> str:
     """渲染审计行的可展开取证对比抽屉（严格占满 TABLE_COLSPAN 列）。"""
     defined = html.escape(_format_call_site(rec.defined_at), quote=True)
@@ -172,6 +200,7 @@ def _render_detail_row(
         base_dir=base_dir,
         html_dir=html_dir,
         empty_hint="未采集（高风险页豁免、关闭取证或无截图）",
+        embed_budget=embed_budget,
     )
     after_card = _render_evidence_card(
         "命中目标预览（动作前采集）",
@@ -180,11 +209,12 @@ def _render_detail_row(
         base_dir=base_dir,
         html_dir=html_dir,
         empty_hint="无目标预览（未生成新定位器或元素不可见）",
+        embed_budget=embed_budget,
     )
 
     if rec.trace_path:
         raw_trace = str(rec.trace_path).strip()
-        cmd = f"playwright show-trace {raw_trace}"
+        cmd = f"playwright show-trace {shlex.quote(raw_trace)}"
         esc_cmd = html.escape(cmd, quote=True)
         trace_html = (
             '<div class="trace-bar">'
@@ -196,7 +226,7 @@ def _render_detail_row(
     else:
         trace_html = (
             '<div class="trace-bar muted">'
-            "Playwright Trace：未录制（运行 pytest --trace-healing 可启用）"
+            "Playwright Trace：未录制（运行 pytest --selfheal-trace 可启用）"
             "</div>"
         )
 
@@ -280,6 +310,7 @@ def render_dashboard(
     resolved_base = Path(base_dir).resolve() if base_dir is not None else PROJECT_ROOT.resolve()
     resolved_html_dir = Path(html_dir).resolve() if html_dir is not None else None
     metrics = compute_metrics(records)
+    embed_budget = [0] if embed_images else None
     rows: list[str] = []
     for idx, rec in enumerate(records):
         # 口径对齐：未成功（豁免 / dry_run / on_uncertain=fail）既非真自愈也非 flaky，
@@ -329,6 +360,7 @@ def render_dashboard(
                 embed_images=embed_images,
                 base_dir=resolved_base,
                 html_dir=resolved_html_dir,
+                embed_budget=embed_budget,
             )
         )
     body = "\n".join(rows) or f'<tr><td colspan="{TABLE_COLSPAN}">(暂无自愈记录)</td></tr>'
@@ -431,8 +463,28 @@ def render_dashboard(
     setTimeout(function () {{ toast.classList.remove("show"); }}, 1500);
   }}
   function copyText(text, label) {{
+    function fallbackCopy() {{
+      try {{
+        var ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        var ok = document.execCommand && document.execCommand("copy");
+        document.body.removeChild(ta);
+        showToast(ok ? (label + text) : "复制失败，请手动选中复制");
+      }} catch (e) {{
+        showToast("复制失败，请手动选中复制");
+      }}
+    }}
     if (navigator.clipboard && navigator.clipboard.writeText) {{
-      navigator.clipboard.writeText(text).then(function () {{ showToast(label + text); }}).catch(function () {{}});
+      navigator.clipboard.writeText(text).then(function () {{
+        showToast(label + text);
+      }}).catch(fallbackCopy);
+    }} else {{
+      fallbackCopy();
     }}
   }}
   function applyFilters() {{
@@ -557,13 +609,25 @@ def main(argv: list[str] | None = None) -> int:
         default=False,
         help="将取证图片以 base64 data URI 内联为单文件 HTML（跨盘符/跨机器分发推荐）",
     )
+    parser.add_argument(
+        "--base-dir",
+        default=None,
+        help="相对图片路径的解析根目录（默认根据 --records 自动推导或回退 PROJECT_ROOT）",
+    )
     args = parser.parse_args(argv)
     records_path = Path(args.records)
     if not records_path.exists():
         print(f"找不到自愈记录文件：{records_path}", file=sys.stderr)
         return 1
     records, cost = _load_records_payload(records_path)
-    out = write_dashboard(records, args.out, cost=cost, embed_images=args.embed_images)
+    base_dir = args.base_dir
+    if base_dir is None:
+        resolved_rec = records_path.resolve()
+        if resolved_rec.parent.name == "reports":
+            base_dir = resolved_rec.parent.parent
+    out = write_dashboard(
+        records, args.out, cost=cost, embed_images=args.embed_images, base_dir=base_dir
+    )
     mode = "单文件内联 (--embed-images)" if args.embed_images else "相对外链"
     print(f"自愈看板已写入 {out}（{len(records)} 条记录，{mode}，{out.stat().st_size} 字节）")
     return 0

@@ -23,6 +23,11 @@ from selfheal.reporting.code_patcher import apply_proposals
 
 pytestmark = pytest.mark.unit
 
+_requires_libcst = pytest.mark.skipif(
+    not code_patcher.is_libcst_available(),
+    reason="未安装可选依赖 libcst（pip install -e '.[patch]'）",
+)
+
 
 def _proposal(
     file_rel: str,
@@ -59,6 +64,7 @@ def _proposal(
 # --- 1. 同类型替换与注释/格式保留 ---
 
 
+@_requires_libcst
 def test_same_kind_literal_update_preserves_comments_and_kwargs(tmp_path):
     src = (
         "class LoginPage:\n"
@@ -90,6 +96,7 @@ def test_same_kind_literal_update_preserves_comments_and_kwargs(tmp_path):
 # --- 2. 跨类型白名单迁移（消费 locator_spec + 运行期零 TypeError） ---
 
 
+@_requires_libcst
 def test_cross_kind_rewrite_strips_semantic_kwargs_and_executes_zero_typeerror(tmp_path):
     src = (
         "class OrderPage(BasePage):\n"
@@ -156,6 +163,7 @@ def test_cross_kind_rewrite_strips_semantic_kwargs_and_executes_zero_typeerror(t
     assert raw_page.seen == [('[data-testid="order-submit"]', {})]
 
 
+@_requires_libcst
 def test_cross_kind_missing_locator_spec_is_conservatively_skipped(tmp_path):
     """缺 locator_spec 的跨类型旧提案绝不拿规范串硬比对，必须返回 missing_locator_spec。"""
     src = 'def act(page):\n    page.get_by_role("button", name="提交", exact=True).click()\n'
@@ -262,6 +270,7 @@ def test_cross_kind_missing_locator_spec_is_conservatively_skipped(tmp_path):
         ),
     ],
 )
+@_requires_libcst
 def test_conservative_skip_matrix(tmp_path, code_line, expected_reason, kind, spec):
     src = f"import re\ndef act(page, idx=1, prefix='x'):\n    {code_line}\n"
     target = tmp_path / "tests" / "test_skip.py"
@@ -276,6 +285,7 @@ def test_conservative_skip_matrix(tmp_path, code_line, expected_reason, kind, sp
     assert target.read_text(encoding="utf-8") == src
 
 
+@_requires_libcst
 def test_gates_reject_unverified_low_conf_canonical_prefix_and_path_traversal(tmp_path):
     target = tmp_path / "tests" / "t.py"
     target.parent.mkdir(parents=True)
@@ -305,6 +315,7 @@ def test_gates_reject_unverified_low_conf_canonical_prefix_and_path_traversal(tm
 # --- 4. 单模块常量引用计数：单引用更新 / 多引用默认跳过与 --patch-multi-ref / import 跳过 ---
 
 
+@_requires_libcst
 def test_single_ref_module_constant_ignores_shadowed_param_and_updates_in_place(tmp_path):
     src = (
         'SUBMIT_BTN: str = "#submit-old"  # 登录按钮\n'
@@ -334,6 +345,7 @@ def test_single_ref_module_constant_ignores_shadowed_param_and_updates_in_place(
     assert "page.locator(SUBMIT_BTN).click()" in updated
 
 
+@_requires_libcst
 def test_single_ref_class_constant_updates_in_place(tmp_path):
     src = (
         "class LoginPage:\n"
@@ -356,6 +368,7 @@ def test_single_ref_class_constant_updates_in_place(tmp_path):
     assert """    SUBMIT_BTN = '[data-testid="login-ok"]'""" in updated
 
 
+@_requires_libcst
 def test_multi_ref_constant_default_skips_with_lines_and_opt_in_patches_callsite(tmp_path):
     src = (
         "class AdminPage:\n"
@@ -390,6 +403,7 @@ def test_multi_ref_constant_default_skips_with_lines_and_opt_in_patches_callsite
     assert "self.SUBMIT_BTN" in updated_lines[5]
 
 
+@_requires_libcst
 def test_imported_and_dynamic_constants_strictly_skipped_even_with_patch_multi_ref(tmp_path):
     src = (
         "from other_mod import EXT_BTN\n"
@@ -418,6 +432,7 @@ def test_imported_and_dynamic_constants_strictly_skipped_even_with_patch_multi_r
 # --- 5. 同文件多补丁零行号漂移 + ast.parse 语法失败回滚 ---
 
 
+@_requires_libcst
 def test_same_file_multiple_patches_descending_order_no_line_drift(tmp_path):
     src = (
         "def flow(page):\n"
@@ -457,6 +472,7 @@ def test_same_file_multiple_patches_descending_order_no_line_drift(tmp_path):
     assert "#step2-new" in updated
 
 
+@_requires_libcst
 def test_ast_parse_failure_rolls_back_without_writing_disk(tmp_path, monkeypatch):
     src = 'def f(page):\n    page.locator("#old").click()\n'
     target = tmp_path / "tests" / "test_syntax.py"
@@ -474,6 +490,7 @@ def test_ast_parse_failure_rolls_back_without_writing_disk(tmp_path, monkeypatch
     assert target.read_text(encoding="utf-8") == src
 
 
+@_requires_libcst
 def test_duplicate_conflict_and_cross_kind_constant_skip(tmp_path):
     """重复提案去重、同槽位冲突全跳过、语义常量参数保守跳过。"""
     src = (
@@ -518,6 +535,7 @@ def test_duplicate_conflict_and_cross_kind_constant_skip(tmp_path):
 # --- 6. 缺 libcst 优雅降级 & propose_pr --apply-patches 闭环 + Trace 隔离 ---
 
 
+@_requires_libcst
 def test_propose_pr_apply_patches_and_trace_isolation(tmp_path, monkeypatch):
     src = (
         "class PageObj:\n"

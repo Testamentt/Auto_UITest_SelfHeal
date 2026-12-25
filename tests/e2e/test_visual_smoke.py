@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 # 本项目统一使用 UTF-8（无 BOM）编码。
-"""端到端冒烟：真实 VLM 视觉定位（有 DASHSCOPE_API_KEY 且装了 openai 才跑）。
+"""端到端冒烟：真实 VLM 视觉定位（按配置 `vision.api_key_env` 校验 key 且装了 openai 才跑）。
 
 直接构造 VisualStrategy + 真实视觉客户端，对演示页截图做视觉定位，验证
-qwen3-vl-flash 能识别"登录按钮"并返回候选集中真实存在的定位器。
+配置中的多模态视觉模型能识别"登录按钮"并返回候选集中真实存在的定位器。
 无 key / 无 openai 时跳过，不影响 CI。
 
 本模块是**真实模型调用**（外呼付费 API），打 `live` marker——常规 e2e
@@ -26,13 +26,15 @@ except ImportError:
 
 @pytest.fixture(autouse=True)
 def _require_vision_env():
-    """无 DASHSCOPE_API_KEY / 未装 openai → 跳过（模块级 skip → 用例级 skip）。
+    """按实际配置读取 `vision.api_key_env`；未配置 key / 禁用 VLM / 未装 openai → 用例级 skip。"""
+    from selfheal.config import load_settings
 
-    模块级 skip 会在缺依赖的环境**收集不到**用例，`-m live` 隔离无法验证；
-    本模块 `import openai` 本身是容错的（try/except），故收集恒可见、运行仍安全跳过。
-    """
-    if not (os.getenv("DASHSCOPE_API_KEY") and _HAS_OPENAI):
-        pytest.skip("未设置 DASHSCOPE_API_KEY 或未安装 openai（llm extra），跳过真实 VLM 冒烟")
+    cfg = load_settings().vision
+    if not cfg.enabled:
+        pytest.skip("当前配置 vision.enabled=false，跳过真实 VLM 冒烟")
+    key_env = cfg.api_key_env or "DASHSCOPE_API_KEY"
+    if not (os.getenv(key_env) and _HAS_OPENAI):
+        pytest.skip(f"未设置 {key_env} 或未安装 openai（llm extra），跳过真实 VLM 冒烟")
 
 
 def test_visual_locate_login_button(healing_page):

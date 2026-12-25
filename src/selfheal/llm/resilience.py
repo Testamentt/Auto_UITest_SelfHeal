@@ -319,17 +319,14 @@ class _Resilience:
                 self.breaker.record_failure()
             raise
         except UnavailableError:
-            # Fatal / 未归类：不重试、不计入 CLOSED 的失败次数；但若正处在半开探针，
-            # 必须释放探针并回 OPEN（否则熔断器永久卡在 HALF_OPEN）。
-            if self.breaker is not None:
+            # Fatal / 未归类：不重试、不计入 CLOSED 的失败次数；仅当前调用确为半开探针时
+            # 释放探针并回 OPEN（防止并发非探针线程误中断另一线程的半开探针）。
+            if is_probe and self.breaker is not None:
                 self.breaker.probe_failed()
             raise
         except BaseException:
-            # 编程错误 / KeyboardInterrupt / SystemExit 等：同样释放半开探针后原样上抛（不吞异常）。
-            # 刻意用 BaseException 而非 Exception——半开探针若以 KeyboardInterrupt 收场
-            # （pytest 被 Ctrl-C 打断时穿经调用栈），漏释放会让熔断器永久卡在 HALF_OPEN：
-            # 此后所有调用直接短路，冷却时间不再起算，且只能靠重启进程恢复。
-            if self.breaker is not None:
+            # 编程错误 / KeyboardInterrupt / SystemExit 等：仅当前调用确为半开探针时释放后原样上抛。
+            if is_probe and self.breaker is not None:
                 self.breaker.probe_failed()
             raise
         else:
