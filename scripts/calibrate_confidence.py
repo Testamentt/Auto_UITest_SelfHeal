@@ -660,15 +660,21 @@ def calibrate_bucket(
 
 
 def load_labeled_rows(path: Path) -> list[dict[str, Any]]:
-    """读取 `labels.jsonl` 全部样本行（不自动跳过未标注行，由分桶聚合过滤并统计）。"""
+    """读取 `labels.jsonl` 全部样本行（坏 JSON 报精确行号；未标注行交分桶阶段过滤并统计）。"""
     if not path.exists():
         raise FileNotFoundError(f"标注文件不存在: {path}")
     rows: list[dict[str, Any]] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         stripped = line.strip()
         if not stripped:
             continue
-        rows.append(json.loads(stripped))
+        try:
+            obj = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{path}:{lineno} JSON 解析失败: {exc}") from exc
+        if not isinstance(obj, dict):
+            raise ValueError(f"{path}:{lineno} 期望 JSON 对象，实得 {type(obj).__name__}")
+        rows.append(obj)
     return rows
 
 
@@ -687,6 +693,9 @@ def calibrate_dataset(
         "skipped_non_finite": 0,
     }
     for row in rows:
+        if not isinstance(row, Mapping):
+            meta["skipped_unlabeled"] += 1
+            continue
         label = row.get("human_label")
         if not isinstance(label, bool):
             meta["skipped_unlabeled"] += 1
@@ -707,10 +716,17 @@ def calibrate_dataset(
                 continue
         else:
             emb_ver = ""
-        try:
-            raw_val = float(
-                row.get("raw_confidence") if row.get("raw_confidence") is not None else 0.0
+        raw_conf = row.get("raw_confidence")
+        if raw_conf is None or isinstance(raw_conf, bool):
+            meta["skipped_non_finite"] += 1
+            logger.warning(
+                "跳过缺失或非数值置信度样本（sample_id=%s, raw_confidence=%r）",
+                row.get("sample_id"),
+                raw_conf,
             )
+            continue
+        try:
+            raw_val = float(raw_conf)
         except (TypeError, ValueError):
             meta["skipped_non_finite"] += 1
             continue
@@ -719,7 +735,7 @@ def calibrate_dataset(
             logger.warning(
                 "跳过非有限置信度样本（sample_id=%s, raw_confidence=%r）",
                 row.get("sample_id"),
-                row.get("raw_confidence"),
+                raw_conf,
             )
             continue
         scores_list, labels_list = grouped[(cal_key, emb_ver)]
@@ -744,7 +760,8 @@ def render_calibration_report(
         "",
         f"- 总记录数：{meta.get('total_rows', 0)}（已标注 `{meta.get('labeled_rows', 0)}`，"
         f"未标注跳过 `{meta.get('skipped_unlabeled', 0)}`，"
-        f"缺向量版本跳过 `{meta.get('skipped_missing_vector_version', 0)}`）",
+        f"缺向量版本跳过 `{meta.get('skipped_missing_vector_version', 0)}`，"
+        f"缺失/非有限置信度跳过（skipped_non_finite） `{meta.get('skipped_non_finite', 0)}`）",
         f"- 门控门槛：`<50` 恒等未校准、`50–199` Temperature、`>=200` 5-Fold CV 切换需同时满足 "
         f"`cv_ece_gain >= {CV_ECE_MIN_GAIN}` 且 `max_fold_ece_degradation <= {MAX_FOLD_ECE_DEGRADATION}`",
         "",
@@ -760,13 +777,13 @@ def render_calibration_report(
     def _fmt(v: float | None) -> str:
         return f"{v:.4f}" if v is not None else "—"
 
-    for r in results:
-        lines.append(
-            f"| `{r.bucket_key}` | {r.sample_count} ({r.pos_count}/{r.neg_count}) | "
-            f"{r.tier} | {r.status} | `{r.method}` | {_fmt(r.baseline_cv_ece)} | "
-            f"{_fmt(r.selected_cv_ece)} | {_fmt(r.cv_ece_gain)} | "
-            f"{_fmt(r.max_fold_ece_degradation)} | {r.reason} |"
-        )
+    lines.extend(
+        f"| `{r.bucket_key}` | {r.sample_count} ({r.pos_count}/{r.neg_count}) | "
+        f"{r.tier} | {r.status} | `{r.method}` | {_fmt(r.baseline_cv_ece)} | "
+        f"{_fmt(r.selected_cv_ece)} | {_fmt(r.cv_ece_gain)} | "
+        f"{_fmt(r.max_fold_ece_degradation)} | {r.reason} |"
+        for r in results
+    )
     return "\n".join(lines) + "\n"
 
 
@@ -789,8 +806,9 @@ def export_calibration_yaml(results: Sequence[BucketCalibrationResult]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(
         description="AutoAiSelfHeal 按向量版本分桶三档置信度校准（纯 numpy + 标准库）"
     )
@@ -807,7 +825,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    rows = load_labeled_rows(Path(args.labels))
+    try:
+        rows = load_labeled_rows(Path(args.labels))
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        print(f"加载标注文件失败：{exc}", file=sys.stderr)
+        return 1
     results, meta = calibrate_dataset(rows, identity_max_ece=args.identity_max_ece)
     report = render_calibration_report(results, meta)
     print(report)

@@ -18,19 +18,23 @@
 from __future__ import annotations
 
 import argparse
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from selfheal.llm._exceptions import TransientUnavailableError, UnavailableError
-from selfheal.llm.base import ChatMessage, LLMClient
-from selfheal.llm.resilience import (
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
+
+from selfheal.llm._exceptions import TransientUnavailableError, UnavailableError  # noqa: E402
+from selfheal.llm.base import ChatMessage, LLMClient  # noqa: E402
+from selfheal.llm.resilience import (  # noqa: E402
     CircuitBreaker,
     ResilientLLMClient,
     RetryPolicy,
 )
 
-ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "reports" / "resilience-demo.md"
 
 
@@ -130,6 +134,9 @@ def _render(results: list[ScenarioResult], *, latency_s: float) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description="退避重试 + 熔断的耗时对比演示")
     parser.add_argument("--calls", type=int, default=15, help="逻辑调用次数（默认 15）")
     parser.add_argument("--latency", type=float, default=0.2, help="单次请求模拟耗时秒（默认 0.2）")

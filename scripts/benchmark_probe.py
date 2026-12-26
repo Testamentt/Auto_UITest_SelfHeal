@@ -77,7 +77,16 @@ def run_once(*, probe_enabled: bool, target: str | None = TARGET) -> float:
     else:
         env[PROBE_OFF_ENV] = "1"
     start = time.monotonic()
-    proc = subprocess.run(build_cmd(target), cwd=str(ROOT), env=env, capture_output=True, text=True)
+    proc = subprocess.run(
+        build_cmd(target),
+        cwd=str(ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
     elapsed = time.monotonic() - start
     if proc.returncode != 0:
         tail = (proc.stdout or "")[-800:] + (proc.stderr or "")[-400:]
@@ -151,6 +160,9 @@ def save_cache(results: dict[str, float], *, full: bool) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description="自愈触发延迟基准（probe on/off）")
     parser.add_argument(
         "--skip-run",

@@ -26,12 +26,15 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import math
 import shutil
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 SCENARIO_FILE = "tests/e2e/test_ab_scenarios.py"
@@ -86,6 +89,42 @@ def _variant_expression(variant: str) -> str:
     return f"[{variant}]"
 
 
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    """安全解析浮点数（NaN / Inf / bool / 非法文本回落 default）。"""
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if math.isfinite(parsed) else default
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    """安全解析整数（NaN / Inf / bool / 非法文本回落 default）。"""
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(parsed):
+        return default
+    return int(parsed)
+
+
+def _file_fingerprint(path: Path) -> tuple[int, int, str] | None:
+    """文件变化指纹 `(mtime_ns, st_size, sha256)`，避免同秒/低精度时钟漏检轮次写入。"""
+    if not path.exists():
+        return None
+    try:
+        st = path.stat()
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        return (st.st_mtime_ns, st.st_size, digest)
+    except OSError:
+        return None
+
+
 def collect_count(variant: str, scenario_file: str = SCENARIO_FILE) -> int:
     """`--collect-only` 统计本变体被选中的用例数（守卫用：必须等于场景数）。
 
@@ -104,7 +143,22 @@ def collect_count(variant: str, scenario_file: str = SCENARIO_FILE) -> int:
         "--collect-only",
         "-q",
     ]
-    proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True)
+    proc = subprocess.run(
+        cmd,
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if proc.returncode not in (0, 5):
+        detail = (proc.stderr or proc.stdout or "").strip()
+        print(
+            f"collect_count 收集失败（variant={variant}, rc={proc.returncode}）：{detail}",
+            file=sys.stderr,
+        )
+        return 0
     # `--collect-only -q` 输出每行一个 `tests/x.py::test_a[healing]`（末行是统计摘要）
     lines = [line for line in (proc.stdout or "").splitlines() if "::" in line]
     return len(lines)
@@ -144,7 +198,7 @@ def _parse_tree(root: ET.Element) -> dict[str, dict[str, float | str]]:
             skipped = tc.find("skipped")
             if skipped is not None:
                 status = "xfail" if "xfail" in (skipped.get("type") or "") else "skipped"
-        cases[tc.get("name", "")] = {"result": status, "time": float(tc.get("time", 0))}
+        cases[tc.get("name", "")] = {"result": status, "time": _safe_float(tc.get("time"), 0.0)}
     return cases
 
 
@@ -188,9 +242,9 @@ def build_rows(
             {
                 "scenario": base.replace("test_ab_", ""),
                 "no_heal": a_res,
-                "no_heal_time": float(a["time"]),
+                "no_heal_time": _safe_float(a.get("time"), 0.0),
                 "with_heal": b_res,
-                "with_heal_time": float(b["time"]),
+                "with_heal_time": _safe_float(b.get("time"), 0.0),
                 "value": value,
             }
         )
@@ -334,9 +388,7 @@ def render_markdown(
             "（junit 缺失或 `-k` 过滤未命中）。这些行不参与结论，本报告**不完整**，"
             "请先确认两轮都真正跑过再解读数字。",
         ]
-    total_int = len(rows)
-    with_heal_pass = int(summary["with_heal_pass"])
-    need_manual_b = max(0, total_int - with_heal_pass)
+    need_manual_b = sum(1 for r in rows if r.get("with_heal") in ("failed", "xfail"))
     lines += [
         "",
         "| 指标 | 关闭自愈 | 开启自愈 |",
@@ -352,11 +404,11 @@ def render_markdown(
     ]
     if records:
         lines += _records_lines(records)
-    if cost:
+    if isinstance(cost, dict) and cost:
         lines.append(
-            f"\n> 自愈成本：LLM {int(cost.get('llm_calls') or 0)} 次 / "
-            f"VLM {int(cost.get('vlm_calls') or 0)} 次，"
-            f"估算费用约 ¥{float(cost.get('total_cost') or 0.0):.4f}（成本看板口径）"
+            f"\n> 自愈成本：LLM {_safe_int(cost.get('llm_calls'))} 次 / "
+            f"VLM {_safe_int(cost.get('vlm_calls'))} 次，"
+            f"估算费用约 ¥{_safe_float(cost.get('total_cost')):.4f}（成本看板口径）"
         )
     lines.append("\n> 复现：`python scripts/ab_compare.py`")
     return "\n".join(lines) + "\n"
@@ -410,11 +462,11 @@ def _render_stability(
     ]
     if records:
         lines += _records_lines(records)
-    if cost:
+    if isinstance(cost, dict) and cost:
         lines.append(
-            f"\n> 自愈成本：LLM {int(cost.get('llm_calls') or 0)} 次 / "
-            f"VLM {int(cost.get('vlm_calls') or 0)} 次，"
-            f"估算费用约 ¥{float(cost.get('total_cost') or 0.0):.4f}（成本看板口径）"
+            f"\n> 自愈成本：LLM {_safe_int(cost.get('llm_calls'))} 次 / "
+            f"VLM {_safe_int(cost.get('vlm_calls'))} 次，"
+            f"估算费用约 ¥{_safe_float(cost.get('total_cost')):.4f}（成本看板口径）"
         )
     lines.append(f"\n> 复现：`python scripts/ab_compare.py --rounds {rounds}`")
     return "\n".join(lines) + "\n"
@@ -425,7 +477,11 @@ def _load_cost() -> dict | None:
     if not HEALING_RECORDS.exists():
         return None
     try:
-        return json.loads(HEALING_RECORDS.read_text(encoding="utf-8")).get("cost")
+        payload = json.loads(HEALING_RECORDS.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            return None
+        cost = payload.get("cost")
+        return cost if isinstance(cost, dict) else None
     except Exception:  # noqa: BLE001 - 成本缺失不影响对比报告
         return None
 
@@ -436,17 +492,31 @@ def summarize_records(payloads: list[dict]) -> dict | None:
     payloads 为 `healing-records.json` 反序列化后的字典列表（每轮一份）。
     无记录也无成本时返回 None（报告不渲染该段，不伪造 0）。
     """
-    records = [r for p in payloads for r in (p.get("records") or [])]
-    costs = [p.get("cost") or {} for p in payloads if p.get("cost")]
+    valid_payloads = [p for p in payloads if isinstance(p, dict)]
+    records = [
+        r
+        for p in valid_payloads
+        for r in (p.get("records") if isinstance(p.get("records"), list) else [])
+        if isinstance(r, dict)
+    ]
+    costs = [p["cost"] for p in valid_payloads if isinstance(p.get("cost"), dict) and p.get("cost")]
     if not records and not costs:
         return None
     cost = {
-        key: sum((c.get(key) or 0) for c in costs)
-        for key in ("llm_calls", "vlm_calls", "llm_cost", "vlm_cost", "total_cost")
+        "llm_calls": sum(_safe_int(c.get("llm_calls")) for c in costs),
+        "vlm_calls": sum(_safe_int(c.get("vlm_calls")) for c in costs),
+        "llm_cost": sum(_safe_float(c.get("llm_cost")) for c in costs),
+        "vlm_cost": sum(_safe_float(c.get("vlm_cost")) for c in costs),
+        "total_cost": sum(_safe_float(c.get("total_cost")) for c in costs),
     }
     strategies: dict[str, int] = {}
     for rec in records:
-        name = rec.get("strategy") or "unknown"
+        raw_name = rec.get("strategy")
+        name = (
+            raw_name
+            if isinstance(raw_name, str) and raw_name
+            else (str(raw_name) if raw_name else "unknown")
+        )
         strategies[name] = strategies.get(name, 0) + 1
     success = sum(1 for rec in records if rec.get("success"))
     verified = sum(1 for rec in records if rec.get("success") and rec.get("verified", True))
@@ -458,7 +528,7 @@ def summarize_records(payloads: list[dict]) -> dict | None:
         "success": success,
         "verified": verified,
         "flaky": flaky,
-        "escalate": sum(1 for rec in records if rec.get("escalate")),
+        "escalate": sum(1 for rec in records if not rec.get("success") and rec.get("escalate")),
         "misheal_rate": (flaky / success) if success else None,
     }
 
@@ -513,9 +583,10 @@ def _round_path(base: Path, round_no: int, rounds: int) -> Path:
 
 
 def main(argv: list[str] | None = None) -> int:
-    # Windows GBK 控制台无法编码 ¥/emoji：stdout 统一按 UTF-8 容错输出（报告文件本就是 UTF-8）
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    # Windows GBK 控制台无法编码 ¥/emoji：stdout/stderr 均按 UTF-8 容错输出（报告文件本就是 UTF-8）
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description="自愈价值 A/B 对比")
     parser.add_argument("--skip-run", action="store_true", help="跳过运行，仅重渲染既有 junitxml")
     parser.add_argument(
@@ -566,15 +637,15 @@ def main(argv: list[str] | None = None) -> int:
         for round_no in range(1, args.rounds + 1):
             for variant, base in (("disabled", base_disabled), ("healing", base_healing)):
                 xml = _round_path(base, round_no, args.rounds)
-                # healing 轮会重写 healing-records.json；用 mtime 判断本轮是否真产生记录，
-                # 只有变化才快照，避免把上一轮的旧记录当成本轮结果。
-                before = HEALING_RECORDS.stat().st_mtime_ns if HEALING_RECORDS.exists() else 0
+                # healing 轮会重写 healing-records.json；用 (mtime_ns, st_size, sha256) 判断
+                # 本轮是否真产生新内容，避免同秒/低精度时钟或旧快照误判。
+                before = _file_fingerprint(HEALING_RECORDS)
                 code = run_round(variant, xml, args.scenario_file)
                 # A 组预期失败（xfail 记绿），脚本退出码只看 B 组
                 exit_code = max(exit_code, code if variant == "healing" else 0)
                 if variant == "healing":
-                    after = HEALING_RECORDS.stat().st_mtime_ns if HEALING_RECORDS.exists() else 0
-                    if after and after != before:
+                    after = _file_fingerprint(HEALING_RECORDS)
+                    if after is not None and after != before:
                         snapshot = _round_path(AB_RECORDS_BASE, round_no, args.rounds)
                         snapshot.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copyfile(HEALING_RECORDS, snapshot)

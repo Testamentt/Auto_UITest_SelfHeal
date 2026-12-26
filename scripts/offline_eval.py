@@ -30,14 +30,20 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import json
+import logging
+import os
 import re
 import sys
+import tempfile
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT / "src") not in sys.path:
@@ -180,6 +186,13 @@ def apply_mutations(
         if op not in ALLOWED_MUTATION_OPS:
             raise ValueError(f"不支持的变异算子: {op!r}（仅支持 {sorted(ALLOWED_MUTATION_OPS)}）")
         indices = _find_target_indices(rows, mutation)
+        if not indices:
+            logger.warning(
+                "变异算子未命中任何快照元素（op=%r, target_selector=%r, index=%r）",
+                op,
+                mutation.get("target_selector"),
+                mutation.get("index"),
+            )
         for idx in indices:
             row = rows[idx]
             attrs = dict(row.get("attrs") or {})
@@ -393,6 +406,10 @@ def evaluate_offline_dataset(
         case_id = str(raw_case["case_id"])
         caliber = str(raw_case["caliber"])
         snap_id = str(raw_case["snapshot_id"])
+        if snap_id not in snapshots:
+            raise FileNotFoundError(
+                f"样本 {case_id} 引用的快照不存在：{snap_id}（请检查快照目录或运行 --capture-snapshots）"
+            )
         snapshot = snapshots[snap_id]
         url = str(snapshot["url"])
         base_rows = snapshot["elements"]
@@ -708,18 +725,54 @@ def render_offline_report(
     return "\n".join(lines)
 
 
+def _atomic_write_text(path: Path, content: str) -> None:
+    """自动建父目录并通过同目录临时文件 + os.replace 原子落盘，防中断留下半写文件。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def load_snapshots(snapshots_dir: Path) -> dict[str, dict[str, Any]]:
     """读取目录下全部 `*.json` 结构化快照，按 `snapshot_id` 索引。"""
+    if not snapshots_dir.exists() or not snapshots_dir.is_dir():
+        raise FileNotFoundError(f"快照目录不存在: {snapshots_dir}")
     loaded: dict[str, dict[str, Any]] = {}
     for path in sorted(snapshots_dir.glob("*.json")):
-        data = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"快照文件 JSON 解析失败 ({path}): {exc}") from exc
+        if not isinstance(data, dict):
+            raise ValueError(f"快照文件顶层应为 JSON 对象 ({path})")
         snap_id = str(data.get("snapshot_id") or path.stem)
         loaded[snap_id] = data
+    if not loaded:
+        raise FileNotFoundError(f"快照目录下未找到任何 *.json 快照文件: {snapshots_dir}")
     return loaded
 
 
 def load_cases(dataset_path: Path) -> list[dict[str, Any]]:
     """读取 JSONL 离线评测样本集。"""
+    if not dataset_path.exists():
+        raise FileNotFoundError(f"离线评测样本集不存在: {dataset_path}")
     cases: list[dict[str, Any]] = []
     for lineno, line in enumerate(dataset_path.read_text(encoding="utf-8").splitlines(), 1):
         stripped = line.strip()
@@ -764,9 +817,8 @@ def capture_snapshots_from_browser(snapshots_dir: Path = DEFAULT_SNAPSHOTS_DIR) 
                     "elements": elements,
                 }
                 out_path = snapshots_dir / f"{snap_id}.json"
-                out_path.write_text(
-                    json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-                    encoding="utf-8",
+                _atomic_write_text(
+                    out_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
                 )
                 written.append(out_path)
         finally:
@@ -781,27 +833,29 @@ def write_outputs(
     out_dir: Path,
     archive: Path | None = None,
 ) -> Path:
-    """写出 `summary.json`、`predictions.jsonl`、`report.md` 及可选归档报告。"""
+    """原子写出 `summary.json`、`predictions.jsonl`、`report.md` 及可选归档报告。"""
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "summary.json").write_text(
-        json.dumps(dict(stats), ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    _atomic_write_text(
+        out_dir / "summary.json",
+        json.dumps(dict(stats), ensure_ascii=False, indent=2) + "\n",
     )
     pred_lines = [json.dumps(dict(p), ensure_ascii=False) for p in predictions]
-    (out_dir / "predictions.jsonl").write_text(
-        ("\n".join(pred_lines) + "\n") if pred_lines else "", encoding="utf-8"
+    _atomic_write_text(
+        out_dir / "predictions.jsonl",
+        ("\n".join(pred_lines) + "\n") if pred_lines else "",
     )
     report = render_offline_report(stats)
     report_path = out_dir / "report.md"
-    report_path.write_text(report, encoding="utf-8")
+    _atomic_write_text(report_path, report)
     if archive is not None:
-        archive.parent.mkdir(parents=True, exist_ok=True)
-        archive.write_text(report, encoding="utf-8")
+        _atomic_write_text(archive, report)
     return report_path
 
 
 def main(argv: list[str] | None = None) -> int:
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description="AutoAiSelfHeal 离线结构化快照评测与基线生成")
     parser.add_argument("--dataset", default=str(DEFAULT_DATASET_PATH), help="JSONL 样本集路径")
     parser.add_argument(
@@ -845,18 +899,22 @@ def main(argv: list[str] | None = None) -> int:
     if args.l25_min_margin is not None:
         zs_cfg.min_margin = args.l25_min_margin
 
-    snapshots = load_snapshots(snapshots_dir)
-    cases = load_cases(Path(args.dataset))
-    stats, predictions = evaluate_offline_dataset(
-        cases,
-        snapshots,
-        l2_threshold=args.l2_threshold,
-        embedding_method=args.embedding,
-        zero_shot_cfg=zs_cfg,
-        model_name=args.model_name,
-        cache_dir=args.cache_dir,
-        local_files_only=args.local_files_only,
-    )
+    try:
+        snapshots = load_snapshots(snapshots_dir)
+        cases = load_cases(Path(args.dataset))
+        stats, predictions = evaluate_offline_dataset(
+            cases,
+            snapshots,
+            l2_threshold=args.l2_threshold,
+            embedding_method=args.embedding,
+            zero_shot_cfg=zs_cfg,
+            model_name=args.model_name,
+            cache_dir=args.cache_dir,
+            local_files_only=args.local_files_only,
+        )
+    except (FileNotFoundError, ValueError, KeyError, OSError) as exc:
+        print(f"离线评测数据加载或校验失败：{exc}", file=sys.stderr)
+        return 1
     archive_path = Path(args.archive) if args.archive else None
     report_path = write_outputs(
         stats, predictions, out_dir=Path(args.out_dir), archive=archive_path
