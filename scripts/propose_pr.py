@@ -24,6 +24,8 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -32,6 +34,15 @@ from typing import Any
 logger = logging.getLogger("selfheal.propose_pr")
 
 ROOT = Path(__file__).resolve().parents[1]
+
+# GitHub PR 正文上限约 65,536 字符；预留安全余量，超限优先截断 Diff 预览
+PR_BODY_MAX_CHARS = 60_000
+_BACKTICK_RUN_RE = re.compile(r"`+")
+_DIFF_SECTION_RE = re.compile(
+    r"(<details><summary>展开补丁 Diff 预览</summary>\n\n)(`{3,})diff\n(.*?)\n\2(\n\n</details>)",
+    re.DOTALL,
+)
+_PROTECTED_BRANCHES = frozenset({"main", "master"})
 
 
 def warn_annotation(message: str) -> None:
@@ -78,12 +89,73 @@ def load_proposals(proposals_dir: str | Path) -> list[dict[str, Any]]:
     return proposals
 
 
-def _escape(text: str) -> str:
+def _escape(text: Any) -> str:
     """转义 Markdown 表格中的竖线/换行（与 fix_proposals.html_escape 同款约定；
     本地实现保持脚本默认零 selfheal 依赖——propose-pr CI job 不安装项目包）。"""
-    return (
-        (text or "").replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("|", "\\|")
+    raw = "" if text is None else str(text)
+    return raw.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("|", "\\|")
+
+
+def _md_code(text: Any) -> str:
+    """将文本安全包装为 Markdown 行内代码单元格（兼容含反引号与竖线/换行内容）。"""
+    escaped = _escape(text)
+    runs = _BACKTICK_RUN_RE.findall(escaped)
+    if not runs:
+        return f"`{escaped}`"
+    delim = "`" * (max(len(r) for r in runs) + 1)
+    if escaped.startswith("`") or escaped.endswith("`"):
+        return f"{delim} {escaped} {delim}"
+    return f"{delim}{escaped}{delim}"
+
+
+def _code_fence(content: str, lang: str = "diff") -> list[str]:
+    """生成动态围栏代码块，防止 diff 内容含 ``` 时破坏外层 Markdown 结构。"""
+    runs = _BACKTICK_RUN_RE.findall(content)
+    fence_len = max(3, max((len(r) for r in runs), default=0) + 1)
+    fence = "`" * fence_len
+    return [f"{fence}{lang}", content, fence]
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    """安全解析浮点数值（NaN / Inf / 非法类型均回落 default，永不崩溃）。"""
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if math.isfinite(parsed) else default
+
+
+def _truncate_pr_body(body: str, max_chars: int = PR_BODY_MAX_CHARS) -> str:
+    """超过 GitHub PR 正文长度阈值时优先截断 Diff 预览并附明确提示。"""
+    if len(body) <= max_chars:
+        return body
+
+    diff_notice = (
+        "\n...（Diff 预览过长，已截断以符合 GitHub PR 正文长度上限，"
+        "完整改动请查看提案分支 commit 或 reports/fix-proposals 产物）"
     )
+    match = _DIFF_SECTION_RE.search(body)
+    if match is not None:
+        prefix_open, fence, diff_body, suffix_close = match.groups()
+        overhead = len(body) - len(diff_body)
+        available = max_chars - overhead - len(diff_notice)
+        if available > 0:
+            truncated_diff = diff_body[:available].rstrip() + diff_notice
+        else:
+            truncated_diff = diff_notice.lstrip()
+        body = (
+            body[: match.start()]
+            + f"{prefix_open}{fence}diff\n{truncated_diff}\n{fence}{suffix_close}"
+            + body[match.end() :]
+        )
+        if len(body) <= max_chars:
+            return body
+
+    tail_notice = "\n\n> ⚠️ PR 正文超过长度上限，末尾内容已截断；完整内容请查看 `reports/fix-proposals` 产物。\n"
+    keep = max(0, max_chars - len(tail_notice))
+    return body[:keep].rstrip() + tail_notice
 
 
 def _format_patch_sections(patch_report: Any) -> list[str]:
@@ -108,9 +180,9 @@ def _format_patch_sections(patch_report: Any) -> list[str]:
         ]
         for item in applied:
             lines.append(
-                f"| `{_escape(item.target_file or '')}` | {item.target_line or ''} "
-                f"| `{_escape(item.action)}` | `{_escape(item.original_selector)}` "
-                f"| `{_escape(item.new_selector)}` |"
+                f"| {_md_code(item.target_file or '')} | {_escape(item.target_line or '')} "
+                f"| {_md_code(item.action)} | {_md_code(item.original_selector)} "
+                f"| {_md_code(item.new_selector)} |"
             )
         diffs = [item.diff_preview.strip() for item in applied if item.diff_preview.strip()]
         if diffs:
@@ -118,9 +190,7 @@ def _format_patch_sections(patch_report: Any) -> list[str]:
                 "",
                 "<details><summary>展开补丁 Diff 预览</summary>",
                 "",
-                "```diff",
-                "\n".join(diffs),
-                "```",
+                *_code_fence("\n".join(diffs), lang="diff"),
                 "",
                 "</details>",
             ]
@@ -137,8 +207,8 @@ def _format_patch_sections(patch_report: Any) -> list[str]:
         ]
         for item in skipped:
             lines.append(
-                f"| `{_escape(item.target_file or '—')}` | {item.target_line or '—'} "
-                f"| `{_escape(item.original_selector)}` | `{_escape(item.reason)}` |"
+                f"| {_md_code(item.target_file or '—')} | {_escape(item.target_line or '—')} "
+                f"| {_md_code(item.original_selector)} | {_md_code(item.reason)} |"
             )
 
     if multi_refs:
@@ -150,14 +220,14 @@ def _format_patch_sections(patch_report: Any) -> list[str]:
             "",
         ]
         for item in multi_refs:
-            ref_lines = ", ".join(f"`{ref.file}:{ref.line}`" for ref in item.constant_refs)
+            ref_lines = ", ".join(_md_code(f"{ref.file}:{ref.line}") for ref in item.constant_refs)
             status_note = (
                 "已按 `--patch-multi-ref` 仅改写失效调用点，原常量保持不动"
                 if item.status == "applied"
                 else "已默认保守跳过"
             )
             lines.append(
-                f"- `{_escape(item.constant_name or '')}`（{status_note}；模块内共 "
+                f"- {_md_code(item.constant_name or '')}（{status_note}；模块内共 "
                 f"{len(item.constant_refs)} 处引用）：{ref_lines}"
             )
     return lines
@@ -179,10 +249,10 @@ def build_pr_body(proposals: list[dict[str, Any]], *, patch_report: Any = None) 
     ]
     for p in proposals:
         verified = "✅ 真自愈" if p.get("verified") else "⚠️ flaky"
-        conf_val = float(p.get("confidence") or 0.0)
+        conf_val = _safe_float(p.get("confidence"), 0.0)
         lines.append(
-            f"| {p.get('created_at', '')} | `{_escape(p.get('original_selector', ''))}` "
-            f"| `{_escape(p.get('new_selector', ''))}` | {p.get('strategy', '')} "
+            f"| {_escape(p.get('created_at', ''))} | {_md_code(p.get('original_selector', ''))} "
+            f"| {_md_code(p.get('new_selector', ''))} | {_escape(p.get('strategy', ''))} "
             f"| {conf_val:.2f} | {verified} |"
         )
     if patch_report is not None:
@@ -197,7 +267,7 @@ def build_pr_body(proposals: list[dict[str, Any]], *, patch_report: Any = None) 
             "",
             f"共 **{len(proposals)}** 条建议（`applied=false`，人确认后按建议手动改代码）。",
         ]
-    return "\n".join(lines) + "\n"
+    return _truncate_pr_body("\n".join(lines) + "\n")
 
 
 def _run_code_patcher(
@@ -243,8 +313,35 @@ def _run_code_patcher(
     return report
 
 
-def _run_gh(args: list[str], timeout_s: float = 30.0) -> subprocess.CompletedProcess:
-    return subprocess.run(["gh", *args], capture_output=True, text=True, timeout=timeout_s)
+def _run_gh(
+    args: list[str],
+    timeout_s: float = 30.0,
+    *,
+    input_text: str | None = None,
+) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["gh", *args],
+        input=input_text,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout_s,
+        check=False,
+    )
+
+
+def _run_git(args: list[str], cwd: str, timeout_s: float = 30.0) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout_s,
+        check=False,
+    )
 
 
 def has_open_pr(label: str) -> bool:
@@ -258,7 +355,8 @@ def has_open_pr(label: str) -> bool:
 
 
 def create_draft_pr(head_branch: str, title: str, body: str, label: str) -> bool:
-    """调 gh 开草稿 PR（best-effort：失败记 warning 返回 False，不抛）。"""
+    """调 gh 开草稿 PR（走 --body-file - 规避 Windows 32KB 命令行限制；best-effort 不抛）。"""
+    safe_body = _truncate_pr_body(body)
     try:
         result = _run_gh(
             [
@@ -269,11 +367,12 @@ def create_draft_pr(head_branch: str, title: str, body: str, label: str) -> bool
                 head_branch,
                 "--title",
                 title,
-                "--body",
-                body,
+                "--body-file",
+                "-",
                 "--label",
                 label,
-            ]
+            ],
+            input_text=safe_body,
         )
         if result.returncode != 0:
             logger.warning("gh pr create 失败：%s", (result.stderr or "")[:300])
@@ -284,45 +383,91 @@ def create_draft_pr(head_branch: str, title: str, body: str, label: str) -> bool
         return False
 
 
+def _norm_rel_path(path: str) -> str:
+    return path.replace("\\", "/").lstrip("./")
+
+
 def _commit_and_push_patches(
     repo_root: str | Path,
     applied_files: tuple[str, ...] | list[str],
     head_branch: str,
     run_url: str = "",
 ) -> bool:
-    """将已应用的 LibCST 白名单补丁文件提交并推送到 head_branch（best-effort，不炸流水线）。"""
+    """将已应用的 LibCST 白名单补丁文件隔离提交并推送到 head_branch（best-effort，不污染主干）。"""
     if not applied_files:
         return True
+    branch = (head_branch or "").strip()
+    if not branch or branch in _PROTECTED_BRANCHES or branch.startswith("-"):
+        logger.warning("拒绝向受保护或非法分支推送自动补丁：%r", head_branch)
+        return False
+
     cwd = str(Path(repo_root).resolve())
+    expected_set = {_norm_rel_path(f) for f in applied_files}
     try:
-        add_res = subprocess.run(
-            ["git", "add", "--", *applied_files],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=30.0,
-        )
+        # 1) 同步远端提案分支引用（首次创建分支时远端可能不存在，容错忽略）
+        _run_git(["fetch", "origin", branch], cwd=cwd, timeout_s=60.0)
+
+        # 2) 检查当前分支状态，避免污染 main/master 或误操作用户开发分支
+        branch_res = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=cwd, timeout_s=15.0)
+        if branch_res.returncode != 0:
+            logger.warning("读取当前 Git 分支失败：%s", (branch_res.stderr or "")[:300])
+            return False
+        current_branch = (branch_res.stdout or "").strip()
+
+        # 3) 检查暂存区：若存在非本次补丁的无关已暂存文件，保守拒绝提交并回退 PR Diff 预览
+        staged_res = _run_git(["diff", "--cached", "--name-only"], cwd=cwd, timeout_s=15.0)
+        if staged_res.returncode != 0:
+            logger.warning("检查 Git 暂存区失败：%s", (staged_res.stderr or "")[:300])
+            return False
+        staged_files = {
+            _norm_rel_path(line.strip())
+            for line in (staged_res.stdout or "").splitlines()
+            if line.strip()
+        }
+        unrelated_staged = sorted(staged_files - expected_set)
+        if unrelated_staged:
+            logger.warning(
+                "暂存区存在与本次补丁无关的改动（%s），拒绝自动提交以防误夹带",
+                ", ".join(unrelated_staged[:5]),
+            )
+            return False
+
+        # 4) 分支安全隔离：在 main/master/detached HEAD 时切到独立提案分支；其他非提案分支拒绝提交
+        if current_branch != branch:
+            if current_branch in _PROTECTED_BRANCHES or current_branch == "HEAD":
+                co_res = _run_git(["checkout", "-B", branch], cwd=cwd, timeout_s=30.0)
+                if co_res.returncode != 0:
+                    logger.warning(
+                        "切换独立提案分支 %s 失败：%s", branch, (co_res.stderr or "")[:300]
+                    )
+                    return False
+            else:
+                logger.warning(
+                    "当前位于非提案分支 %r（目标 %r），拒绝直接提交自动补丁以防污染当前分支",
+                    current_branch,
+                    branch,
+                )
+                return False
+
+        # 5) 仅提交本次白名单补丁文件（--only 防止夹带任何无关暂存改动）
+        add_res = _run_git(["add", "--", *applied_files], cwd=cwd, timeout_s=30.0)
         if add_res.returncode != 0:
             logger.warning("git add 补丁文件失败：%s", (add_res.stderr or "")[:300])
             return False
         suffix = f" ({run_url})" if run_url else ""
         msg = f"chore(selfheal): 自动应用 LibCST 白名单定位器补丁（{len(applied_files)} 文件）{suffix}"
-        commit_res = subprocess.run(
-            ["git", "commit", "-m", msg],
+        commit_res = _run_git(
+            ["commit", "--only", "-m", msg, "--", *applied_files],
             cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=30.0,
+            timeout_s=30.0,
         )
         if commit_res.returncode != 0:
             logger.warning("git commit 补丁文件失败：%s", (commit_res.stderr or "")[:300])
             return False
-        push_res = subprocess.run(
-            ["git", "push", "--force-with-lease", "origin", f"HEAD:{head_branch}"],
+        push_res = _run_git(
+            ["push", "--force-with-lease", "origin", f"HEAD:{branch}"],
             cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=60.0,
+            timeout_s=60.0,
         )
         if push_res.returncode != 0:
             logger.warning("git push 补丁分支失败：%s", (push_res.stderr or "")[:300])
@@ -334,6 +479,9 @@ def _commit_and_push_patches(
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description="修复建议自动开草稿 PR")
     parser.add_argument("--proposals-dir", default="reports/fix-proposals")
     parser.add_argument("--head-branch", default="selfheal/proposals")

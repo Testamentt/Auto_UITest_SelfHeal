@@ -39,12 +39,29 @@ def _default_db_path() -> str:
     return load_settings().knowledge.path
 
 
-def list_cases(db_path: str, limit: int = 20) -> list[tuple]:
-    """只读列出最近案例（独立连接，避免为"看一眼"而实例化整个 store）。"""
+def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+    ).fetchone()
+    return row is not None
+
+
+def _connect_readonly(db_path: str) -> sqlite3.Connection:
     uri = f"{Path(db_path).resolve().as_uri()}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True)
+    conn = sqlite3.connect(uri, uri=True, timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 30000")
+    return conn
+
+
+def list_cases(db_path: str, limit: int = 20) -> list[tuple]:
+    """只读列出最近案例（独立只读连接 + busy_timeout，空库缺 repairs 表安全返回空）。"""
+    if limit <= 0:
+        raise ValueError(f"limit 必须 >= 1: {limit}")
+    conn = _connect_readonly(db_path)
     try:
-        conn.row_factory = sqlite3.Row
+        if not _table_exists(conn, "repairs"):
+            return []
         return conn.execute(_LIST_SQL, (limit,)).fetchall()
     finally:
         conn.close()
@@ -74,6 +91,9 @@ def _existing_keys(store: SqliteKnowledgeStore, keys: list[str]) -> list[str]:
 
 def main(argv: list[str] | None = None) -> int:
     """命令行入口：--list 只读展示；--repair-key/--selector 写 is_verified。"""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description="知识库修复案例人工审核标记（L3 防污染闭环入口）")
     parser.add_argument("--db", default=None, help="知识库路径（默认取 settings.knowledge.path）")
     parser.add_argument("--list", action="store_true", help="列出最近案例")
@@ -82,6 +102,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--selector", default=None, help="按原定位器标记该选择器下全部案例")
     parser.add_argument("--unverify", action="store_true", help="撤销标记（置回 False）")
     args = parser.parse_args(argv)
+
+    # 无任何操作参数时直接打印帮助并退出，绝不提前打开或创建数据库
+    if not args.list and args.repair_key is None and args.selector is None:
+        parser.print_help()
+        return 1
+
+    if args.list and args.limit <= 0:
+        print("--limit 必须 >= 1")
+        return 1
 
     db_path = args.db or _default_db_path()
     if not Path(db_path).exists():
@@ -92,22 +121,36 @@ def main(argv: list[str] | None = None) -> int:
         rows = list_cases(db_path, args.limit)
         if not rows:
             print("知识库暂无修复案例。")
-            return 0
-        print(f"{'repair_key':<34} {'verified':<9} {'conf':<6} selector → new_selector")
-        for row in rows:
-            key = row["repair_key"] or "(无 L1 键)"
-            conf_raw = row["confidence"]
-            conf_str = f"{float(conf_raw):.2f}" if conf_raw is not None else "0.00"
-            print(
-                f"{key:<34} {str(bool(row['is_verified'])):<9} "
-                f"{conf_str:<6} {row['original_selector']} → {row['new_selector']}"
-            )
-        if not (args.repair_key or args.selector):
+        else:
+            print(f"{'repair_key':<34} {'verified':<9} {'conf':<6} selector → new_selector")
+            for row in rows:
+                key = row["repair_key"] or "(无 L1 键)"
+                conf_raw = row["confidence"]
+                conf_str = f"{float(conf_raw):.2f}" if conf_raw is not None else "0.00"
+                print(
+                    f"{key:<34} {str(bool(row['is_verified'])):<9} "
+                    f"{conf_str:<6} {row['original_selector']} → {row['new_selector']}"
+                )
+        if args.repair_key is None and args.selector is None:
             return 0
 
     keys: list[str] = []
     if args.repair_key:
         keys.append(args.repair_key)
+
+    if not keys and not args.selector:
+        print("没有命中任何案例：请用 --list 查看可用 repair_key（或确认 --selector 拼写）")
+        return 1
+
+    # 先只读确认 repairs 表存在，避免在空数据库文件上意外建表
+    ro_conn = _connect_readonly(db_path)
+    try:
+        has_repairs = _table_exists(ro_conn, "repairs")
+    finally:
+        ro_conn.close()
+    if not has_repairs:
+        print("没有命中任何案例：知识库尚无 repairs 表")
+        return 1
 
     store = SqliteKnowledgeStore(db_path)
     try:

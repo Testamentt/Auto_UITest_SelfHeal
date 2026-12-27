@@ -27,8 +27,11 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import sqlite3
 import sys
+import tempfile
+from contextlib import contextmanager, suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -47,12 +50,62 @@ logger = logging.getLogger(__name__)
 _DEDUPE_GROUP = "COALESCE(dom_fingerprint, '')"
 
 
-def _connect(db_path: str) -> sqlite3.Connection:
-    """只读/读写连接（WAL 与 busy_timeout 与运行时一致，避免与正在跑的用例抢锁）。"""
-    conn = sqlite3.connect(db_path, timeout=30)
+def _connect(db_path: str | Path, *, readonly: bool = False) -> sqlite3.Connection:
+    """只读/读写连接（写模式开启 WAL + busy_timeout，避免与正在跑的用例抢锁）。"""
+    path_str = str(db_path)
+    if readonly and path_str != ":memory:":
+        uri = f"{Path(path_str).resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=30)
+    else:
+        conn = sqlite3.connect(path_str, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout = 30000")
+    if not readonly:
+        conn.execute("PRAGMA journal_mode = WAL")
     return conn
+
+
+@contextmanager
+def _write_tx(conn: sqlite3.Connection):
+    """显式 BEGIN IMMEDIATE 写事务守卫；异常时严格 ROLLBACK。"""
+    started = False
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+        started = True
+    try:
+        yield
+    except BaseException:
+        if started and conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    else:
+        if started and conn.in_transaction:
+            conn.execute("COMMIT")
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """自动建父目录并经同目录临时文件 + os.replace 原子落盘，防半写损坏。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None:
+            with suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _default_db_path() -> str:
@@ -236,6 +289,17 @@ def _select_prune_candidates(conn: sqlite3.Connection, cutoff: datetime) -> list
     return candidates
 
 
+def _select_high_fail_candidates(conn: sqlite3.Connection, min_fail_count: int) -> list[int]:
+    """挑出高失效未人审候选行 rowid（表缺 fail_count 列时安全返回空）。"""
+    if "fail_count" not in _table_columns(conn, "repairs"):
+        return []
+    fail_rows = conn.execute(
+        "SELECT rowid FROM repairs WHERE is_verified = 0 AND COALESCE(fail_count, 0) >= ?",
+        (int(min_fail_count),),
+    ).fetchall()
+    return [int(row[0]) for row in fail_rows]
+
+
 def prune_stale(
     conn: sqlite3.Connection,
     *,
@@ -247,26 +311,65 @@ def prune_stale(
 
     保护口径：`is_verified=1`（人审过的）**永不**自动删除；常规超龄分支亦保护 `hit_count>0`，
     仅当显式指定 `min_fail_count` 时才将高失效未人审案例纳入清理。
+    写模式在显式 `BEGIN IMMEDIATE` 事务内执行带二次条件守卫的 DELETE，防并发 TOCTOU 误删。
     """
+    conn = _ensure_row_factory(conn)
     cutoff_dt = datetime.now(timezone.utc) - timedelta(days=older_than_days)
     cutoff = cutoff_dt.isoformat(timespec="seconds")
-    rowids = set(_select_prune_candidates(conn, cutoff_dt))
-    if min_fail_count is not None and min_fail_count >= 1:
-        cols = _table_columns(conn, "repairs")
-        if "fail_count" in cols:
-            fail_rows = conn.execute(
-                "SELECT rowid FROM repairs WHERE is_verified = 0 AND COALESCE(fail_count, 0) >= ?",
-                (int(min_fail_count),),
-            ).fetchall()
-            rowids.update(int(row[0]) for row in fail_rows)
-    ordered_rowids = sorted(rowids)
-    if apply and ordered_rowids:
-        conn.executemany("DELETE FROM repairs WHERE rowid = ?", [(rid,) for rid in ordered_rowids])
-        conn.commit()
+    if not _table_exists(conn, "repairs"):
+        return {
+            "candidates": 0,
+            "cutoff": cutoff,
+            "applied": False,
+            "min_fail_count": min_fail_count,
+        }
+
+    use_fail_branch = min_fail_count is not None and min_fail_count >= 1
+    if not apply:
+        age_rowids = _select_prune_candidates(conn, cutoff_dt)
+        fail_rowids = (
+            _select_high_fail_candidates(conn, int(min_fail_count))
+            if use_fail_branch and min_fail_count is not None
+            else []
+        )
+        all_rowids = set(age_rowids) | set(fail_rowids)
+        return {
+            "candidates": len(all_rowids),
+            "cutoff": cutoff,
+            "applied": False,
+            "min_fail_count": min_fail_count,
+        }
+
+    deleted = 0
+    with _write_tx(conn):
+        age_rowids = sorted(_select_prune_candidates(conn, cutoff_dt))
+        fail_rowids = (
+            sorted(_select_high_fail_candidates(conn, int(min_fail_count)))
+            if use_fail_branch and min_fail_count is not None
+            else []
+        )
+        all_rowids = set(age_rowids) | set(fail_rowids)
+        if age_rowids:
+            cur = conn.executemany(
+                "DELETE FROM repairs WHERE rowid = ?"
+                " AND is_verified = 0 AND COALESCE(hit_count, 0) = 0",
+                [(rid,) for rid in age_rowids],
+            )
+            if cur.rowcount is not None and cur.rowcount > 0:
+                deleted += cur.rowcount
+        if fail_rowids and min_fail_count is not None:
+            cur = conn.executemany(
+                "DELETE FROM repairs WHERE rowid = ?"
+                " AND is_verified = 0 AND COALESCE(fail_count, 0) >= ?",
+                [(rid, int(min_fail_count)) for rid in fail_rowids],
+            )
+            if cur.rowcount is not None and cur.rowcount > 0:
+                deleted += cur.rowcount
     return {
-        "candidates": len(ordered_rowids),
+        "candidates": len(all_rowids),
+        "deleted": deleted,
         "cutoff": cutoff,
-        "applied": bool(apply and ordered_rowids),
+        "applied": bool(deleted > 0),
         "min_fail_count": min_fail_count,
     }
 
@@ -279,6 +382,8 @@ def prune_stale(
 def find_duplicates(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     """按 upsert 键分组，返回存在多行的组（含行数与将被保留的 rowid；支持 4 列含 frame_chain）。"""
     conn = _ensure_row_factory(conn)
+    if not _table_exists(conn, "repairs"):
+        return []
     has_fc = "frame_chain" in _table_columns(conn, "repairs")
     fc_select = "COALESCE(frame_chain, '') AS fc," if has_fc else "'' AS fc,"
     fc_where = " AND COALESCE(r2.frame_chain, '') = COALESCE(r.frame_chain, '')" if has_fc else ""
@@ -301,12 +406,23 @@ def find_duplicates(conn: sqlite3.Connection) -> list[sqlite3.Row]:
 
 
 def dedupe(conn: sqlite3.Connection, *, apply: bool) -> dict:
-    """同键多行合并到一行（保留哪一行见 `find_duplicates` 的保留策略）。"""
-    groups = find_duplicates(conn)
-    removable = sum(row["n"] - 1 for row in groups)
-    has_fc = "frame_chain" in _table_columns(conn, "repairs")
-    if apply and removable:
-        with conn:
+    """同键多行合并到一行（保留哪一行见 `find_duplicates` 的保留策略）。
+
+    写模式将查重与删除置于同一 `BEGIN IMMEDIATE` 事务内，避免并发修改造成误删。
+    """
+    conn = _ensure_row_factory(conn)
+    if not _table_exists(conn, "repairs"):
+        return {"groups": 0, "removable": 0, "applied": False}
+    if not apply:
+        groups = find_duplicates(conn)
+        removable = sum(row["n"] - 1 for row in groups)
+        return {"groups": len(groups), "removable": removable, "applied": False}
+
+    with _write_tx(conn):
+        groups = find_duplicates(conn)
+        removable = sum(row["n"] - 1 for row in groups)
+        has_fc = "frame_chain" in _table_columns(conn, "repairs")
+        if removable:
             for row in groups:
                 if has_fc:
                     conn.execute(
@@ -334,7 +450,7 @@ def dedupe(conn: sqlite3.Connection, *, apply: bool) -> dict:
                             row["keep_rowid"],
                         ),
                     )
-    return {"groups": len(groups), "removable": removable, "applied": bool(apply and removable)}
+    return {"groups": len(groups), "removable": removable, "applied": bool(removable)}
 
 
 # ---------------------------------------------------------------------------
@@ -371,6 +487,8 @@ def export_cases(conn: sqlite3.Connection) -> list[dict]:
     裸连接拿到的是 tuple，会抛 `ValueError: dictionary update sequence element #2 ...`。
     """
     conn = _ensure_row_factory(conn)
+    if not _table_exists(conn, "repairs"):
+        return []
     existing = {row["name"] for row in conn.execute("PRAGMA table_info(repairs)")}
     cols = [col for col in _EXPORT_COLUMNS if col in existing]
     if not cols:
@@ -387,12 +505,89 @@ def export_cases(conn: sqlite3.Connection) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
+# 健康维护（完整性校验 / 空间回收）
+# ---------------------------------------------------------------------------
+
+
+def integrity_check(conn: sqlite3.Connection) -> dict:
+    """只读执行 SQLite `PRAGMA integrity_check`，返回完整性状态与诊断信息。"""
+    rows = [str(row[0]) for row in conn.execute("PRAGMA integrity_check").fetchall()]
+    return {"ok": rows == ["ok"], "messages": rows}
+
+
+def vacuum_db(conn: sqlite3.Connection, *, apply: bool) -> dict:
+    """查看空闲页并可选执行 `VACUUM` 回收空间（默认 dry-run，需 `--apply` 才真执行）。"""
+    page_size = int(conn.execute("PRAGMA page_size").fetchone()[0] or 0)
+    page_count_before = int(conn.execute("PRAGMA page_count").fetchone()[0] or 0)
+    freelist_before = int(conn.execute("PRAGMA freelist_count").fetchone()[0] or 0)
+    size_before = page_count_before * page_size
+    reclaimable_bytes = freelist_before * page_size
+    if not apply:
+        return {
+            "applied": False,
+            "size_before": size_before,
+            "size_after": size_before,
+            "freelist_pages": freelist_before,
+            "reclaimable_bytes": reclaimable_bytes,
+        }
+    if conn.in_transaction:
+        conn.execute("COMMIT")
+    conn.execute("VACUUM")
+    page_count_after = int(conn.execute("PRAGMA page_count").fetchone()[0] or 0)
+    freelist_after = int(conn.execute("PRAGMA freelist_count").fetchone()[0] or 0)
+    size_after = page_count_after * page_size
+    return {
+        "applied": True,
+        "size_before": size_before,
+        "size_after": size_after,
+        "freelist_pages": freelist_after,
+        "reclaimable_bytes": max(0, size_before - size_after),
+    }
+
+
+# ---------------------------------------------------------------------------
 # 向量重编码（WAL 并发安全短事务）
 # ---------------------------------------------------------------------------
 
 
+def _probe_reindex_candidates_readonly(
+    db_path: str | Path,
+    target_version: str,
+    *,
+    busy_timeout_ms: int = 5000,
+) -> dict[str, int]:
+    """dry-run 预览专用只读探测：绝不触发建库、WAL 改写或 schema 迁移。"""
+    conn = _connect(db_path, readonly=True)
+    try:
+        conn.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)}")
+        if not _table_exists(conn, "repairs"):
+            return {}
+        cols = _table_columns(conn, "repairs")
+        if "semantic_text" not in cols:
+            return {}
+        if "embedding_version" in cols:
+            version_rows = conn.execute(
+                "SELECT COALESCE(embedding_version, '(none)') AS ver, COUNT(*) AS n"
+                " FROM repairs"
+                " WHERE semantic_text IS NOT NULL AND TRIM(semantic_text) != ''"
+                "   AND COALESCE(embedding_version, '') != ?"
+                " GROUP BY COALESCE(embedding_version, '(none)')",
+                (target_version,),
+            ).fetchall()
+            return {row["ver"]: int(row["n"]) for row in version_rows}
+        cnt = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM repairs"
+                " WHERE semantic_text IS NOT NULL AND TRIM(semantic_text) != ''"
+            ).fetchone()[0]
+        )
+        return {"(none)": cnt} if cnt > 0 else {}
+    finally:
+        conn.close()
+
+
 def reindex_embeddings(
-    db_path: str,
+    db_path: str | Path,
     embedding: EmbeddingClient,
     *,
     batch_size: int = 200,
@@ -401,18 +596,34 @@ def reindex_embeddings(
 ) -> dict:
     """按「事务外 200 条/批算向量 + BEGIN IMMEDIATE 短事务写入」升级历史案例 embedding。
 
+    - dry-run（`apply=False`）走纯只读连接探测表/列，绝不触发 `SqliteKnowledgeStore` 建库或迁移写入；
     - 仅依赖 SQLite 原生 WAL + `PRAGMA busy_timeout = 5000` 排锁，无应用层重试循环；
     - 在线并发读库 `find_semantic` 按 `embedding_version` 分桶过滤，重索引期间读写零混算。
     """
     if batch_size < 1:
         raise ValueError(f"batch_size 必须 >= 1: {batch_size}")
-    # 先确保库已完成 1 → 2 迁移并开启 WAL
-    store = SqliteKnowledgeStore(db_path)
-    store.close()
 
     target_version = embedding.embedding_version
+    if not apply:
+        by_old_version = _probe_reindex_candidates_readonly(
+            db_path, target_version, busy_timeout_ms=busy_timeout_ms
+        )
+        return {
+            "target_version": target_version,
+            "candidates": sum(by_old_version.values()),
+            "updated": 0,
+            "skipped": 0,
+            "batches": 0,
+            "applied": False,
+            "by_old_version": by_old_version,
+        }
+
+    # 写模式：先确保库已完成迁移并开启 WAL
+    store = SqliteKnowledgeStore(str(db_path))
+    store.close()
+
     conn = sqlite3.connect(
-        db_path,
+        str(db_path),
         timeout=max(5.0, busy_timeout_ms / 1000.0),
         isolation_level=None,
     )
@@ -527,6 +738,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--dedupe", action="store_true", help="按 upsert 键去重（默认仅预览）")
     parser.add_argument("--export", default=None, help="导出为 JSON 文件路径")
+    parser.add_argument(
+        "--integrity-check",
+        action="store_true",
+        help="执行 SQLite PRAGMA integrity_check 完整性校验（只读）",
+    )
+    parser.add_argument(
+        "--vacuum",
+        action="store_true",
+        help="回收 SQLite 空闲页空间（默认仅预览，加 --apply 才真执行 VACUUM）",
+    )
     parser.add_argument("--reindex", action="store_true", help="按目标向量后端分批重编码历史案例")
     parser.add_argument(
         "--batch-size", type=int, default=200, help="--reindex 每批重编码条数（默认 200）"
@@ -549,10 +770,21 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     args = build_parser().parse_args(argv)
-    if not any([args.stats, args.prune, args.dedupe, args.export, args.reindex]):
+    if not any(
+        [
+            args.stats,
+            args.prune,
+            args.dedupe,
+            args.export,
+            args.reindex,
+            args.integrity_check,
+            args.vacuum,
+        ]
+    ):
         build_parser().print_help()
         return 1
 
@@ -606,11 +838,22 @@ def main(argv: list[str] | None = None) -> int:
             + ("" if args.apply else "；加 --apply 才真写库")
         )
 
-    if not any([args.stats, args.prune, args.dedupe, args.export]):
+    if not any(
+        [args.stats, args.prune, args.dedupe, args.export, args.integrity_check, args.vacuum]
+    ):
         return 0
 
-    conn = _connect(db_path)
+    needs_write = bool(args.apply and (args.prune or args.dedupe or args.vacuum))
+    conn = _connect(db_path, readonly=not needs_write)
     try:
+        if args.integrity_check:
+            chk = integrity_check(conn)
+            if chk["ok"]:
+                print("数据库完整性校验通过（PRAGMA integrity_check = ok）")
+            else:
+                print(f"数据库完整性校验失败：{'; '.join(chk['messages'])}")
+                return 1
+
         if args.stats:
             print(render_stats(collect_stats(conn)))
 
@@ -628,13 +871,18 @@ def main(argv: list[str] | None = None) -> int:
                 min_fail_count=args.min_fail_count,
             )
             verb = "已删除" if result["applied"] else "将删除"
+            count_val = (
+                result.get("deleted", result["candidates"])
+                if result["applied"]
+                else result["candidates"]
+            )
             extra = (
                 f" 或未人审且 fail_count>={result['min_fail_count']}"
                 if result["min_fail_count"] is not None
                 else ""
             )
             print(
-                f"{verb} {result['candidates']} 条（未人审 + 从未命中 + 早于 {result['cutoff']}{extra}）"
+                f"{verb} {count_val} 条（未人审 + 从未命中 + 早于 {result['cutoff']}{extra}）"
                 + ("" if args.apply else "；加 --apply 才真删")
             )
 
@@ -646,11 +894,23 @@ def main(argv: list[str] | None = None) -> int:
                 + ("" if args.apply else "；加 --apply 才真删")
             )
 
+        if args.vacuum:
+            vres = vacuum_db(conn, apply=args.apply)
+            if vres["applied"]:
+                print(
+                    f"已完成 VACUUM：体积 {vres['size_before']} B → {vres['size_after']} B"
+                    f"（回收 {vres['reclaimable_bytes']} B）"
+                )
+            else:
+                print(
+                    f"将执行 VACUUM：当前体积 {vres['size_before']} B，"
+                    f"空闲页 {vres['freelist_pages']}（约可回收 {vres['reclaimable_bytes']} B）；"
+                    "加 --apply 才真执行"
+                )
+
         if args.export:
             cases = export_cases(conn)
-            Path(args.export).write_text(
-                json.dumps(cases, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
+            _atomic_write_text(Path(args.export), json.dumps(cases, ensure_ascii=False, indent=2))
             print(f"已导出 {len(cases)} 条案例到 {args.export}")
     finally:
         conn.close()
