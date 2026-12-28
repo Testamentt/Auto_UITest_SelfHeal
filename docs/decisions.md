@@ -1,7 +1,7 @@
 <!-- 本项目统一使用 UTF-8（无 BOM）编码。 -->
 # 架构决策记录（ADR）
 
-> 定位：记录 AutoAiSelfHeal 演进中的关键技术选型、架构约束与取舍原因（D1–D34）。
+> 定位：记录 AutoAiSelfHeal 演进中的关键技术选型、架构约束与取舍原因（D1–D35）。
 > 关联：[README.md](../README.md) · [architecture.md](architecture.md)（架构与度量口径事实源）
 
 ## 决策分类索引
@@ -10,7 +10,7 @@
 - **自愈闭环与裁决**：D6 不确定兜底、D11 弹窗守卫、D12 智能等待、D20 逐候选阈值裁决、D21 唯一性与可交互性、D22 快速探测、D27 轮次审计与升级人工
 - **知识库与语义检索**：D4 SQLite 选型、D10 后端抽象与指纹、D14 L1–L4 语义化检索、D23 L3 阈值外置、D24 知识库运维 CLI
 - **模型抽象与韧性**：D2 抽象层接入、D7 单一 OpenAI 兼容客户端、D9 容错与防幻觉、D13 视觉定位基线、D16 异常语义与护栏、D18 本地 VLM 网关切换、D25 退避与共享熔断
-- **观测、评估与可信度**：D15 Allure 轻量桥、D28 A/B 双轨稳定性、D29 自愈可信度审计加固、D31 双口径评测基线、结构化离线快照集与脱敏录放缓存、D32 SQLite WAL 并发迁移、L1/L3 统一保守负反馈与 `fastembed` v2 / L2.5 / `--reindex`、D33 动作前离屏视觉取证看板与白名单 LibCST 补丁 PR 闭环、D34 跨 `iframe` / open Shadow DOM 自愈、向量版本分桶三档校准与默认休眠 `pytest11` 插件收官
+- **观测、评估与可信度**：D15 Allure 轻量桥、D28 A/B 双轨稳定性、D29 自愈可信度审计加固、D31 双口径评测基线、结构化离线快照集与脱敏录放缓存、D32 SQLite WAL 并发迁移、L1/L3 统一保守负反馈与 `fastembed` v2 / L2.5 / `--reindex`、D33 动作前离屏视觉取证看板与白名单 LibCST 补丁 PR 闭环、D34 跨 `iframe` / open Shadow DOM 自愈、向量版本分桶三档校准与默认休眠 `pytest11` 插件收官、D35 全链路安全/并发/风控深度加固与统一打包 CLI 收口
 
 ---
 
@@ -193,5 +193,13 @@
      - 运行时 `HealingConfig.calibration`（默认 `enabled=False` 零回归）仅保留全局 `prob_threshold` / `prob_early_accept`（与既有 `accept_threshold()` / `early_accept_for()` 原始分门槛双轨并存）；`FixGenerator` 实施互斥双通道择优（已校准主通道必优于未校准降级通道，`RepairCandidate` 保留 `raw_confidence` 供 `PersistenceHandler` 核验原分杜绝 `uncalibrated_prob_cap` 错杀，且仅当剩余下游策略链存在已校准桶时才抑制未校准候选的早接受短路，防止白烧 LLM/VLM 成本）。
   3. **默认休眠式 `pytest11` 插件交付（`P2-2`）**：
      - `pyproject.toml` 注册 `[project.entry-points."pytest11"] auto_ai_selfheal = "selfheal.plugin.pytest_plugin"`，`plugin/__init__.py` 改为 PEP 562 懒 `__getattr__`，`pytest_plugin.py` 顶层仅允许标准库与 `pytest`（严禁导入重包与 `selfheal.{config,engine,collect,agent,knowledge,llm,reporting}`）；
-     - 激活只认显式 `--selfheal`（`is_plugin_active` 零文件 I/O、零 YAML 导入），`--selfheal-config` 仅作激活态路径覆写且缺失/非法直抛 `pytest.UsageError`；正式 CLI 统一 `--selfheal-*` 前缀，旧别名 `--no-selfheal` / `--trace-healing` / `--no-trace-healing` 经 `config.issue_config_time_warning` 发 `DeprecationWarning`；显式 `--selfheal` 非 worker 非 `--collect-only` 启动时仅按严格正则 `^ev-[0-9a-f]{12}-(before|after)\.(webp|png|jpg)$` 清理旧取证图；公开夹具收敛为 `selfheal_settings` 与 `healing_page`（休眠态返原生 `Page` 且不覆写 `pytest-playwright` 的 `page`）；本仓 `tests/conftest.py` 保留自身 `dry_run` 基线守卫、票多星夹具与显式报告汇总（经 `config._selfheal_reports_finalized` 去重），保证既有不传 `--selfheal` 的 `pytest -m "e2e ..."` 零变化；以 `pytester.runpytest_subprocess` 在干净子进程实测真实 `pytest11` 自动发现与休眠零重导入。
+     - 激活只认显式 `--selfheal`（`is_plugin_active` 零文件 I/O、零 YAML 导入），`--selfheal-config` 仅作激活态路径覆写且缺失/非法直抛 `pytest.UsageError`；正式 CLI 统一 `--selfheal-*` 前缀，旧别名 `--no-selfheal` / `--trace-healing` / `--no-trace-healing` 经 `config.issue_config_time_warning` 发 `DeprecationWarning`；显式 `--selfheal` 非 worker 非 `--collect-only` 启动时仅按严格正则 `^ev-[0-9a-f]{12}-(before|after)\.(webp|png|jpg|gif)$` 清理旧取证图；公开夹具收敛为 `selfheal_settings` 与 `healing_page`（休眠态返零重依赖轻量透传代理 `_PassthroughPage` 且不覆写 `pytest-playwright` 的 `page`）；本仓 `tests/conftest.py` 保留自身 `dry_run` 基线守卫、票多星夹具与显式报告汇总（经 `config._selfheal_reports_finalized` 去重），保证既有不传 `--selfheal` 的 `pytest -m "e2e ..."` 零变化；以 `pytester.runpytest_subprocess` 在干净子进程实测真实 `pytest11` 自动发现与休眠零重导入。
 - **取舍**：① 纯 `numpy` 手写凸 Temperature / 阻尼牛顿 Platt / PAVA Isotonic 仅约百余行且透明可控，换取零 `scikit-learn`（~150MB）重依赖；② 外部插件与本仓 `tests/conftest.py` 显式职责解耦，既守住外部工程“零侵入休眠”，又不破坏本仓既有 CI 与开发命令；③ 对当前真实离线数据集（每桶 `<50` 样本）诚实报告 `uncalibrated`，三档数学门控由确定性单测完整锁死，绝不拿小样本虚构校准参数。
+
+### D35：全链路安全/并发/风控深度加固与统一打包 CLI（`selfheal`）收口
+- **决策**：
+  1. **风控与 Playwright 代理一致性加固**：`_resolve_uncertain` 对 `high_risk_page_excluded` / `dry_run` 强制抛错禁止回退 `fallback`，前置 `PopupGuard` 对豁免页与 `dry_run` 同步跳过；`resolve_playwright_locator` 在 CSS/XPath 根与 `op == "locator"` 剥离 `"has"`/`"has_not"` 占位符 `"*"` 并保留 `filter(visible=...)`/`nth(index=...)`；补齐 7 个语义入口（新增 `get_by_alt_text` / `get_by_title`）、`HealingPage.native`、`_PassthroughPage.close()` 无副作用与 `HealingFrameLocator` 的 `first`/`last`/`nth`；Round 2 修叶隔离根容器 `fallback`。
+  2. **并发原子化、防穿越与脱敏加固**：`SqliteKnowledgeStore` 支持 `file:` URI（`uri=True`）、迁移先删旧索引再 NULL 归一、双端 `find_semantic` 过滤 `NaN/Inf` 并向量化、`ON CONFLICT` 保留非空索引字段且 L3 同 4 元组复用跳过 `add_repair`；`CircuitBreaker` 以 `is_probe` 隔离非探针迟到结果防破坏在飞探针；`ReplayStore.save(overwrite=False)` 改临时文件 + `os.link` 原子发布并修复 JSON 引号键与裸 JWT 脱敏；`FastEmbedClient` 启用进程级缓存防逐用例冷加载百 MB 模型；`dashboard.py` 对绝对路径执行 `.resolve()` 防穿越并拦截 `javascript:`/UNC 方案、前端 O(N) 索引检索与排序/暗色模式；`evidence.py` 拦截 `DecompressionBombError` 与非法 `evidence_id`；`code_patcher.py` 修复多补丁顺序 `line_shifts` 坐标变换、解包赋值 `Element`/`StarredElement` 与类常量 `if`/`try`/默认参数/子类篡改检测；`knowledge_admin.py` `BEGIN IMMEDIATE` + 二次 SQL 守卫，`propose_pr.py` 独立分支 `--only` 提交与 `--body-file -`，`notify.py` 脱敏路径型 Webhook Secret 并支持钉钉加签。
+  3. **策略与诊断精度加固**：`Diagnoser` 识别 Playwright 确定性运行期特征（`covered`/`not_visible`/`not_interactive`）并过滤语法关键字，激活生产环境保守负反馈门控 4 分支 C；`HeuristicStrategy` 补齐中英文反义极性冲突守卫与惰性唯一性回退门槛（`>= 0.50`）；`SemanticStrategy` L3 改为多命中遍历、L2.5 防止非交互包装容器自杀原生按钮；校准双通道仅在下游策略实际可运行时抑制早接受。
+  4. **统一打包 CLI 与工程守卫升级**：新增顶层零重库导入的 `src/selfheal/cli.py` 并在 `pyproject.toml` 注册 `[project.scripts] selfheal = "selfheal.cli:main"`（`doctor`/`dashboard`/`brief`/`kb`/`patch`，完全基于包内模块不依赖未入包的 `scripts/`），补齐 PEP 621 元数据、`all` 聚合 extra 与 `.gitattributes`；`test_layering.py` 补齐 `level >= 2` 跨层相对导入解析、`agent/` 守卫与 `reporting/` 按文件精细收敛；Ruff 门禁扩展启用 `PIE`/`C4`/`PERF`/`TRY203`/`TRY400`/`PLW1510`/`PLW0108`/`RUF012`。
+- **取舍**：① `selfheal` CLI 在包内独立承载核心运维子命令而不 `import scripts.*`，换取外部工程 `pip install auto-ai-self-heal` 后开箱即用，同时保留仓内 `scripts/propose_pr.py`（默认零 `selfheal` 依赖）与基准脚本兼容既有 CI 工作流；② `HeuristicStrategy` 跳过静态重复仅在次优唯一候选 `>= 0.50` 时切换，避免无相关唯一候选时错退到低分无关控件污染人审建议。

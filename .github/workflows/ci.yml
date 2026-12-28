@@ -243,8 +243,14 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          open_prs="$(gh pr list --label selfheal-proposal --state open --json number --jq 'length' 2>/dev/null || echo 0)"
-          if [ "$open_prs" -gt 0 ]; then
+          set +e
+          open_prs="$(gh pr list --label selfheal-proposal --state open --json number --jq 'length')"
+          rc=$?
+          set -e
+          if [ "$rc" -ne 0 ] || ! [[ "$open_prs" =~ ^[0-9]+$ ]]; then
+            echo "has_open_pr=unknown" >> "$GITHUB_OUTPUT"
+            echo "::warning::查询既有待人审草稿 PR 失败（rc=${rc}，output=${open_prs}），跳过强推与开 PR 以防覆盖原分支"
+          elif [ "$open_prs" -gt 0 ]; then
             echo "has_open_pr=true" >> "$GITHUB_OUTPUT"
             echo "::notice::已存在待人审的草稿 PR，跳过强推覆盖原分支"
           else
@@ -252,17 +258,18 @@ jobs:
           fi
 
       - name: Commit proposals to head branch
-        if: steps.check.outputs.has_proposals == 'true' && steps.pr-check.outputs.has_open_pr != 'true'
+        if: steps.check.outputs.has_proposals == 'true' && steps.pr-check.outputs.has_open_pr == 'false'
         run: |
           git config user.name "selfheal-bot"
           git config user.email "selfheal-bot@users.noreply.github.com"
           git checkout -B selfheal/proposals origin/main
-          git add -f reports/fix-proposals
+          rm -f reports/fix-proposals/.uploaded
+          git add -f reports/fix-proposals/*.json
           git commit -m "chore: 自愈修复建议产物（人审清单，run ${{ github.run_id }}）" || echo "nothing to commit"
           git push --force origin selfheal/proposals
 
       - name: Create draft PR (dedup by label)
-        if: steps.check.outputs.has_proposals == 'true' && steps.pr-check.outputs.has_open_pr != 'true'
+        if: steps.check.outputs.has_proposals == 'true' && steps.pr-check.outputs.has_open_pr == 'false'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

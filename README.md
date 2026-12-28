@@ -17,7 +17,7 @@
 </div>
 
 > 定位：项目对外入口，覆盖核心能力、快速上手、常用命令、目录结构与文档导航。
-> 关联：[docs/architecture.md](docs/architecture.md) 架构与度量口径 · [docs/decisions.md](docs/decisions.md) 架构决策记录（D1–D34） · [docs/evidence/](docs/evidence/) 实测证据
+> 关联：[docs/architecture.md](docs/architecture.md) 架构与度量口径 · [docs/decisions.md](docs/decisions.md) 架构决策记录（D1–D35） · [docs/evidence/](docs/evidence/) 实测证据
 
 ## 项目预览
 
@@ -64,14 +64,14 @@ AutoAiSelfHeal 围绕 Playwright 执行超时后的自动恢复与风险控制�
 框架通过默认休眠的 `pytest11` 插件（`auto_ai_selfheal = "selfheal.plugin.pytest_plugin"`）与 `HealingPage` / `HealingFrameLocator` 代理对象接入，不修改 Playwright 全局行为（D5 / D34）：
 
 - **默认休眠、顶层零重导入**：外部工程安装后不传 `--selfheal` 时插件完全休眠（`pytest --collect-only` 零重模块导入、零 DB/报告产物；即使请求 `healing_page` 也仅返回零重依赖轻量透传代理，原样透传原生 Playwright 行为同时兼容 `description` / `fallback` / `.native` 写法，守住 D5 开关自愈 POM 零改动）；显式传 `--selfheal` 即开箱启用 `selfheal_settings` / `healing_page` 两个公开夹具（不覆写 `pytest-playwright` 的 `page` 夹具）。
-- **跨 `iframe` 与 open Shadow DOM 自愈**：开启自愈时代理 `locator(sel, description=..., fallback=...)`、5 个常用语义入口（`get_by_role` / `get_by_label` / `get_by_placeholder` / `get_by_text` / `get_by_test_id`）、任意嵌套 `frame_locator(...)`（含跨帧 L1 隔离与跨帧密码框遮罩、跨域/不可达快速降级）及链式派生上的 10 个核心交互动作，并原生穿透嵌套 open Shadow DOM（自动禁用不可穿透的 XPath）。
-- **断言刻意不自愈**：断言须使用 `expect(locator(...).native)`、`expect(get_by_*(...).native)`、`expect(page.frame_locator(...).locator(...).native)`（勿把 `HealingFrameLocator.native` 传给 `expect()`）或 `BasePage.expect_text()`，防止掩盖真实业务缺陷。
+- **跨 `iframe` 与 open Shadow DOM 自愈**：开启自愈时代理 `locator(sel, description=..., fallback=...)`、7 个语义入口（`get_by_role` / `get_by_label` / `get_by_placeholder` / `get_by_text` / `get_by_test_id` / `get_by_alt_text` / `get_by_title`）、任意嵌套 `frame_locator(...)`（含 `first`/`last`/`nth`、跨帧 L1 隔离与跨帧密码框遮罩、跨域/不可达快速降级）及链式派生（含 `and_`/`or_` 与代理参数解包）上的 10 个核心交互动作，并原生穿透嵌套 open Shadow DOM（自动禁用不可穿透的 XPath）；`HealingPage.native` 与休眠态透传代理对齐，且休眠态 `close()` 绝不误关底层浏览器页面。
+- **断言刻意不自愈**：断言须使用 `expect(healing_page.native)`、`expect(locator(...).native)`、`expect(get_by_*(...).native)`、`expect(page.frame_locator(...).locator(...).native)`（勿把 `HealingFrameLocator.native` 传给 `expect()`）或 `BasePage.expect_text()`，防止掩盖真实业务缺陷。
 
 ### 风险控制与模型韧性
 
 自愈默认定位为辅助恢复与建议生成，不自动改写测试源码：
 
-- **风控闸门**：支持高风险页 URL glob 豁免（`exclude_url_patterns`，豁免页不落盘取证截图）、`dry_run` 只出建议不换定位器、基于修复建议的草稿 PR（`scripts/propose_pr.py` 默认纯 Markdown 建议，可选装 `.[patch]` 启用 `--apply-patches` LibCST 白名单补丁与单模块多引用常量行号清单，严禁附带 Trace `.zip`、绝不自动合并）、两轮上限与耗尽升级人工，以及真自愈与 flaky 分开统计。
+- **风控闸门**：支持高风险页 URL glob 豁免（`exclude_url_patterns`，豁免页强制拦截 `fallback` 与前置清弹窗且不落盘取证截图）、`dry_run` 只出建议不换定位器（同样阻断 `fallback` 与前置清弹窗）、基于修复建议的草稿 PR（`scripts/propose_pr.py` 默认纯 Markdown 建议，可选装 `.[patch]` 启用 `--apply-patches` LibCST 白名单补丁与单模块多引用常量行号清单，严禁附带 Trace `.zip`、绝不自动合并）、两轮上限与耗尽升级人工，以及真自愈与 flaky 分开统计。
 - **调用韧性（D25）**：`llm/resilience.py` 统一封装指数退避与进程内共享的三态熔断器，显式关闭底层 SDK 重试防止叠加放大；配置错（401/403）不重试不熔断，熔断短路走既有降级且不计入真实请求成本。
 - **快速探测（D22）**：动作前默认以 2.5s 短探测替代等满 30s 默认超时，仅加快进入闭环的速度，不改变最终定位结论，可按需关闭恢复原行为。
 
@@ -89,10 +89,11 @@ powershell -ExecutionPolicy Bypass -File scripts/bootstrap.ps1
 
 ```bash
 pip install -e ".[dev,llm]"
-# 如需启用本地 ONNX 语义向量（fastembed / BAAI/bge-small-zh-v1.5）与 L2.5 零样本打分：
-# pip install -e ".[dev,llm,semantic]"
-# 如需启用 LibCST 白名单自动代码补丁（propose_pr --apply-patches）：
-# pip install -e ".[dev,llm,patch]"
+# 如需一次装齐全部可选扩展（LLM/VLM + fastembed 语义向量 + LibCST 代码补丁）：
+# pip install -e ".[dev,all]"
+# 或按需单独安装：
+# pip install -e ".[dev,llm,semantic]"   # 本地 ONNX 语义向量（fastembed / BAAI/bge-small-zh-v1.5）与 L2.5 零样本打分
+# pip install -e ".[dev,llm,patch]"      # LibCST 白名单自动代码补丁（propose_pr --apply-patches / selfheal patch）
 playwright install chromium
 cp config/settings.example.yaml config/settings.yaml
 cp .env.example .env
@@ -146,7 +147,14 @@ python scripts/benchmark_probe.py
 # 模型韧性退避 vs 熔断模拟演示
 python scripts/resilience_demo.py
 
-# 修复记录人审简报与单文件视觉取证看板导出（读取 reports/healing-records.json）
+# 统一打包 CLI（安装后开箱即用，不依赖仓库 scripts/ 目录）
+selfheal doctor                                               # 一键体检依赖、配置、只读知识库与密钥就绪态（支持 --json）
+selfheal dashboard --embed-images --out reports/dashboard-standalone.html
+selfheal brief                                                # 渲染修复记录人审简报
+selfheal kb stats                                             # 知识库只读统计（另支持 verify / prune / vacuum / check）
+selfheal patch --min-confidence 0.80                          # 默认预览 LibCST 补丁 Diff，加 --apply 写入
+
+# 修复记录人审简报与单文件视觉取证看板导出（仓库脚本入口）
 python scripts/heal_brief.py
 python -m selfheal.reporting.dashboard --embed-images --out reports/dashboard-standalone.html
 
@@ -189,6 +197,7 @@ AutoAiSelfHeal/
 ├── config/
 │   └── settings.example.yaml     # 运行时配置模板（复制为 settings.yaml 使用）
 ├── src/selfheal/
+│   ├── cli.py                    # 统一打包 CLI 入口（selfheal doctor / dashboard / brief / kb / patch）
 │   ├── config.py                 # Pydantic 严格配置加载与校验
 │   ├── contracts.py              # 中立层 DTO（LocatorSpec / CallSite / FailureContext / HealOutcome）、resolve_playwright_locator 与 @skip_selfheal_frame
 │   ├── dom/                      # 中立层 DOM 解析、指纹、候选提取与紧凑摘要
@@ -227,6 +236,6 @@ AutoAiSelfHeal/
 ## 文档与许可
 
 - 系统架构、链路边界与唯一度量口径：[docs/architecture.md](docs/architecture.md)
-- 架构决策记录（D1–D34）：[docs/decisions.md](docs/decisions.md)
+- 架构决策记录（D1–D35）：[docs/decisions.md](docs/decisions.md)
 - 实测报告与证据归档：[docs/evidence/README.md](docs/evidence/README.md)
 - 开源许可：MIT，见 [LICENSE](LICENSE)
