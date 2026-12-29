@@ -11,8 +11,8 @@ from selfheal.knowledge.store import KnowledgeStore
 pytestmark = pytest.mark.unit  # 测试分层配套约定
 
 
-def test_default_settings():
-    settings = load_settings("/nonexistent/path.yaml")
+def test_default_settings(tmp_path):
+    settings = load_settings(tmp_path / "nonexistent.yaml")
     assert isinstance(settings, Settings)
     assert settings.healing.strategy_order[0] == "heuristic"
     assert settings.healing.knowledge_first is True

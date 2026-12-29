@@ -180,3 +180,59 @@ def test_programmatic_settings_keep_literal_relative_defaults():
     """直接构造的 Settings() 不做隐式改写——只有 load_settings 有"项目根"语境。"""
     assert Settings().knowledge.path == ".cache/knowledge.db"
     assert Settings().browser.trace_dir == "reports/traces"
+
+
+_ALL_PATH_FIELD_CASES = [
+    ("browser", "trace_dir", "reports/custom-traces"),
+    ("browser", "evidence_dir", "reports/custom-evidence"),
+    ("knowledge", "path", ".cache/custom-kb.db"),
+    ("replay", "cache_dir", ".cache/custom-replay"),
+    ("embedding", "cache_dir", ".cache/custom-embed"),
+]
+
+
+def test_path_fields_registry_matches_parametrized_cases():
+    """防止 config._PATH_FIELDS 新增路径字段却遗漏参数化覆盖。"""
+    from selfheal.config import _PATH_FIELDS
+
+    assert tuple((sec, fld) for sec, fld, _ in _ALL_PATH_FIELD_CASES) == _PATH_FIELDS
+
+
+@pytest.mark.parametrize(("section", "field", "rel_value"), _ALL_PATH_FIELD_CASES)
+def test_all_path_fields_resolve_relative_against_project_root(
+    section, field, rel_value, tmp_path, monkeypatch
+):
+    """全部 5 个 _PATH_FIELDS 相对路径在任意 CWD 下均解析到 PROJECT_ROOT。"""
+    from selfheal.config import PROJECT_ROOT
+
+    cfg = tmp_path / "all_paths.yaml"
+    cfg.write_text(f"{section}:\n  {field}: {rel_value}\n", encoding="utf-8")
+    elsewhere = tmp_path / "other_cwd"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+
+    loaded = load_settings(cfg, load_env=False)
+    resolved = getattr(getattr(loaded, section), field)
+    assert Path(resolved) == (PROJECT_ROOT / rel_value).resolve()
+
+
+@pytest.mark.parametrize(("section", "field", "_rel_value"), _ALL_PATH_FIELD_CASES)
+def test_all_path_fields_preserve_explicit_absolute_paths(section, field, _rel_value, tmp_path):
+    """全部 5 个 _PATH_FIELDS 显式绝对路径原样保留不被改写。"""
+    target = tmp_path / f"abs_{section}_{field}"
+    cfg = tmp_path / "abs_paths.yaml"
+    cfg.write_text(f"{section}:\n  {field}: {target.as_posix()}\n", encoding="utf-8")
+
+    loaded = load_settings(cfg, load_env=False)
+    actual = getattr(getattr(loaded, section), field)
+    assert Path(actual) == target
+
+
+def test_embedding_cache_dir_none_is_not_rewritten(tmp_path, monkeypatch):
+    """embedding.cache_dir 为 None（默认或显式 null）时原样保留，不拼接项目根。"""
+    cfg = tmp_path / "embed_none.yaml"
+    cfg.write_text("embedding:\n  cache_dir: null\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    loaded = load_settings(cfg, load_env=False)
+    assert loaded.embedding.cache_dir is None

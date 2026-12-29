@@ -6,6 +6,8 @@
 以及 add_repair 抛异常时 run() 仍返回 success（沉淀失败被容忍，记日志不静默）。
 """
 
+from typing import ClassVar
+
 import pytest
 
 from selfheal.agent.orchestrator import SelfHealOrchestrator
@@ -23,7 +25,7 @@ _DOM = (
 class _HealPage:
     """页面：content 含可交互元素，locator 按 selector 是否存在返回 count。"""
 
-    _PRESENT = {'[data-testid="submit-btn"]'}
+    _PRESENT: ClassVar[set[str]] = {'[data-testid="submit-btn"]'}
 
     @property
     def url(self):

@@ -408,7 +408,7 @@ def test_store_ignored_only_case_logs_info_not_warning(tmp_path, monkeypatch, ca
         assert store.last_migration_report.added == []
         assert store.last_migration_report.ignored  # 忽略项有记账
         migration_records = [r for r in caplog.records if r.name.endswith("knowledge.sqlite_store")]
-        assert set(r.levelno for r in migration_records) == {logging.INFO}  # 无 warning
+        assert {r.levelno for r in migration_records} == {logging.INFO}  # 无 warning
         assert "竞态忽略列=" in caplog.text
     finally:
         store.close()

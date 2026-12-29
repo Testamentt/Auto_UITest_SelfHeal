@@ -79,16 +79,17 @@ def _install_fake_fastembed(monkeypatch, *, fail_local: bool = False, fail_downl
     return calls, embed_batches
 
 
-def test_fastembed_local_cache_hit_skips_download_and_batches(monkeypatch):
+def test_fastembed_local_cache_hit_skips_download_and_batches(monkeypatch, tmp_path):
     """本地缓存命中时仅调一次 local_files_only=True，不触网；embed_many 单次批推理且 L2 归一。"""
     calls, batches = _install_fake_fastembed(monkeypatch, fail_local=False)
+    cache_dir = str(tmp_path / "fe-cache")
 
-    client = FastEmbedClient("BAAI/bge-small-zh-v1.5", cache_dir="/tmp/fe-cache")
+    client = FastEmbedClient("BAAI/bge-small-zh-v1.5", cache_dir=cache_dir)
     assert client.is_semantic is True
     assert client.dim == 3
     assert client.embedding_version == "v2-fastembed-bge-small-zh-v1.5-sem2"
     assert len(calls) == 1 and calls[0]["local_files_only"] is True
-    assert calls[0]["cache_dir"] == "/tmp/fe-cache"
+    assert calls[0]["cache_dir"] == cache_dir
 
     vecs = client.embed_many(["导出明细", "   ", "下载表格"])
     assert vecs[1] == UNCOMPARABLE

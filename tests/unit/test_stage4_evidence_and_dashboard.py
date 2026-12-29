@@ -166,9 +166,8 @@ def test_capture_element_clip_clamps_partially_offscreen_box():
             return {"x": 920.0, "y": -10.0, "width": 120.0, "height": 50.0}
 
     class _Page:
-        viewport_size = {"width": 1000, "height": 800}
-
         def __init__(self):
+            self.viewport_size = {"width": 1000, "height": 800}
             self.last_clip = None
 
         def locator(self, sel: str):

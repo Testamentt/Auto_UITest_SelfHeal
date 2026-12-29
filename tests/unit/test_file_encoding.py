@@ -44,8 +44,13 @@ KIND_BOM = "bom"
 
 
 def _git_paths(*args: str) -> list[str]:
-    """调用 git 列出文件（`-z` 避免中文路径被转义）。"""
-    out = subprocess.run(["git", *args, "-z"], cwd=_ROOT, capture_output=True).stdout
+    """调用 git 列出文件（`-z` 避免中文路径被转义；`check=True` 杜绝无 .git 静默空列表）。"""
+    out = subprocess.run(
+        ["git", *args, "-z"],
+        cwd=_ROOT,
+        capture_output=True,
+        check=True,
+    ).stdout
     return [item for item in out.decode("utf-8").split("\0") if item]
 
 
@@ -94,10 +99,12 @@ def check_text_file(rel: str, raw: bytes) -> list[tuple[str, str]]:
 
 
 def _sweep(kind: str) -> list[str]:
-    """全仓扫描，挑出指定类别的问题。"""
+    """全仓扫描，挑出指定类别的问题（同时断言扫描文件集非空，杜绝静默绿灯）。"""
+    files = list(_iter_text_files())
+    assert files, "全仓文本文件扫描结果为空（请检查 .git 元数据或 git ls-files 可用性）"
     return [
         message
-        for rel, path in _iter_text_files()
+        for rel, path in files
         for problem_kind, message in check_text_file(rel, path.read_bytes())
         if problem_kind == kind
     ]

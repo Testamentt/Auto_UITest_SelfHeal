@@ -145,7 +145,7 @@ def test_browser_manager_cleans_up_when_launch_fails(monkeypatch):
         def start(self):
             return _Driver()
 
-    monkeypatch.setattr(browser_mod, "sync_playwright", lambda: _SyncPlaywright())
+    monkeypatch.setattr(browser_mod, "sync_playwright", _SyncPlaywright)
     with (
         pytest.raises(RuntimeError, match="chrome not installed"),
         browser_mod.BrowserManager(Settings()),
@@ -185,7 +185,7 @@ def test_browser_manager_exit_is_idempotent(monkeypatch):
         def start(self):
             return _Driver()
 
-    monkeypatch.setattr(browser_mod, "sync_playwright", lambda: _SyncPlaywright())
+    monkeypatch.setattr(browser_mod, "sync_playwright", _SyncPlaywright)
     manager = browser_mod.BrowserManager(Settings())
     with manager:
         manager.new_page()

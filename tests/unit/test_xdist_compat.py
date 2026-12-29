@@ -35,7 +35,7 @@ def _record(**overrides):
 # --- worker 判定 ---
 
 
-def test_is_xdist_worker_true_for_worker(monkeypatch):
+def test_is_xdist_worker_true_for_worker():
     assert is_xdist_worker(SimpleNamespace(workerinput={"workerid": "gw0"})) is True
 
 
@@ -147,7 +147,7 @@ def test_sqlite_two_connections_interleaved_writes(tmp_path):
                     repair_key=f"key-{i}",
                 )
             )
-        assert stores[0].count_repairs() >= 1
+        assert stores[0].count_repairs() == 2
     finally:
         for store in stores:
             store.close()

@@ -5,7 +5,7 @@
 这些项的失效方式都是"静默"的（marker 注册了没人用、CI 缺门禁、本机配置污染结果），
 单靠读代码看不出来，所以断言都落在**真实产物**上：
 
-- 5 个自愈闭环 e2e 真的带 `healing` marker（否则 Allure「AI 自愈」分组永不出现）；
+- 全部自愈闭环 e2e 真的带 `healing` marker（否则 Allure「AI 自愈」分组漏统计）；
 - CI workflow 有 timeout-minutes / concurrency，且第三方 action 不跟随浮动分支；
 - publish 不依赖 Docker 型 action（Allure CLI 直装 + 版本固定）、空产物 / 历史播种失败即红、
   notify 覆盖 publish 失败（ECR 限流会让 publish 红却无告警）；
@@ -33,14 +33,29 @@ CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 
 pytestmark = pytest.mark.unit
 
-# 5 个自愈闭环 e2e（须带 healing marker）
-HEALING_E2E_FILES = (
-    "tests/e2e/test_healing_flow.py",
-    "tests/e2e/test_knowledge_reuse.py",
-    "tests/e2e/test_popup_flow.py",
-    "tests/e2e/test_strategy_threshold_e2e.py",
-    "tests/e2e/test_ab_scenarios.py",
+# 明确不属于自愈闭环的 E2E 文件白名单（基础能力 / 冒烟 / 真实外呼模型）
+NON_HEALING_E2E_FILES = frozenset(
+    {
+        "tests/e2e/test_booking_smoke.py",
+        "tests/e2e/test_llm_smoke.py",
+        "tests/e2e/test_native_dom_e2e.py",
+        "tests/e2e/test_smart_wait_flow.py",
+        "tests/e2e/test_trace_inline_e2e.py",
+        "tests/e2e/test_visual_smoke.py",
+    }
 )
+
+
+def _discover_healing_e2e_files() -> tuple[str, ...]:
+    """动态扫描 tests/e2e/test_*.py，排除明确非自愈白名单，防止新增自愈 E2E 漏标 healing。"""
+    files = sorted(
+        p.relative_to(REPO_ROOT).as_posix() for p in (REPO_ROOT / "tests" / "e2e").glob("test_*.py")
+    )
+    return tuple(p for p in files if p not in NON_HEALING_E2E_FILES)
+
+
+# 全部自愈闭环 e2e（动态扫描，须带 healing marker）
+HEALING_E2E_FILES = _discover_healing_e2e_files()
 
 # 真实模型调用（外呼付费 API）的两个冒烟模块（须带 live marker）
 LIVE_SMOKE_FILES = (
@@ -60,6 +75,7 @@ def run_pytest(*args: str, env_extra: dict[str, str] | None = None) -> subproces
         encoding="utf-8",
         errors="replace",
         env=env,
+        check=False,
         timeout=300,
     )
 
@@ -73,7 +89,7 @@ def collected_nodeids(output: str) -> set[str]:
 
 
 def test_all_healing_e2e_cases_carry_healing_marker():
-    """5 个自愈 e2e 的每个用例都能被 `-m healing` 收到（与 `-m e2e` 集合一致）。"""
+    """动态扫描到的全部自愈 e2e 用例都能被 `-m healing` 收到（与 `-m e2e` 集合一致）。"""
     all_e2e = run_pytest("--collect-only", "-q", "-m", "e2e", *HEALING_E2E_FILES)
     assert all_e2e.returncode == 0, all_e2e.stdout + all_e2e.stderr
     every = collected_nodeids(all_e2e.stdout)
@@ -86,7 +102,7 @@ def test_all_healing_e2e_cases_carry_healing_marker():
 
 
 def test_healing_marker_hits_every_file():
-    """5 个文件各自至少贡献一条 healing 用例（防"只标了其中一个文件"）。"""
+    """每个自愈 E2E 文件各自至少贡献一条 healing 用例（防"只标了其中几个文件"）。"""
     result = run_pytest("--collect-only", "-q", "-m", "healing", *HEALING_E2E_FILES)
     assert result.returncode == 0, result.stdout + result.stderr
     tagged = collected_nodeids(result.stdout)
@@ -154,11 +170,12 @@ def test_workflow_has_concurrency_group():
 def test_actions_are_pinned_to_release_tags():
     """不跟随浮动分支（master/main/HEAD）——上游一改行为会直接打到发布链路。"""
     floating = {"master", "main", "HEAD"}
-    refs: list[str] = []
-    for job in _workflow()["jobs"].values():
-        for step in job.get("steps", []):
-            if "uses" in step:
-                refs.append(step["uses"])
+    refs = [
+        step["uses"]
+        for job in _workflow()["jobs"].values()
+        for step in job.get("steps", [])
+        if "uses" in step
+    ]
     assert refs, "前置条件失败：workflow 里没有 uses 步骤？"
 
     for ref in refs:

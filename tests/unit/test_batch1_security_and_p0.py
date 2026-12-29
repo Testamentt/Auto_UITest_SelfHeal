@@ -184,8 +184,7 @@ def test_p1_6_nested_iframe_masks_intermediate_frames_and_skips_unreachable():
 
         def screenshot(self, **kwargs):
             masked_labels.clear()
-            for m in kwargs.get("mask") or ():
-                masked_labels.append(m.label)
+            masked_labels.extend(m.label for m in kwargs.get("mask") or ())
             return b"\x89PNG\r\n\x1a\n"
 
     inner_ok = _FakeFL("#inner", real_frame=_FakeRealFrame())

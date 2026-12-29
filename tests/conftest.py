@@ -4,10 +4,10 @@
 
 - `-m unit`：单元测试，不依赖浏览器 / 网络（不请求下方浏览器 fixture）。
 - `-m e2e`：集成 / 端到端测试，使用 healing_page / disabled_page（需要浏览器内核）。
-- 自愈开关：CLI `--selfheal` / `--no-selfheal` 优先于 `settings.healing.enabled`。
+- 自愈开关：CLI `--selfheal` / `--selfheal-disable` 优先于 `settings.healing.enabled`。
 - e2e/booking 用例带基线守卫——本机配置开了 `healing.dry_run` / 关掉自愈会直接 fail
   并提示"本机配置会污染 e2e"，而不是让 e2e 集体失败后靠猜。
-- trace 开关：CLI `--trace-healing` / `--no-trace-healing` 优先于 `settings.browser.trace`；
+- trace 开关：CLI `--selfheal-trace` / `--selfheal-no-trace` 优先于 `settings.browser.trace`；
   同一取值以 provider 形式注入 `HealingPage`，使采集器的"是否在录制"判定显式化。
 
 注意：engine（含 playwright）在 fixture 内**惰性导入**，使 `-m unit` 无需安装 playwright 即可收集运行。
@@ -17,20 +17,20 @@ from __future__ import annotations
 
 import contextlib
 import os
-import re
 
 import pytest
 
 from selfheal.collect.collector import TRACE_RECORDING_KWARGS
-from selfheal.config import PROJECT_ROOT, Settings, load_settings
+from selfheal.config import PROJECT_ROOT, Settings, load_settings, parse_env_bool
 from selfheal.knowledge.base import KnowledgeBackend
 from selfheal.plugin.pytest_plugin import (
-    cleanup_shards as _cleanup_shards,
-)
-from selfheal.plugin.pytest_plugin import (
+    _build_trace_filename,
     configure_selfheal_plugin,
     is_xdist_worker,
     register_cli_options,
+)
+from selfheal.plugin.pytest_plugin import (
+    cleanup_shards as _cleanup_shards,
 )
 from selfheal.plugin.pytest_plugin import (
     finalize_healing_reports as _finalize_healing_reports,
@@ -60,14 +60,13 @@ _session_reporters: list = []
 
 @pytest.fixture(autouse=True)
 def _allure_auto_labels(request):
-    """按 marker 优先级（healing > e2e > unit）自动打 Allure epic/feature 标签。
+    """按 marker 优先级（booking > healing > e2e > unit）自动打 Allure epic/feature 标签。
 
     无 allure-pytest（_HAS_ALLURE=False）时零开销直通；dynamic 标签须在测试
     上下文（fixture/setup 期）调用，故放 autouse fixture 而非收集钩子。
     """
     if _HAS_ALLURE:
         apply_dynamic_labels(request.node)
-    yield
 
 
 @pytest.fixture(autouse=True)
@@ -119,7 +118,7 @@ def settings(request) -> Settings:
             ) from exc
     else:
         loaded = load_settings()
-    if os.getenv("SELFHEAL_PROBE_DISABLED"):
+    if parse_env_bool("SELFHEAL_PROBE_DISABLED", default=False):
         probe = getattr(loaded.healing, "probe", None)
         if probe is not None:
             probe.enabled = False
@@ -140,7 +139,7 @@ def e2e_baseline_violation(settings: Settings, cli_selfheal: bool | None = None)
     e2e 会集体失败且报错点远离真实原因（"定位器还是超时"而不是"本机开了 dry_run"）。
 
     返回 None = 基线干净；否则返回给 `pytest.fail` 的提示文案。
-    显式 CLI 覆盖（`--selfheal` / `--no-selfheal`）是"有意为之的开关"，不算污染。
+    显式 CLI 覆盖（`--selfheal` / `--selfheal-disable`）是"有意为之的开关"，不算污染。
     """
     if cli_selfheal is not None:
         return None
@@ -219,7 +218,7 @@ def context(browser_manager, settings, request):
     """函数级浏览器上下文（基座标准，见 docs/architecture.md 分层与 fixtures 小节）。
 
     开启 trace 时录制；teardown 保存 trace 并关闭上下文（修复 context 泄漏）。
-    trace 开关：CLI --trace-healing/--no-trace-healing > settings.browser.trace。
+    trace 开关：CLI --selfheal-trace/--selfheal-no-trace > settings.browser.trace。
     """
     from pathlib import Path
 
@@ -236,12 +235,13 @@ def context(browser_manager, settings, request):
         yield ctx
     finally:
         if trace_started:
-            trace_dir = Path(settings.browser.trace_dir)
-            trace_dir.mkdir(parents=True, exist_ok=True)
-            safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", request.node.name)
-            trace_path = trace_dir / f"trace-{safe}.zip"
-            # trace 保存失败不影响用例结果
+            # trace 目录创建与保存失败均不影响用例结果与 ctx.close()
             with contextlib.suppress(Exception):
+                trace_dir = Path(settings.browser.trace_dir)
+                trace_dir.mkdir(parents=True, exist_ok=True)
+                trace_path = trace_dir / _build_trace_filename(
+                    request.node.name, request.node.nodeid
+                )
                 ctx.tracing.stop(path=str(trace_path))
                 _attach_trace_to_allure(trace_path)  # trace 作为证据附件进报告
         ctx.close()
@@ -299,7 +299,12 @@ def disabled_page(settings, context):
     """强制关闭自愈的页面，用于验证"关闭=原生行为"。"""
     from selfheal.plugin.healing_page import HealingPage  # 惰性导入（装配层在 plugin/）
 
-    yield HealingPage(context.new_page(), settings, enabled_override=False)
+    page = HealingPage(context.new_page(), settings, enabled_override=False)
+    try:
+        yield page
+    finally:
+        with contextlib.suppress(Exception):
+            page.close()
 
 
 @pytest.fixture
@@ -345,8 +350,6 @@ def booking_api(settings):
     与既有被测系统 fixture 同款取舍：凭证缺失 → skip；凭证已配置但后端不可用同样 skip
     （外部依赖缺失不该让 `pytest -m e2e` 必然红）。
     """
-    import pytest as _pytest
-
     from tests.e2e.api.booking_client import (
         BookingAdminCredentials,
         BookingApiClient,
@@ -359,13 +362,13 @@ def booking_api(settings):
             sut.admin_username_env, sut.admin_password_env
         )
     except BookingApiError as exc:
-        _pytest.skip(f"票多星管理员凭证未配置：{exc}")
+        pytest.skip(f"票多星管理员凭证未配置：{exc}")
     client = BookingApiClient(sut.api_base_url, credentials)
     try:
         client.login_admin()
     except BookingApiError as exc:
         client.close()
-        _pytest.skip(f"票多星后端不可用（{sut.name} 未启动？）：{exc}")
+        pytest.skip(f"票多星后端不可用（{sut.name} 未启动？）：{exc}")
     yield client
     client.close()
 
@@ -402,10 +405,6 @@ def booking_healing_page(settings, knowledge, context, request):
 @pytest.fixture
 def booking_admin_page(settings, knowledge, context, request):
     """票多星管理端页面：HealingPage（自愈开）+ 管理员 UI 登录态。"""
-    import os
-
-    import pytest as _pytest
-
     from tests.e2e.pages.booking.admin_home_page import BookingAdminHomePage
     from tests.e2e.pages.booking.admin_login_page import BookingAdminLoginPage
 
@@ -413,14 +412,14 @@ def booking_admin_page(settings, knowledge, context, request):
     username = os.getenv(sut.admin_username_env, "")
     password = os.getenv(sut.admin_password_env, "")
     if not username or not password:
-        _pytest.skip(f"票多星管理员凭证未配置（{sut.admin_username_env}/{sut.admin_password_env}）")
+        pytest.skip(f"票多星管理员凭证未配置（{sut.admin_username_env}/{sut.admin_password_env}）")
 
     page = _open_booking_page(settings, knowledge, context, request)
     try:
         try:
             login = BookingAdminLoginPage(page, sut.base_url).open_login()
         except Exception as exc:  # noqa: BLE001 - 前端未启动/不可达：外部依赖缺失 → skip
-            _pytest.skip(f"票多星前端不可用（{sut.name} 未启动？）：{type(exc).__name__}: {exc}")
+            pytest.skip(f"票多星前端不可用（{sut.name} 未启动？）：{type(exc).__name__}: {exc}")
         login.fill_username(username)
         login.fill_password(password)
         login.submit()
@@ -434,30 +433,24 @@ def booking_admin_page(settings, knowledge, context, request):
 @pytest.fixture
 def booking_shop_page(settings, knowledge, context, request, booking_api):
     """票多星客户端商城页面：确保客户账号存在（API 注册/复用）+ 商城 UI 登录态。"""
-    import os
-
-    import pytest as _pytest
-
     from tests.e2e.pages.booking.shop_login_page import BookingShopLoginPage
     from tests.e2e.pages.booking.shop_page import BookingShopPage
 
     sut = settings.sut
     password = os.getenv(sut.customer_password_env, "")
     if not password:
-        _pytest.skip(f"票多星客户密码未配置（{sut.customer_password_env}）")
+        pytest.skip(f"票多星客户密码未配置（{sut.customer_password_env}）")
     try:
         booking_api.ensure_customer(sut.customer_username, password)
     except Exception as exc:  # noqa: BLE001 - 造数接口异常属外部依赖问题 → skip
-        _pytest.skip(f"票多星客户账号准备失败：{type(exc).__name__}: {exc}")
+        pytest.skip(f"票多星客户账号准备失败：{type(exc).__name__}: {exc}")
 
     page = _open_booking_page(settings, knowledge, context, request)
     try:
         try:
             login = BookingShopLoginPage(page, sut.base_url).open_login()
         except Exception as exc:  # noqa: BLE001 - 前端未启动/不可达：外部依赖缺失 → skip
-            _pytest.skip(
-                f"票多星商城前端不可用（{sut.name} 未启动？）：{type(exc).__name__}: {exc}"
-            )
+            pytest.skip(f"票多星商城前端不可用（{sut.name} 未启动？）：{type(exc).__name__}: {exc}")
         login.fill_username(sut.customer_username)
         login.fill_password(password)
         login.submit()
@@ -482,6 +475,9 @@ def pytest_sessionfinish(session, exitstatus):  # noqa: ARG001 - pytest 钩子�
     本仓保留自身显式报告汇总（并用 `config._selfheal_reports_finalized` 与 pytest11 插件互斥去重），
     确保不传 `--selfheal` 运行 `pytest -m "e2e ..."` 时仍照常产出 `reports/dashboard.html`。
     """
+    if getattr(session.config, "_selfheal_reports_finalized", False):
+        _session_reporters.clear()
+        return
     # Allure 环境页（--alluredir 启用时仅主进程写入，避免 xdist worker 并发覆写）
     try:
         results_dir = session.config.getoption("allure_report_dir", None)
@@ -505,9 +501,16 @@ def pytest_sessionfinish(session, exitstatus):  # noqa: ARG001 - pytest 钩子�
     except Exception:  # noqa: BLE001 - 环境页失败不影响测试结果
         pass
     try:
+        seen_ids: set[int] = set()
+        merged_reporters = []
+        for reporter in (*_session_reporters, *getattr(session.config, "_selfheal_reporters", ())):
+            rid = id(reporter)
+            if rid not in seen_ids:
+                seen_ids.add(rid)
+                merged_reporters.append(reporter)
         records = []
         stats: dict[str, int] = {}
-        for reporter in _session_reporters:
+        for reporter in merged_reporters:
             records.extend(reporter.records)
             for key, value in reporter.stats.items():
                 stats[key] = stats.get(key, 0) + value
