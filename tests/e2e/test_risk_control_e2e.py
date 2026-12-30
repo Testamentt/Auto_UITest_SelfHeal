@@ -15,6 +15,8 @@
 兜底正常完成动作，反而测不到"只报告不执行"的语义。
 """
 
+from pathlib import Path
+
 import pytest
 
 from selfheal.config import Settings
@@ -31,21 +33,22 @@ pytestmark = [pytest.mark.e2e, pytest.mark.healing]
 STALE_NO_FALLBACK = "#user-field-old"
 
 
-def _offline(settings: Settings) -> Settings:
-    """关掉模型与持久化知识库：风控边界测试不该依赖网络或仓库内文件。"""
+def _offline(settings: Settings, tmp_path: Path) -> Settings:
+    """关掉模型与持久化知识库并重定向取证目录：风控边界测试不该依赖网络或污染仓库目录。"""
     settings.knowledge.backend = "memory"
     settings.llm.enabled = False
     settings.vision.enabled = False
     settings.embedding.enabled = False
+    settings.browser.evidence_dir = str(tmp_path / "evidence")
     return settings
 
 
-def _dry_run_settings() -> Settings:
+def _dry_run_settings(tmp_path: Path) -> Settings:
     """开启 dry_run 的独立配置（不改 session 级 settings，避免污染其它用例）。"""
     settings = Settings()
     settings.healing.dry_run = True
     settings.healing.fix_proposals = True  # dry_run 的建议要能写出来才有可观测落点
-    return _offline(settings)
+    return _offline(settings, tmp_path)
 
 
 @pytest.fixture
@@ -58,7 +61,7 @@ def dry_run_page(context, tmp_path, monkeypatch):
     monkeypatch.setattr(fix_proposals, "REVIEW_QUEUE_PATH", tmp_path / "review-queue.md")
 
     store = KnowledgeStore()
-    page = HealingPage(context.new_page(), _dry_run_settings(), knowledge=store)
+    page = HealingPage(context.new_page(), _dry_run_settings(tmp_path), knowledge=store)
     page._dry_run_tmp = tmp_path  # 供断言使用
     page._dry_run_store = store
     yield page
@@ -110,7 +113,7 @@ def test_dry_run_does_not_reuse_cached_knowledge(context, tmp_path, monkeypatch)
             page_url="file:///demo",
         )
     )
-    page = HealingPage(context.new_page(), _dry_run_settings(), knowledge=store)
+    page = HealingPage(context.new_page(), _dry_run_settings(tmp_path), knowledge=store)
     try:
         DemoPage(page).open()
         with pytest.raises(HealingFailedError):
@@ -130,12 +133,12 @@ EXCLUDE_PATTERNS = [["file://*"], ["*demo_page.html*"]]
 
 
 @pytest.fixture
-def excluded_page(context, request):
+def excluded_page(context, request, tmp_path):
     """按给定 glob 模式注入豁免页面（参数化为 patterns 列表）。"""
     settings = Settings()
     settings.healing.exclude_url_patterns = request.param
     store = KnowledgeStore()
-    page = HealingPage(context.new_page(), _offline(settings), knowledge=store)
+    page = HealingPage(context.new_page(), _offline(settings, tmp_path), knowledge=store)
     page._guard_store = store
     yield page
     page.close()
@@ -161,12 +164,12 @@ def test_excluded_url_blocks_healing(excluded_page):
     assert "high_risk_page_excluded" in reasons
 
 
-def test_unmatched_url_pattern_still_heals(context):
+def test_unmatched_url_pattern_still_heals(context, tmp_path):
     """模式不匹配时自愈必须照常工作（豁免不能误伤整条链路）。"""
     settings = Settings()
     settings.healing.exclude_url_patterns = ["*://example.com/pay*"]  # 不匹配 file:// 演示页
     store = KnowledgeStore()
-    page = HealingPage(context.new_page(), _offline(settings), knowledge=store)
+    page = HealingPage(context.new_page(), _offline(settings, tmp_path), knowledge=store)
     try:
         demo = DemoPage(page)
         demo.open()

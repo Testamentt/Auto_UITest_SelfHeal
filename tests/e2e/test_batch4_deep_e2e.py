@@ -5,7 +5,7 @@
 1. 外部工程真实 `pytest11` 插件子进程 E2E（休眠态 `_PassthroughPage` + 激活态 `--selfheal` 与报告生成）；
 2. 运行时 `healing.calibration.enabled=True` 真实浏览器双通道校准与 `raw_confidence` 落库；
 3. 3 层嵌套 iframe（含中间层密码框跨帧遮罩）+ Closed Shadow DOM 优雅降级；
-4. 阶段 3 真实浏览器 L1 复用失败（strict mode 2 元素）零假成功/零孤儿取证 + 次轮去重救回；
+4. 阶段 3 真实浏览器 L1 复用被遮挡失败（click 超时）零假成功/零孤儿取证 + 次轮去重救回；
 5. 真实 LibCST POM 补丁闭环（破损 POM 实机自愈 → 建议 JSON → LibCST 改写 POM → 关自愈原生复跑通过）。
 """
 
@@ -14,6 +14,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -53,7 +54,7 @@ def _base_offline_settings(tmp_path: Path) -> Settings:
     return cfg
 
 
-def test_pytest11_plugin_real_browser_dormant_and_active_subprocess(tmp_path):
+def test_pytest11_plugin_real_browser_dormant_and_active_subprocess(tmp_path, settings):
     """外部工程子进程真实浏览器验证 pytest11 插件：休眠态透传 + 激活态 `--selfheal` 自愈与看板写出。"""
     ext_repo = tmp_path / "ext_project"
     ext_repo.mkdir()
@@ -70,7 +71,7 @@ def test_pytest11_plugin_real_browser_dormant_and_active_subprocess(tmp_path):
     cfg_yaml.write_text(
         "browser:\n"
         "  headless: true\n"
-        "  channel: chrome\n"
+        f"  channel: {settings.browser.channel}\n"
         "llm:\n"
         "  enabled: false\n"
         "vision:\n"
@@ -123,6 +124,9 @@ def test_active_selfheal(healing_page):
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
         timeout=60,
     )
     assert res_dormant.returncode == 0, res_dormant.stdout + "\n" + res_dormant.stderr
@@ -151,6 +155,9 @@ def test_active_selfheal(healing_page):
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
         timeout=60,
     )
     assert res_active.returncode == 0, res_active.stdout + "\n" + res_active.stderr
@@ -289,30 +296,10 @@ def test_three_level_nested_iframe_mid_layer_masking_and_closed_shadow_dom(conte
 def test_real_browser_l1_reuse_failure_negative_feedback_zero_orphan_and_round2_rescue(
     context, tmp_path
 ):
-    """真实浏览器验证 P1-4 + P0-1：L1 复用 strict-mode（2 元素）失败记负反馈、零假成功/零孤儿图，Round 2 去重救回。"""
+    """真实浏览器验证 P1-4 + P0-1：L1 复用目标被遮挡失败记负反馈（fail_count==1）、零假成功/零孤儿图，Round 2 去重救回。"""
+    # #stale-btn 真实存在但被透明遮罩层 #blocker 挡住 → click 超时（covered），
+    # Round 1 L1 复用失败 → 触发保守负反馈（fail_count 0→1）、零假成功、零孤儿图 → Round 2 排除 #stale-btn 并用 L2 命中 #real-ok
     html_file = tmp_path / "l1_neg.html"
-    html_file.write_text(
-        """<!DOCTYPE html><html><head><meta charset="utf-8"></head><body>
-        <button class="dup-btn">伪按钮1</button>
-        <button class="dup-btn">伪按钮2</button>
-        <button id="real-ok" data-testid="real-confirm"
-          onclick="document.getElementById('res').textContent='rescued'">确认下单</button>
-        <div id="res"></div>
-        </body></html>""",
-        encoding="utf-8",
-    )
-    cfg = _base_offline_settings(tmp_path)
-    store = SqliteKnowledgeStore(cfg.knowledge.path)
-    reporter = HealingReporter()
-    raw_page = context.new_page()
-    raw_page.goto(html_file.as_uri())
-
-    # 预置一个指向单命中隐藏失效或构造一个首轮后变成 2 命中的按钮：
-    # 先用 1 个 .dup-btn 时 L1 通过唯一性校验，随后在 click 前页面动态插入第 2 个 .dup-btn 触发 strict mode！
-    # 更直接可控：用真实页面上的 #stale-btn（首次可见唯一，但 disabled 导致 click 超时，
-    # 或在被点击前用 addEventListener/MutationObserver 或预置一个 L1 案例后观察 Round 2）。
-    # 这里用最贴近真实改版的场景：#stale-btn 真实存在但被透明全屏遮罩层挡住 → click 超时（covered），
-    # Round 1 L1 复用失败 → 触发保守负反馈（fail_count 0→1）、零假成功、零孤儿图 → Round 2 排除 #stale-btn 并用 L2 命中 #real-ok！
     html_file.write_text(
         """<!DOCTYPE html><html><head><meta charset="utf-8"></head><body>
         <div style="position:relative;display:inline-block;">
@@ -325,6 +312,10 @@ def test_real_browser_l1_reuse_failure_negative_feedback_zero_orphan_and_round2_
         </body></html>""",
         encoding="utf-8",
     )
+    cfg = _base_offline_settings(tmp_path)
+    store = SqliteKnowledgeStore(cfg.knowledge.path)
+    reporter = HealingReporter()
+    raw_page = context.new_page()
     raw_page.goto(html_file.as_uri())
     dom = raw_page.content()
     pfp = compute_page_fingerprint(raw_page.url, dom)
@@ -354,9 +345,16 @@ def test_real_browser_l1_reuse_failure_negative_feedback_zero_orphan_and_round2_
         assert any(
             r.success and r.new_selector == '[data-testid="real-confirm"]' for r in reporter.records
         )
-        # 断言 2：取证目录里只有 Round 2 成功的那一对图（无 Round 1 失败 L1 留下的孤儿图）
+        # 断言 2：取证目录里恰有 Round 2 成功的那一对图（Before + After，无 Round 1 失败 L1 留下的孤儿图）
         ev_files = list((tmp_path / "evidence").glob("ev-*"))
-        assert len(ev_files) <= 2
+        assert len(ev_files) == 2
+        # 断言 3：SQLite 中 #stale-btn 对应记录的负反馈计数 fail_count 已精确递增为 1
+        with sqlite3.connect(cfg.knowledge.path) as conn:
+            row = conn.execute(
+                "SELECT fail_count FROM repairs WHERE original_selector = ? AND new_selector = ?",
+                ("#old-confirm", "#stale-btn"),
+            ).fetchone()
+        assert row is not None and row[0] == 1
     finally:
         hp.close()
         store.close()

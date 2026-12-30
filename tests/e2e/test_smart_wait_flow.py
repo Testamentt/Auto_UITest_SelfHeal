@@ -8,6 +8,8 @@
 无需 POM 显式调用即可兜住加载抖动（默认关闭=保持既有行为）。
 """
 
+from pathlib import Path
+
 import pytest
 
 from selfheal.config import Settings
@@ -27,9 +29,12 @@ def test_wait_until_stable_on_moving_element(healing_page):
     assert loc.bounding_box()["y"] >= 60
 
 
-def _action_wait_settings() -> Settings:
-    """开启动作前置智能等待的配置（短稳等待参数与显式调用一致）。"""
+def _action_wait_settings(tmp_path: Path) -> Settings:
+    """开启动作前置智能等待的配置（禁用外呼模型并重定向取证目录到 tmp_path）。"""
     s = Settings()
+    s.llm.enabled = False
+    s.vision.enabled = False
+    s.browser.evidence_dir = str(tmp_path / "evidence")
     s.healing.action_wait.enabled = True
     s.healing.action_wait.timeout_ms = 5000
     s.healing.action_wait.stable_ms = 300
@@ -37,9 +42,11 @@ def _action_wait_settings() -> Settings:
 
 
 @pytest.fixture
-def action_wait_page(context):
-    """注入开启 action_wait 的自愈页面（独立内存知识库，不污染会话共享库）。"""
-    page = HealingPage(context.new_page(), _action_wait_settings(), knowledge=KnowledgeStore())
+def action_wait_page(context, tmp_path):
+    """注入开启 action_wait 的自愈页面（独立内存知识库，不污染会话共享库与仓库取证目录）。"""
+    page = HealingPage(
+        context.new_page(), _action_wait_settings(tmp_path), knowledge=KnowledgeStore()
+    )
     yield page
     page.close()
 
