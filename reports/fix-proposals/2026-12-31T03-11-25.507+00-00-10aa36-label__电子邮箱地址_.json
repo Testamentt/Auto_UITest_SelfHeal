@@ -1,0 +1,32 @@
+{
+  "created_at": "2026-12-31T03:11:25+00:00",
+  "original_selector": "label:\"电子邮箱地址\"",
+  "new_selector": "#email-v2",
+  "strategy": "heuristic",
+  "confidence": 0.95,
+  "page_url": "file:///tmp/pytest-of-runner/pytest-0/test_stage1_all_four_remaining0/four_semantic_entries.html",
+  "root_cause": "not_found",
+  "verified": true,
+  "applied": false,
+  "locator_kind": "label",
+  "defined_at": {
+    "file": "tests/e2e/test_stage1_semantic_e2e.py",
+    "line": 140,
+    "function": "test_stage1_all_four_remaining_semantic_entries_heal",
+    "class_name": null
+  },
+  "invoked_at": {
+    "file": "tests/e2e/test_stage1_semantic_e2e.py",
+    "line": 140,
+    "function": "test_stage1_all_four_remaining_semantic_entries_heal",
+    "class_name": null
+  },
+  "test_nodeid": "tests/e2e/test_stage1_semantic_e2e.py::test_stage1_all_four_remaining_semantic_entries_heal[chromium]",
+  "locator_spec": {
+    "kind": "label",
+    "value": "电子邮箱地址",
+    "options": {},
+    "chain": []
+  },
+  "calibration_key": "heuristic"
+}

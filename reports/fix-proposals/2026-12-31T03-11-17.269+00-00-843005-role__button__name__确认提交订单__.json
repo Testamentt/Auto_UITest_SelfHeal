@@ -1,0 +1,34 @@
+{
+  "created_at": "2026-12-31T03:11:17+00:00",
+  "original_selector": "role:\"button\"[name=\"确认提交订单\"]",
+  "new_selector": "[data-testid=\"stage1-submit\"]",
+  "strategy": "heuristic",
+  "confidence": 0.85,
+  "page_url": "file:///home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/tests/e2e/pages/stage1_semantic_page.html",
+  "root_cause": "unknown",
+  "verified": true,
+  "applied": false,
+  "locator_kind": "role",
+  "defined_at": {
+    "file": "tests/e2e/test_stage1_semantic_e2e.py",
+    "line": 33,
+    "function": "__init__",
+    "class_name": "_Stage1OrderPom"
+  },
+  "invoked_at": {
+    "file": "tests/e2e/test_stage1_semantic_e2e.py",
+    "line": 37,
+    "function": "complete_order",
+    "class_name": "_Stage1OrderPom"
+  },
+  "test_nodeid": "tests/e2e/test_stage1_semantic_e2e.py::test_stage1_get_by_role_accname_and_attribution_e2e[chromium]",
+  "locator_spec": {
+    "kind": "role",
+    "value": "button",
+    "options": {
+      "name": "确认提交订单"
+    },
+    "chain": []
+  },
+  "calibration_key": "heuristic"
+}

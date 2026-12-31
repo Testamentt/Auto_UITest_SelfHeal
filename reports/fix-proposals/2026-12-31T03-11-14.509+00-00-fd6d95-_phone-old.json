@@ -1,0 +1,32 @@
+{
+  "created_at": "2026-12-31T03:11:14+00:00",
+  "original_selector": "#phone-old",
+  "new_selector": "#phone-v2",
+  "strategy": "heuristic",
+  "confidence": 0.95,
+  "page_url": "file:///home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/tests/e2e/pages/stage1_semantic_page.html",
+  "root_cause": "not_found",
+  "verified": true,
+  "applied": false,
+  "locator_kind": "css",
+  "defined_at": {
+    "file": "tests/e2e/test_stage1_semantic_e2e.py",
+    "line": 31,
+    "function": "__init__",
+    "class_name": "_Stage1OrderPom"
+  },
+  "invoked_at": {
+    "file": "tests/e2e/test_stage1_semantic_e2e.py",
+    "line": 36,
+    "function": "complete_order",
+    "class_name": "_Stage1OrderPom"
+  },
+  "test_nodeid": "tests/e2e/test_stage1_semantic_e2e.py::test_stage1_get_by_role_accname_and_attribution_e2e[chromium]",
+  "locator_spec": {
+    "kind": "css",
+    "value": "#phone-old",
+    "options": {},
+    "chain": []
+  },
+  "calibration_key": "heuristic"
+}
