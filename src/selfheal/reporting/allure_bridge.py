@@ -39,8 +39,9 @@ try:  # 一次性探测：未装 allure-pytest 时全部 API 为 no-op（[dev] e
 except ImportError:  # pragma: no cover - 无 allure 环境（降级为纯 HTML 看板）
     _HAS_ALLURE = False
 
-# 合法附件类型白名单（与 allure 的 AttachmentType 成员一一对应）。
+# 合法附件类型白名单（与各受支持 allure 版本的 AttachmentType 交集对应）。
 # 单一事实源：Literal 供类型检查 / IDE 补全，ATTACHMENT_TYPE_NAMES 供运行期校验。
+# 注：allure-python 2.17.0 移除了通用 OGG（拆分为 OGA/OGV），此处不收录以兼容 >=2.13 与 2.17+。
 AttachmentTypeName = Literal[
     "BMP",
     "CSV",
@@ -49,7 +50,6 @@ AttachmentTypeName = Literal[
     "JPG",
     "JSON",
     "MP4",
-    "OGG",
     "PCAP",
     "PDF",
     "PNG",
