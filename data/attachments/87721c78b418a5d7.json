@@ -1,0 +1,33 @@
+{
+  "original_selector": "#old-settings-icon",
+  "new_selector": "[data-testid=\"ico-01\"]",
+  "strategy": "visual",
+  "confidence": 0.38,
+  "root_cause": "not_found",
+  "success": true,
+  "verified": true,
+  "round": 1,
+  "escalate": false,
+  "defined_at": {
+    "file": "tests/e2e/test_stage2_eval_anchor_e2e.py",
+    "line": 304,
+    "function": "test_l3_llm_and_l4_visual_record_then_offline_replay_e2e",
+    "class_name": null
+  },
+  "invoked_at": {
+    "file": "tests/e2e/test_stage2_eval_anchor_e2e.py",
+    "line": 304,
+    "function": "test_l3_llm_and_l4_visual_record_then_offline_replay_e2e",
+    "class_name": null
+  },
+  "test_nodeid": "tests/e2e/test_stage2_eval_anchor_e2e.py::test_l3_llm_and_l4_visual_record_then_offline_replay_e2e[chromium]",
+  "locator_kind": "css",
+  "calibration_key": "visual",
+  "before_image": "reports/evidence/ev-634005fd0d15-before.webp",
+  "after_image": "reports/evidence/ev-634005fd0d15-after.webp",
+  "trace_path": "reports/traces/inline-trace-2afaaf9f.zip",
+  "frame_chain": "",
+  "raw_confidence": 0.38,
+  "embedding_version": null,
+  "verified_by_selector_exists": true
+}

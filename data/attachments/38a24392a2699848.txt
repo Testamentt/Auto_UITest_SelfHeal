@@ -1,0 +1,1 @@
+WARNING  selfheal.llm.embedding:embedding.py:389 fastembed 初始化失败（fastembed 模型加载/下载失败（model='BAAI/bge-small-zh-v1.5'）: offline network error），运行时自动降级回 NgramEmbedding(dim=512)

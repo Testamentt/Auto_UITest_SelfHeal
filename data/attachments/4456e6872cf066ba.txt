@@ -1,0 +1,37 @@
+WARNING  selfheal.agent.strategies.semantic:semantic.py:319 L3 语义向量检索异常，降级后续语义子阶段
+Traceback (most recent call last):
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/agent/strategies/semantic.py", line 315, in repair
+    candidate = self._knowledge_semantic(original_selector, frame_chain=frame_chain)
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/agent/strategies/semantic.py", line 334, in _knowledge_semantic
+    query_vec = _comparable_embedding(self._embedding, self._element_context.semantic_text)
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/agent/strategies/semantic.py", line 213, in _comparable_embedding
+    return comparable_embedding(embedding, text, log=logger)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/llm/embedding.py", line 344, in comparable_embedding
+    data = embedding.embed(text)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/tests/unit/test_audit_agent_strategies.py", line 587, in embed
+    raise RuntimeError("onnx crash")
+RuntimeError: onnx crash
+WARNING  selfheal.agent.strategies.semantic:semantic.py:326 L2.5 零样本语义打分异常，降级 LLM 语义定位
+Traceback (most recent call last):
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/agent/strategies/semantic.py", line 322, in repair
+    candidate = self._zero_shot_semantic(scene, original_selector, description)
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/agent/strategies/semantic.py", line 439, in _zero_shot_semantic
+    raw_vecs = _embed_batch(self._embedding, [query_text, *(c[2] for c in candidates)])
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/agent/strategies/semantic.py", line 251, in _embed_batch
+    return list(embed_many(texts))
+                ^^^^^^^^^^^^^^^^^
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/llm/embedding.py", line 110, in embed_many
+    return [self.embed(t) for t in texts]
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/llm/embedding.py", line 110, in <listcomp>
+    return [self.embed(t) for t in texts]
+            ^^^^^^^^^^^^^
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/tests/unit/test_audit_agent_strategies.py", line 587, in embed
+    raise RuntimeError("onnx crash")
+RuntimeError: onnx crash

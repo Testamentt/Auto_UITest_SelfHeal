@@ -1,0 +1,1 @@
+知识库 schema 迁移完成 path=/tmp/pytest-of-runner/pytest-0/test_multiprocess_concurrent_m1/mp_v2.db 补列=['repairs.frame_chain'] 去重行=0 竞态忽略列=无

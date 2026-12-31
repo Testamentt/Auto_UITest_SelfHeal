@@ -1,0 +1,23 @@
+{
+  "original_selector": "#old",
+  "new_selector": "#new",
+  "strategy": "knowledge",
+  "confidence": 0.9,
+  "root_cause": "not_found",
+  "success": true,
+  "verified": true,
+  "round": 1,
+  "escalate": false,
+  "defined_at": null,
+  "invoked_at": null,
+  "test_nodeid": null,
+  "locator_kind": "css",
+  "calibration_key": null,
+  "before_image": null,
+  "after_image": null,
+  "trace_path": null,
+  "frame_chain": "",
+  "raw_confidence": null,
+  "embedding_version": null,
+  "verified_by_selector_exists": true
+}

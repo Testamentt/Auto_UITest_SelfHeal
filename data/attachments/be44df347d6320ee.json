@@ -1,0 +1,33 @@
+{
+  "original_selector": "#pay-old",
+  "new_selector": "[data-testid=\"pay-now\"]",
+  "strategy": "heuristic",
+  "confidence": 0.837,
+  "root_cause": "not_found",
+  "success": true,
+  "verified": true,
+  "round": 1,
+  "escalate": false,
+  "defined_at": {
+    "file": "tests/e2e/test_batch4_deep_e2e.py",
+    "line": 204,
+    "function": "test_runtime_calibration_enabled_real_browser_e2e",
+    "class_name": null
+  },
+  "invoked_at": {
+    "file": "tests/e2e/test_batch4_deep_e2e.py",
+    "line": 204,
+    "function": "test_runtime_calibration_enabled_real_browser_e2e",
+    "class_name": null
+  },
+  "test_nodeid": "e2e::cal",
+  "locator_kind": "css",
+  "calibration_key": "heuristic",
+  "before_image": "/tmp/pytest-of-runner/pytest-0/test_runtime_calibration_enabl0/evidence/ev-9091ac609426-before.webp",
+  "after_image": "/tmp/pytest-of-runner/pytest-0/test_runtime_calibration_enabl0/evidence/ev-9091ac609426-after.webp",
+  "trace_path": "reports/traces/inline-trace-eeece32f.zip",
+  "frame_chain": "",
+  "raw_confidence": 0.95,
+  "embedding_version": null,
+  "verified_by_selector_exists": true
+}

@@ -1,0 +1,23 @@
+{
+  "original_selector": "#old",
+  "new_selector": "[data-testid=\"login\"]",
+  "strategy": "heuristic",
+  "confidence": 0.9,
+  "root_cause": null,
+  "success": true,
+  "verified": false,
+  "round": 1,
+  "escalate": false,
+  "defined_at": null,
+  "invoked_at": null,
+  "test_nodeid": null,
+  "locator_kind": "css",
+  "calibration_key": null,
+  "before_image": null,
+  "after_image": null,
+  "trace_path": null,
+  "frame_chain": "",
+  "raw_confidence": 0.9,
+  "embedding_version": null,
+  "verified_by_selector_exists": false
+}

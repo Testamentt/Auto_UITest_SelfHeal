@@ -1,0 +1,1 @@
+WARNING  selfheal.notify:notify.py:334 webhook 推送失败（url=https://hooks.slack.com/services/***，best-effort 忽略）：HTTPError: HTTP Error 500: err

@@ -1,0 +1,33 @@
+{
+  "original_selector": "#old-settings-icon",
+  "new_selector": null,
+  "strategy": null,
+  "confidence": 0.0,
+  "root_cause": "rounds_exhausted",
+  "success": false,
+  "verified": false,
+  "round": 1,
+  "escalate": true,
+  "defined_at": {
+    "file": "tests/e2e/test_stage2_eval_anchor_e2e.py",
+    "line": 290,
+    "function": "test_l3_llm_and_l4_visual_record_then_offline_replay_e2e",
+    "class_name": null
+  },
+  "invoked_at": {
+    "file": "tests/e2e/test_stage2_eval_anchor_e2e.py",
+    "line": 290,
+    "function": "test_l3_llm_and_l4_visual_record_then_offline_replay_e2e",
+    "class_name": null
+  },
+  "test_nodeid": "tests/e2e/test_stage2_eval_anchor_e2e.py::test_l3_llm_and_l4_visual_record_then_offline_replay_e2e[chromium]",
+  "locator_kind": "css",
+  "calibration_key": null,
+  "before_image": "reports/evidence/ev-8253a016bd2a-before.webp",
+  "after_image": null,
+  "trace_path": "reports/traces/inline-trace-e1c05a4b.zip",
+  "frame_chain": "",
+  "raw_confidence": null,
+  "embedding_version": null,
+  "verified_by_selector_exists": false
+}

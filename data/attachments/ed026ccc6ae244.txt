@@ -1,0 +1,8 @@
+WARNING  selfheal.collect.collector:collector.py:283 截图 mask 遮罩失败（selectors=["input[type='password']"]），尝试降级处理
+Traceback (most recent call last):
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/collect/collector.py", line 279, in screenshot_with_safe_mask
+    return page.screenshot(**shot_kwargs, mask=mask)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/tests/unit/test_llm_replay.py", line 271, in screenshot
+    raise RuntimeError("mask locator detached")
+RuntimeError: mask locator detached

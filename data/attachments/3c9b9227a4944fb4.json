@@ -1,0 +1,28 @@
+{
+  "original_selector": "#old-btn",
+  "new_selector": "[data-testid=\"real-submit\"]",
+  "strategy": "heuristic",
+  "confidence": 0.95,
+  "root_cause": "not_found",
+  "success": true,
+  "verified": true,
+  "round": 2,
+  "escalate": false,
+  "defined_at": null,
+  "invoked_at": {
+    "file": "tests/unit/test_stage3_migration_and_feedback.py",
+    "line": 672,
+    "function": "test_cross_round_dedup_escapes_failing_l1_reuse_in_round2",
+    "class_name": null
+  },
+  "test_nodeid": "tests/unit/test_stage3_migration_and_feedback.py::test_cross_round_dedup_escapes_failing_l1_reuse_in_round2",
+  "locator_kind": "css",
+  "calibration_key": "heuristic",
+  "before_image": null,
+  "after_image": null,
+  "trace_path": null,
+  "frame_chain": "",
+  "raw_confidence": 0.95,
+  "embedding_version": null,
+  "verified_by_selector_exists": true
+}

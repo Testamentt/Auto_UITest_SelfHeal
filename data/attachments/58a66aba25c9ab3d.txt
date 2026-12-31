@@ -1,0 +1,15 @@
+running: /opt/hostedtoolcache/Python/3.11.18/x64/bin/python -mpytest --basetemp=/tmp/pytest-of-runner/pytest-0/test_subprocess_pytest11_autodiscovery_and_dormant_zero_heavy_imports0/runpytest-0 --collect-only -s -p no:playwright
+     in: /tmp/pytest-of-runner/pytest-0/test_subprocess_pytest11_autodiscovery_and_dormant_zero_heavy_imports0
+============================= test session starts ==============================
+platform linux -- Python 3.11.18, pytest-9.2.0, pluggy-1.7.0
+rootdir: /tmp/pytest-of-runner/pytest-0/test_subprocess_pytest11_autodiscovery_and_dormant_zero_heavy_imports0
+plugins: auto-ai-self-heal-0.1.0, xdist-3.9.0, allure-pytest-2.17.0, anyio-4.17.0
+collected 1 item
+
+<Dir test_subprocess_pytest11_autodiscovery_and_dormant_zero_heavy_imports0>
+  <Module test_plain.py>
+    <Function test_ok>
+SELFHEAL_HAS_PLUGIN=True
+SELFHEAL_HEAVY_LOADED=[]
+
+========================== 1 test collected in 0.01s ===========================

@@ -1,0 +1,33 @@
+{
+  "original_selector": "#submit-btn-old",
+  "new_selector": "[data-testid=\"submit-btn\"]",
+  "strategy": "heuristic",
+  "confidence": 0.95,
+  "root_cause": "not_found",
+  "success": true,
+  "verified": true,
+  "round": 1,
+  "escalate": false,
+  "defined_at": {
+    "file": "tests/e2e/pages/demo_page.py",
+    "line": 30,
+    "function": "login",
+    "class_name": "DemoPage"
+  },
+  "invoked_at": {
+    "file": "tests/e2e/pages/demo_page.py",
+    "line": 30,
+    "function": "login",
+    "class_name": "DemoPage"
+  },
+  "test_nodeid": "tests/e2e/test_smart_wait_flow.py::test_action_wait_does_not_break_healing_flow[chromium]",
+  "locator_kind": "css",
+  "calibration_key": "heuristic",
+  "before_image": "/tmp/pytest-of-runner/pytest-0/test_action_wait_does_not_brea0/evidence/ev-ac17bebde4a1-before.webp",
+  "after_image": "/tmp/pytest-of-runner/pytest-0/test_action_wait_does_not_brea0/evidence/ev-ac17bebde4a1-after.webp",
+  "trace_path": "reports/traces/inline-trace-f85cd466.zip",
+  "frame_chain": "",
+  "raw_confidence": 0.95,
+  "embedding_version": null,
+  "verified_by_selector_exists": true
+}

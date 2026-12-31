@@ -1,0 +1,2 @@
+WARNING  selfheal.reporting.evidence:evidence.py:270 Before 取证图总像素 10000（100x100）超过安全上限 5000，已拒绝落盘
+WARNING  selfheal.reporting.evidence:evidence.py:270 After 取证图总像素 10000（100x100）超过安全上限 5000，已拒绝落盘

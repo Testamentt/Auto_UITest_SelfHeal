@@ -1,0 +1,1 @@
+WARNING  selfheal.agent.fix_generator:fix_generator.py:427 策略 heuristic 在 Shadow DOM 场景输出了 XPath 定位器（Playwright 无法穿透），已拒绝：//button[text()='确认']

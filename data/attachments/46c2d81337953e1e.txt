@@ -1,0 +1,11 @@
+ERROR    selfheal.knowledge.factory:factory.py:34 sqlite 知识库构建失败（path=/tmp/pytest-of-runner/pytest-0/test_factory_degrades_to_memor0/bad.db）：已降级 memory 后端，跨重启持久化不可用: file is not a database
+Traceback (most recent call last):
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/knowledge/factory.py", line 32, in build_knowledge_store
+    return SqliteKnowledgeStore(cfg.path)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/knowledge/sqlite_store.py", line 326, in __init__
+    _enable_wal_mode(self._conn, path)
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/knowledge/sqlite_store.py", line 281, in _enable_wal_mode
+    row = conn.execute("PRAGMA journal_mode = WAL").fetchone()
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+sqlite3.DatabaseError: file is not a database

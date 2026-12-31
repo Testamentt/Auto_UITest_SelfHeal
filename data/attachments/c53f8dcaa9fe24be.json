@@ -1,0 +1,33 @@
+{
+  "original_selector": "#inner-btn-old",
+  "new_selector": "#inner-btn-v2",
+  "strategy": "heuristic",
+  "confidence": 0.95,
+  "root_cause": "unknown",
+  "success": true,
+  "verified": true,
+  "round": 2,
+  "escalate": false,
+  "defined_at": {
+    "file": "tests/e2e/test_chain_healing_e2e.py",
+    "line": 50,
+    "function": "_chain",
+    "class_name": null
+  },
+  "invoked_at": {
+    "file": "tests/e2e/test_chain_healing_e2e.py",
+    "line": 74,
+    "function": "test_chain_replay_click_heals_leaf",
+    "class_name": null
+  },
+  "test_nodeid": "tests/e2e/test_chain_healing_e2e.py::test_chain_replay_click_heals_leaf[chromium]",
+  "locator_kind": "css",
+  "calibration_key": "heuristic",
+  "before_image": "reports/evidence/ev-983c2ef006b6-before.webp",
+  "after_image": "reports/evidence/ev-983c2ef006b6-after.webp",
+  "trace_path": "reports/traces/inline-trace-6175b5aa.zip",
+  "frame_chain": "",
+  "raw_confidence": 0.95,
+  "embedding_version": null,
+  "verified_by_selector_exists": true
+}

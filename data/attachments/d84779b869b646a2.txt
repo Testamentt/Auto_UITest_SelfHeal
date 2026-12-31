@@ -1,0 +1,33 @@
+usage: pytest [-h] [--db DB] [--stats] [--prune] [--older-than OLDER_THAN]
+              [--min-fail-count MIN_FAIL_COUNT] [--dedupe] [--export EXPORT]
+              [--integrity-check] [--vacuum] [--reindex]
+              [--batch-size BATCH_SIZE] [--embedding {ngram,fastembed}]
+              [--model-name MODEL_NAME] [--cache-dir CACHE_DIR]
+              [--local-files-only] [--apply]
+
+知识库运维（统计 / 清理 / 去重 / 导出 / 重编码）
+
+options:
+  -h, --help            show this help message and exit
+  --db DB               知识库路径（默认取 settings.knowledge.path）
+  --stats               显示统计（只读）
+  --prune               清理失效案例（默认仅预览）
+  --older-than OLDER_THAN
+                        --prune 的年龄门槛（天，默认 30）
+  --min-fail-count MIN_FAIL_COUNT
+                        --prune 可选高失效门槛：额外清理未人审且 fail_count >= N 的案例
+  --dedupe              按 upsert 键去重（默认仅预览）
+  --export EXPORT       导出为 JSON 文件路径
+  --integrity-check     执行 SQLite PRAGMA integrity_check 完整性校验（只读）
+  --vacuum              回收 SQLite 空闲页空间（默认仅预览，加 --apply 才真执行 VACUUM）
+  --reindex             按目标向量后端分批重编码历史案例
+  --batch-size BATCH_SIZE
+                        --reindex 每批重编码条数（默认 200）
+  --embedding {ngram,fastembed}
+                        --reindex 目标向量后端（缺省取 settings.embedding.method）
+  --model-name MODEL_NAME
+                        --reindex fastembed 模型名覆写
+  --cache-dir CACHE_DIR
+                        --reindex fastembed 缓存目录覆写
+  --local-files-only    --reindex fastembed 强制仅用本地缓存（不联网）
+  --apply               真正执行写操作（默认 dry-run）

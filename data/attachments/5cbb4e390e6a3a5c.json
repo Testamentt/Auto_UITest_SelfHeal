@@ -1,0 +1,33 @@
+{
+  "original_selector": "#user-field-old",
+  "new_selector": null,
+  "strategy": null,
+  "confidence": 0.0,
+  "root_cause": "high_risk_page_excluded",
+  "success": false,
+  "verified": false,
+  "round": 1,
+  "escalate": false,
+  "defined_at": {
+    "file": "tests/e2e/test_risk_control_e2e.py",
+    "line": 156,
+    "function": "test_excluded_url_blocks_healing",
+    "class_name": null
+  },
+  "invoked_at": {
+    "file": "tests/e2e/test_risk_control_e2e.py",
+    "line": 156,
+    "function": "test_excluded_url_blocks_healing",
+    "class_name": null
+  },
+  "test_nodeid": "tests/e2e/test_risk_control_e2e.py::test_excluded_url_blocks_healing[chromium-excluded_page0]",
+  "locator_kind": "css",
+  "calibration_key": null,
+  "before_image": null,
+  "after_image": null,
+  "trace_path": null,
+  "frame_chain": "",
+  "raw_confidence": null,
+  "embedding_version": null,
+  "verified_by_selector_exists": false
+}

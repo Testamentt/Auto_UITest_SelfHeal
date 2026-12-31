@@ -1,0 +1,2 @@
+WARNING  selfheal.llm.factory:factory.py:100 LLM 不可用：provider '_audit_bad_url_provider' 构造失败（检查 config 的 llm: 段字段是否与该 provider 匹配）：ValueError: Invalid URL https://api.example.com:bad/v1
+WARNING  selfheal.llm.factory:factory.py:162 VLM 不可用：provider '_audit_bad_url_provider' 构造失败（检查 config 的 vision: 段字段是否与该 provider 匹配）：ValueError: Invalid URL https://api.example.com:bad/v1

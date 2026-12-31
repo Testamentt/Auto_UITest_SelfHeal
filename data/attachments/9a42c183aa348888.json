@@ -1,0 +1,33 @@
+{
+  "original_selector": "#submit-old",
+  "new_selector": null,
+  "strategy": null,
+  "confidence": 0.0,
+  "root_cause": "rounds_exhausted",
+  "success": false,
+  "verified": false,
+  "round": 2,
+  "escalate": true,
+  "defined_at": {
+    "file": "tests/e2e/test_stage4_evidence_e2e.py",
+    "line": 212,
+    "function": "test_e2e_retry_failure_leaves_zero_orphan_after_files",
+    "class_name": null
+  },
+  "invoked_at": {
+    "file": "tests/e2e/test_stage4_evidence_e2e.py",
+    "line": 212,
+    "function": "test_e2e_retry_failure_leaves_zero_orphan_after_files",
+    "class_name": null
+  },
+  "test_nodeid": "tests/e2e/test_stage4_evidence_e2e.py::test_e2e_retry_failure_leaves_zero_orphan_after_files[chromium]",
+  "locator_kind": "css",
+  "calibration_key": null,
+  "before_image": "/tmp/pytest-of-runner/pytest-0/test_e2e_retry_failure_leaves_0/evidence/ev-681de0e70df8-before.webp",
+  "after_image": null,
+  "trace_path": "reports/traces/inline-trace-a5397a44.zip",
+  "frame_chain": "",
+  "raw_confidence": null,
+  "embedding_version": null,
+  "verified_by_selector_exists": false
+}

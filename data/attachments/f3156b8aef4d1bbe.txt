@@ -1,0 +1,3 @@
+WARNING  selfheal.llm.factory:factory.py:55 LLM 不可用：llm.enabled=false（诊断退规则式、语义策略被跳过）
+WARNING  selfheal.llm.factory:factory.py:119 VLM 不可用：vision.enabled=false（视觉策略被跳过）
+WARNING  selfheal.agent.persistence:persistence.py:596 自愈暂存被显式丢弃（attempt_id=heal-2，改用后续修复尝试）

@@ -1,0 +1,2 @@
+WARNING  selfheal.notify:notify.py:334 webhook 推送失败（url=https://oapi.dingtalk.com/robot/send，best-effort 忽略）：HTTPError: HTTP Error 403: Forbidden
+WARNING  selfheal.notify:notify.py:316 webhook URL 协议非法（仅允许 http/https）：scheme='file'

@@ -1,0 +1,23 @@
+{
+  "original_selector": "#old-submit",
+  "new_selector": "[data-testid=\"submit-v2\"]",
+  "strategy": "semantic",
+  "confidence": 0.95,
+  "root_cause": "not_found",
+  "success": true,
+  "verified": false,
+  "round": 1,
+  "escalate": false,
+  "defined_at": null,
+  "invoked_at": null,
+  "test_nodeid": null,
+  "locator_kind": "css",
+  "calibration_key": "semantic_l3",
+  "before_image": null,
+  "after_image": null,
+  "trace_path": null,
+  "frame_chain": "",
+  "raw_confidence": 0.95,
+  "embedding_version": "v1-ngram-64-sem2",
+  "verified_by_selector_exists": false
+}

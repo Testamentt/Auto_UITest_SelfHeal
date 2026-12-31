@@ -1,0 +1,44 @@
+WARNING  selfheal.collect.collector:collector.py:283 截图 mask 遮罩失败（selectors=["input[type='password']", 'bad[']），尝试降级处理
+Traceback (most recent call last):
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/collect/collector.py", line 279, in screenshot_with_safe_mask
+    return page.screenshot(**shot_kwargs, mask=mask)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/tests/unit/test_stage5_iframe_shadow_and_migration.py", line 478, in screenshot
+    raise RuntimeError("invalid mask")
+RuntimeError: invalid mask
+WARNING  selfheal.collect.collector:collector.py:303 单个 mask 遮罩选择器失效（已剔除）：bad[
+Traceback (most recent call last):
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/collect/collector.py", line 279, in screenshot_with_safe_mask
+    return page.screenshot(**shot_kwargs, mask=mask)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/tests/unit/test_stage5_iframe_shadow_and_migration.py", line 478, in screenshot
+    raise RuntimeError("invalid mask")
+RuntimeError: invalid mask
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/collect/collector.py", line 296, in screenshot_with_safe_mask
+    cnt = count_fn()
+          ^^^^^^^^^^
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/tests/unit/test_stage5_iframe_shadow_and_migration.py", line 458, in count
+    raise RuntimeError("bad selector")
+RuntimeError: bad selector
+WARNING  selfheal.collect.collector:collector.py:303 单个 mask 遮罩选择器失效（已剔除）：bad[
+Traceback (most recent call last):
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/collect/collector.py", line 279, in screenshot_with_safe_mask
+    return page.screenshot(**shot_kwargs, mask=mask)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/tests/unit/test_stage5_iframe_shadow_and_migration.py", line 478, in screenshot
+    raise RuntimeError("invalid mask")
+RuntimeError: invalid mask
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/collect/collector.py", line 296, in screenshot_with_safe_mask
+    cnt = count_fn()
+          ^^^^^^^^^^
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/tests/unit/test_stage5_iframe_shadow_and_migration.py", line 458, in count
+    raise RuntimeError("bad selector")
+RuntimeError: bad selector

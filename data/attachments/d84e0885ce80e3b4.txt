@@ -1,0 +1,1 @@
+WARNING  selfheal.reporting.evidence:evidence.py:195 当前 Pillow 构建不支持 WebP 编码，取证截图已降级为 JPEG

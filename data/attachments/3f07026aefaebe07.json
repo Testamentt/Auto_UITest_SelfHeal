@@ -1,0 +1,23 @@
+{
+  "original_selector": "#old-submit",
+  "new_selector": "[data-testid=\"submit-btn\"]",
+  "strategy": "knowledge",
+  "confidence": 0.95,
+  "root_cause": "cached",
+  "success": true,
+  "verified": false,
+  "round": 1,
+  "escalate": false,
+  "defined_at": null,
+  "invoked_at": null,
+  "test_nodeid": null,
+  "locator_kind": "css",
+  "calibration_key": "knowledge_legacy",
+  "before_image": "/tmp/pytest-of-runner/pytest-0/test_p1_7_final_round_retry_ti0/evidence/ev-33af8eabaf94-before.webp",
+  "after_image": null,
+  "trace_path": "/tmp/pytest-of-runner/pytest-0/test_p1_7_final_round_retry_ti0/inline-trace-round2.zip",
+  "frame_chain": "",
+  "raw_confidence": 0.95,
+  "embedding_version": null,
+  "verified_by_selector_exists": false
+}

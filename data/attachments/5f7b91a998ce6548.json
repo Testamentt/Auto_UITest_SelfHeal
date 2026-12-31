@@ -1,0 +1,33 @@
+{
+  "original_selector": "#submit-old",
+  "new_selector": "[data-testid=\"submit-v2\"]",
+  "strategy": "heuristic",
+  "confidence": 0.95,
+  "root_cause": "not_found",
+  "success": true,
+  "verified": true,
+  "round": 1,
+  "escalate": false,
+  "defined_at": {
+    "file": "tests/e2e/test_stage4_evidence_e2e.py",
+    "line": 111,
+    "function": "test_e2e_zero_dom_mutation_and_offscreen_highlight",
+    "class_name": null
+  },
+  "invoked_at": {
+    "file": "tests/e2e/test_stage4_evidence_e2e.py",
+    "line": 111,
+    "function": "test_e2e_zero_dom_mutation_and_offscreen_highlight",
+    "class_name": null
+  },
+  "test_nodeid": "tests/e2e/test_stage4_evidence_e2e.py::test_e2e_zero_dom_mutation_and_offscreen_highlight[chromium]",
+  "locator_kind": "css",
+  "calibration_key": "heuristic",
+  "before_image": "/tmp/pytest-of-runner/pytest-0/test_e2e_zero_dom_mutation_and0/evidence/ev-4a34d873ad79-before.webp",
+  "after_image": "/tmp/pytest-of-runner/pytest-0/test_e2e_zero_dom_mutation_and0/evidence/ev-4a34d873ad79-after.webp",
+  "trace_path": "reports/traces/inline-trace-21890bc2.zip",
+  "frame_chain": "",
+  "raw_confidence": 0.95,
+  "embedding_version": null,
+  "verified_by_selector_exists": true
+}

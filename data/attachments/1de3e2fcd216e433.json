@@ -1,0 +1,33 @@
+{
+  "original_selector": "#user-field-old",
+  "new_selector": null,
+  "strategy": "heuristic",
+  "confidence": 0.85,
+  "root_cause": "dry_run",
+  "success": false,
+  "verified": false,
+  "round": 1,
+  "escalate": false,
+  "defined_at": {
+    "file": "tests/e2e/test_risk_control_e2e.py",
+    "line": 120,
+    "function": "test_dry_run_does_not_reuse_cached_knowledge",
+    "class_name": null
+  },
+  "invoked_at": {
+    "file": "tests/e2e/test_risk_control_e2e.py",
+    "line": 120,
+    "function": "test_dry_run_does_not_reuse_cached_knowledge",
+    "class_name": null
+  },
+  "test_nodeid": "tests/e2e/test_risk_control_e2e.py::test_dry_run_does_not_reuse_cached_knowledge[chromium]",
+  "locator_kind": "css",
+  "calibration_key": "heuristic",
+  "before_image": "/tmp/pytest-of-runner/pytest-0/test_dry_run_does_not_reuse_ca0/evidence/ev-71864301a66f-before.webp",
+  "after_image": "/tmp/pytest-of-runner/pytest-0/test_dry_run_does_not_reuse_ca0/evidence/ev-71864301a66f-after.webp",
+  "trace_path": "reports/traces/inline-trace-07694d25.zip",
+  "frame_chain": "",
+  "raw_confidence": 0.85,
+  "embedding_version": null,
+  "verified_by_selector_exists": false
+}

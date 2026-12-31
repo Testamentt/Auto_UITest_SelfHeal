@@ -1,0 +1,1 @@
+WARNING  selfheal.knowledge.sqlite_store:sqlite_store.py:330 知识库 schema 版本高于当前代码支持（db_version=8 > supported=3, path=/tmp/pytest-of-runner/pytest-0/test_sqlite_wal_synchronous_no0/wal_check.db），跳过迁移按兼容快路径打开

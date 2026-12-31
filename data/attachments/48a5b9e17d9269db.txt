@@ -1,0 +1,2 @@
+WARNING  calibrate_confidence:calibrate_confidence.py:722 跳过缺失或非数值置信度样本（sample_id=s1, raw_confidence=None）
+WARNING  calibrate_confidence:calibrate_confidence.py:722 跳过缺失或非数值置信度样本（sample_id=s2, raw_confidence=None）

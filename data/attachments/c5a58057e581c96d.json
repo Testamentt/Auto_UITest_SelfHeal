@@ -1,0 +1,33 @@
+{
+  "original_selector": "#submit-btn-old",
+  "new_selector": "[data-testid=\"submit-btn\"]",
+  "strategy": "knowledge",
+  "confidence": 0.95,
+  "root_cause": "cached",
+  "success": true,
+  "verified": true,
+  "round": 1,
+  "escalate": false,
+  "defined_at": {
+    "file": "tests/e2e/pages/demo_page.py",
+    "line": 30,
+    "function": "login",
+    "class_name": "DemoPage"
+  },
+  "invoked_at": {
+    "file": "tests/e2e/pages/demo_page.py",
+    "line": 30,
+    "function": "login",
+    "class_name": "DemoPage"
+  },
+  "test_nodeid": "tests/e2e/test_knowledge_reuse.py::test_knowledge_reuse_second_hit[chromium]",
+  "locator_kind": "css",
+  "calibration_key": "knowledge_legacy",
+  "before_image": "reports/evidence/ev-8e334e5bd277-before.webp",
+  "after_image": "reports/evidence/ev-8e334e5bd277-after.webp",
+  "trace_path": "reports/traces/inline-trace-41a44bbd.zip",
+  "frame_chain": "",
+  "raw_confidence": 0.95,
+  "embedding_version": null,
+  "verified_by_selector_exists": true
+}

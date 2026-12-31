@@ -1,0 +1,33 @@
+{
+  "original_selector": "placeholder:\"请输入备注说明\"",
+  "new_selector": "#note-v2",
+  "strategy": "heuristic",
+  "confidence": 0.85,
+  "root_cause": "not_found",
+  "success": true,
+  "verified": true,
+  "round": 1,
+  "escalate": false,
+  "defined_at": {
+    "file": "tests/e2e/test_stage1_semantic_e2e.py",
+    "line": 142,
+    "function": "test_stage1_all_four_remaining_semantic_entries_heal",
+    "class_name": null
+  },
+  "invoked_at": {
+    "file": "tests/e2e/test_stage1_semantic_e2e.py",
+    "line": 142,
+    "function": "test_stage1_all_four_remaining_semantic_entries_heal",
+    "class_name": null
+  },
+  "test_nodeid": "tests/e2e/test_stage1_semantic_e2e.py::test_stage1_all_four_remaining_semantic_entries_heal[chromium]",
+  "locator_kind": "placeholder",
+  "calibration_key": "heuristic",
+  "before_image": "reports/evidence/ev-28425d8d312c-before.webp",
+  "after_image": "reports/evidence/ev-28425d8d312c-after.webp",
+  "trace_path": "reports/traces/inline-trace-3cc55d49.zip",
+  "frame_chain": "",
+  "raw_confidence": 0.85,
+  "embedding_version": null,
+  "verified_by_selector_exists": true
+}

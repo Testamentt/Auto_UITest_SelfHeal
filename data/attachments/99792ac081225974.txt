@@ -1,0 +1,3 @@
+WARNING  selfheal.collect.collector:collector.py:758 DOM 两来源解析不一致：静态独有=['text="OK"']，原生独有=[]
+WARNING  selfheal.collect.collector:collector.py:209 目标 iframe content_frame 不可访问（frame_chain=('#cross',), layer=0），已安全降级
+WARNING  selfheal.collect.collector:collector.py:663 跳过不可达 iframe 内部 DOM/候选采集（frame_chain=frame:#cross，可达前缀=0/1），保持优雅降级

@@ -1,0 +1,28 @@
+{
+  "original_selector": "#old",
+  "new_selector": null,
+  "strategy": null,
+  "confidence": 0.0,
+  "root_cause": "rounds_exhausted",
+  "success": false,
+  "verified": false,
+  "round": 2,
+  "escalate": true,
+  "defined_at": null,
+  "invoked_at": {
+    "file": "tests/unit/test_persist_after_verify.py",
+    "line": 200,
+    "function": "test_engine_all_retries_fail_no_commit",
+    "class_name": null
+  },
+  "test_nodeid": "tests/unit/test_persist_after_verify.py::test_engine_all_retries_fail_no_commit",
+  "locator_kind": "css",
+  "calibration_key": null,
+  "before_image": null,
+  "after_image": null,
+  "trace_path": null,
+  "frame_chain": "",
+  "raw_confidence": null,
+  "embedding_version": null,
+  "verified_by_selector_exists": false
+}

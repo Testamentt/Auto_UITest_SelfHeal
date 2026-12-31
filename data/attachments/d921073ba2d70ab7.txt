@@ -1,0 +1,15 @@
+WARNING  selfheal.engine.popup_guard:popup_guard.py:191 弹窗特征读取失败，转启发式
+Traceback (most recent call last):
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/engine/popup_guard.py", line 189, in _safe_find_popup
+    return self._knowledge.find_popup(signature)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/tests/unit/test_audit_coverage_gaps.py", line 482, in find_popup
+    raise RuntimeError("sqlite read error")
+RuntimeError: sqlite read error
+WARNING  selfheal.engine.popup_guard:popup_guard.py:199 弹窗特征沉淀失败
+Traceback (most recent call last):
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/engine/popup_guard.py", line 197, in _safe_add_popup
+    self._knowledge.add_popup(feature)
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/tests/unit/test_audit_coverage_gaps.py", line 485, in add_popup
+    raise RuntimeError("sqlite write error")
+RuntimeError: sqlite write error

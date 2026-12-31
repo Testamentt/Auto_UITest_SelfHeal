@@ -1,0 +1,1 @@
+自愈看板已写入 /tmp/pytest-of-runner/pytest-0/test_dashboard_20_records_size0/reports/dashboard-standalone.html（20 条记录，单文件内联 (--embed-images)，179960 字节）

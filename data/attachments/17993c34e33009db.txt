@@ -1,0 +1,16 @@
+WARNING  selfheal.reporting.evidence:evidence.py:334 Before 取证图触发 Pillow 解压炸弹保护，已拒绝落盘
+Traceback (most recent call last):
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/reporting/evidence.py", line 308, in save_before_evidence
+    with BytesIO(raw_bytes) as bio, image_cls.open(bio) as img:
+                                    ^^^^^^^^^^^^^^^^^^^
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/tests/unit/test_audit_reporting.py", line 321, in _raise_bomb
+    raise Image.DecompressionBombError("Image size exceeds limit")
+PIL.Image.DecompressionBombError: Image size exceeds limit
+WARNING  selfheal.reporting.evidence:evidence.py:405 After 取证图触发 Pillow 解压炸弹保护，已拒绝落盘
+Traceback (most recent call last):
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/reporting/evidence.py", line 369, in save_after_evidence
+    with BytesIO(clip.image_bytes) as bio, image_cls.open(bio) as img:
+                                           ^^^^^^^^^^^^^^^^^^^
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/tests/unit/test_audit_reporting.py", line 321, in _raise_bomb
+    raise Image.DecompressionBombError("Image size exceeds limit")
+PIL.Image.DecompressionBombError: Image size exceeds limit

@@ -1,0 +1,4 @@
+WARNING  selfheal.collect.collector:collector.py:209 目标 iframe content_frame 不可访问（frame_chain=('#f1', '#f2', '#f3'), layer=1），已安全降级
+WARNING  selfheal.collect.collector:collector.py:209 目标 iframe content_frame 不可访问（frame_chain=('#f1', '#f2', '#f3'), layer=1），已安全降级
+WARNING  selfheal.collect.collector:collector.py:209 目标 iframe content_frame 不可访问（frame_chain=('#f1', '#f2', '#f3'), layer=1），已安全降级
+WARNING  selfheal.collect.collector:collector.py:663 跳过不可达 iframe 内部 DOM/候选采集（frame_chain=frame:#f1 >> frame:#f2 >> frame:#f3，可达前缀=1/3），保持优雅降级

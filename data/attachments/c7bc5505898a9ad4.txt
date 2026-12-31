@@ -1,0 +1,1 @@
+WARNING  selfheal.notify:notify.py:334 webhook 推送失败（url=https://hook.example/x，best-effort 忽略）：OSError: network down

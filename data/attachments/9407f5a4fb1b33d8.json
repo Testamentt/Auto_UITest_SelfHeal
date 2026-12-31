@@ -1,0 +1,33 @@
+{
+  "original_selector": "#chain-old",
+  "new_selector": "#chain-ok-v2",
+  "strategy": "heuristic",
+  "confidence": 0.95,
+  "root_cause": "not_found",
+  "success": true,
+  "verified": true,
+  "round": 2,
+  "escalate": false,
+  "defined_at": {
+    "file": "tests/e2e/test_stage5_iframe_shadow_e2e.py",
+    "line": 112,
+    "function": "test_nested_iframe_and_chained_locator_healing",
+    "class_name": null
+  },
+  "invoked_at": {
+    "file": "tests/e2e/test_stage5_iframe_shadow_e2e.py",
+    "line": 114,
+    "function": "test_nested_iframe_and_chained_locator_healing",
+    "class_name": null
+  },
+  "test_nodeid": "e2e::nested_iframe",
+  "locator_kind": "css",
+  "calibration_key": "heuristic",
+  "before_image": "/tmp/pytest-of-runner/pytest-0/test_nested_iframe_and_chained0/evidence/ev-887146d41eaf-before.webp",
+  "after_image": "/tmp/pytest-of-runner/pytest-0/test_nested_iframe_and_chained0/evidence/ev-887146d41eaf-after.webp",
+  "trace_path": "reports/traces/inline-trace-91d28b6e.zip",
+  "frame_chain": "frame:#outer-frame >> frame:#inner-frame",
+  "raw_confidence": 0.95,
+  "embedding_version": null,
+  "verified_by_selector_exists": true
+}

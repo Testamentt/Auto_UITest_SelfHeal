@@ -1,0 +1,33 @@
+{
+  "original_selector": "role:\"button\"[name=\"确认提交订单\"]",
+  "new_selector": "[data-testid=\"stage1-submit\"]",
+  "strategy": "heuristic",
+  "confidence": 0.85,
+  "root_cause": "unknown",
+  "success": true,
+  "verified": true,
+  "round": 1,
+  "escalate": false,
+  "defined_at": {
+    "file": "tests/e2e/test_stage1_semantic_e2e.py",
+    "line": 33,
+    "function": "__init__",
+    "class_name": "_Stage1OrderPom"
+  },
+  "invoked_at": {
+    "file": "tests/e2e/test_stage1_semantic_e2e.py",
+    "line": 37,
+    "function": "complete_order",
+    "class_name": "_Stage1OrderPom"
+  },
+  "test_nodeid": "tests/e2e/test_stage1_semantic_e2e.py::test_stage1_get_by_role_accname_and_attribution_e2e[chromium]",
+  "locator_kind": "role",
+  "calibration_key": "heuristic",
+  "before_image": "reports/evidence/ev-eaf35d98a5a9-before.webp",
+  "after_image": "reports/evidence/ev-eaf35d98a5a9-after.webp",
+  "trace_path": "reports/traces/inline-trace-7bad0cfd.zip",
+  "frame_chain": "",
+  "raw_confidence": 0.85,
+  "embedding_version": null,
+  "verified_by_selector_exists": true
+}

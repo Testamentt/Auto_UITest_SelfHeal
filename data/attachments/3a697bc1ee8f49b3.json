@@ -1,0 +1,33 @@
+{
+  "original_selector": "testid:\"stage1-help-old\"",
+  "new_selector": "[data-testid=\"stage1-help\"]",
+  "strategy": "heuristic",
+  "confidence": 0.95,
+  "root_cause": "not_found",
+  "success": true,
+  "verified": true,
+  "round": 1,
+  "escalate": false,
+  "defined_at": {
+    "file": "tests/e2e/test_stage1_semantic_e2e.py",
+    "line": 146,
+    "function": "test_stage1_all_four_remaining_semantic_entries_heal",
+    "class_name": null
+  },
+  "invoked_at": {
+    "file": "tests/e2e/test_stage1_semantic_e2e.py",
+    "line": 146,
+    "function": "test_stage1_all_four_remaining_semantic_entries_heal",
+    "class_name": null
+  },
+  "test_nodeid": "tests/e2e/test_stage1_semantic_e2e.py::test_stage1_all_four_remaining_semantic_entries_heal[chromium]",
+  "locator_kind": "testid",
+  "calibration_key": "heuristic",
+  "before_image": "reports/evidence/ev-f9d6ece96c76-before.webp",
+  "after_image": "reports/evidence/ev-f9d6ece96c76-after.webp",
+  "trace_path": "reports/traces/inline-trace-4f7df2ba.zip",
+  "frame_chain": "",
+  "raw_confidence": 0.95,
+  "embedding_version": null,
+  "verified_by_selector_exists": true
+}

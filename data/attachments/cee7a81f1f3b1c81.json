@@ -1,0 +1,33 @@
+{
+  "original_selector": "#user-field-old",
+  "new_selector": "[data-testid=\"username\"]",
+  "strategy": "heuristic",
+  "confidence": 0.85,
+  "root_cause": "not_found",
+  "success": true,
+  "verified": true,
+  "round": 1,
+  "escalate": false,
+  "defined_at": {
+    "file": "tests/e2e/test_risk_control_e2e.py",
+    "line": 177,
+    "function": "test_unmatched_url_pattern_still_heals",
+    "class_name": null
+  },
+  "invoked_at": {
+    "file": "tests/e2e/test_risk_control_e2e.py",
+    "line": 177,
+    "function": "test_unmatched_url_pattern_still_heals",
+    "class_name": null
+  },
+  "test_nodeid": "tests/e2e/test_risk_control_e2e.py::test_unmatched_url_pattern_still_heals[chromium]",
+  "locator_kind": "css",
+  "calibration_key": "heuristic",
+  "before_image": "/tmp/pytest-of-runner/pytest-0/test_unmatched_url_pattern_sti0/evidence/ev-62ab20dfae61-before.webp",
+  "after_image": "/tmp/pytest-of-runner/pytest-0/test_unmatched_url_pattern_sti0/evidence/ev-62ab20dfae61-after.webp",
+  "trace_path": "reports/traces/inline-trace-c285afe8.zip",
+  "frame_chain": "",
+  "raw_confidence": 0.85,
+  "embedding_version": null,
+  "verified_by_selector_exists": true
+}

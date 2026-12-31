@@ -1,0 +1,8 @@
+ERROR    selfheal.knowledge.factory:factory.py:34 sqlite 知识库构建失败（path=.cache/knowledge.db）：已降级 memory 后端，跨重启持久化不可用: read-only fs
+Traceback (most recent call last):
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/knowledge/factory.py", line 32, in build_knowledge_store
+    return SqliteKnowledgeStore(cfg.path)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/tests/unit/test_audit_llm_knowledge_config.py", line 518, in _boom
+    raise PermissionError("read-only fs")
+PermissionError: read-only fs

@@ -1,0 +1,23 @@
+{
+  "original_selector": "#old-l3-drifted",
+  "new_selector": null,
+  "strategy": "semantic",
+  "confidence": 1.0,
+  "root_cause": "dry_run",
+  "success": false,
+  "verified": false,
+  "round": 1,
+  "escalate": false,
+  "defined_at": null,
+  "invoked_at": null,
+  "test_nodeid": null,
+  "locator_kind": "css",
+  "calibration_key": "semantic_l3",
+  "before_image": null,
+  "after_image": null,
+  "trace_path": null,
+  "frame_chain": "",
+  "raw_confidence": 1.0,
+  "embedding_version": "v1-ngram-512-sem2",
+  "verified_by_selector_exists": false
+}

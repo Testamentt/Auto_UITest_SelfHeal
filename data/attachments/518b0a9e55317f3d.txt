@@ -1,0 +1,1 @@
+WARNING  knowledge_admin:knowledge_admin.py:808 WARNING: --reindex --embedding 'fastembed' 与当前配置 settings.embedding.method='ngram' 不一致，重编码后请同步更新 config/settings.yaml，避免运行时按旧版本分桶读不到新向量。

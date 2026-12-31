@@ -1,0 +1,2 @@
+WARNING  selfheal.reporting.evidence:evidence.py:153 未安装 Pillow（pip install pillow），取证截图已降级为无画框原始格式落盘
+WARNING  selfheal.reporting.evidence:evidence.py:251 Before 原图体积 69 字节超过降级上限 64 字节，已跳过落盘

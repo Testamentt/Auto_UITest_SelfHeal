@@ -1,0 +1,33 @@
+{
+  "original_selector": "#old-confirm",
+  "new_selector": "[data-testid=\"real-confirm\"]",
+  "strategy": "heuristic",
+  "confidence": 0.95,
+  "root_cause": "covered",
+  "success": true,
+  "verified": true,
+  "round": 2,
+  "escalate": false,
+  "defined_at": {
+    "file": "tests/e2e/test_batch4_deep_e2e.py",
+    "line": 340,
+    "function": "test_real_browser_l1_reuse_failure_negative_feedback_zero_orphan_and_round2_rescue",
+    "class_name": null
+  },
+  "invoked_at": {
+    "file": "tests/e2e/test_batch4_deep_e2e.py",
+    "line": 340,
+    "function": "test_real_browser_l1_reuse_failure_negative_feedback_zero_orphan_and_round2_rescue",
+    "class_name": null
+  },
+  "test_nodeid": "e2e::l1_neg",
+  "locator_kind": "css",
+  "calibration_key": "heuristic",
+  "before_image": "/tmp/pytest-of-runner/pytest-0/test_real_browser_l1_reuse_fai0/evidence/ev-de9cc54a1303-before.webp",
+  "after_image": "/tmp/pytest-of-runner/pytest-0/test_real_browser_l1_reuse_fai0/evidence/ev-de9cc54a1303-after.webp",
+  "trace_path": "reports/traces/inline-trace-039dae40.zip",
+  "frame_chain": "",
+  "raw_confidence": 0.95,
+  "embedding_version": null,
+  "verified_by_selector_exists": true
+}

@@ -1,0 +1,15 @@
+WARNING  selfheal.llm.resilience:resilience.py:328 LLM 瞬态故障（第 1/2 次重试，等待 0.50s 后重试）：simulated 429 / timeout
+WARNING  selfheal.llm.resilience:resilience.py:328 LLM 瞬态故障（第 2/2 次重试，等待 1.00s 后重试）：simulated 429 / timeout
+WARNING  selfheal.llm.resilience:resilience.py:328 LLM 瞬态故障（第 1/2 次重试，等待 0.50s 后重试）：simulated 429 / timeout
+WARNING  selfheal.llm.resilience:resilience.py:328 LLM 瞬态故障（第 2/2 次重试，等待 1.00s 后重试）：simulated 429 / timeout
+WARNING  selfheal.llm.resilience:resilience.py:328 LLM 瞬态故障（第 1/2 次重试，等待 0.50s 后重试）：simulated 429 / timeout
+WARNING  selfheal.llm.resilience:resilience.py:328 LLM 瞬态故障（第 2/2 次重试，等待 1.00s 后重试）：simulated 429 / timeout
+WARNING  selfheal.llm.resilience:resilience.py:328 LLM 瞬态故障（第 1/2 次重试，等待 0.50s 后重试）：simulated 429 / timeout
+WARNING  selfheal.llm.resilience:resilience.py:328 LLM 瞬态故障（第 2/2 次重试，等待 1.00s 后重试）：simulated 429 / timeout
+WARNING  selfheal.llm.resilience:resilience.py:328 LLM 瞬态故障（第 1/2 次重试，等待 0.50s 后重试）：simulated 429 / timeout
+WARNING  selfheal.llm.resilience:resilience.py:328 LLM 瞬态故障（第 2/2 次重试，等待 1.00s 后重试）：simulated 429 / timeout
+WARNING  selfheal.llm.resilience:resilience.py:328 LLM 瞬态故障（第 1/2 次重试，等待 0.50s 后重试）：simulated 429 / timeout
+WARNING  selfheal.llm.resilience:resilience.py:328 LLM 瞬态故障（第 2/2 次重试，等待 1.00s 后重试）：simulated 429 / timeout
+WARNING  selfheal.llm.resilience:resilience.py:328 LLM 瞬态故障（第 1/2 次重试，等待 0.50s 后重试）：simulated 429 / timeout
+WARNING  selfheal.llm.resilience:resilience.py:328 LLM 瞬态故障（第 2/2 次重试，等待 1.00s 后重试）：simulated 429 / timeout
+WARNING  selfheal.llm.resilience:resilience.py:280 LLM 熔断器打开：连续 3 次瞬态故障（冷却 60s 后半开探测）

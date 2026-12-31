@@ -1,0 +1,33 @@
+{
+  "original_selector": "#phone-old",
+  "new_selector": "#phone-v2",
+  "strategy": "heuristic",
+  "confidence": 0.95,
+  "root_cause": "not_found",
+  "success": true,
+  "verified": true,
+  "round": 1,
+  "escalate": false,
+  "defined_at": {
+    "file": "tests/e2e/test_stage1_semantic_e2e.py",
+    "line": 31,
+    "function": "__init__",
+    "class_name": "_Stage1OrderPom"
+  },
+  "invoked_at": {
+    "file": "tests/e2e/test_stage1_semantic_e2e.py",
+    "line": 36,
+    "function": "complete_order",
+    "class_name": "_Stage1OrderPom"
+  },
+  "test_nodeid": "tests/e2e/test_stage1_semantic_e2e.py::test_stage1_get_by_role_accname_and_attribution_e2e[chromium]",
+  "locator_kind": "css",
+  "calibration_key": "heuristic",
+  "before_image": "reports/evidence/ev-c8681d6d51fc-before.webp",
+  "after_image": "reports/evidence/ev-c8681d6d51fc-after.webp",
+  "trace_path": "reports/traces/inline-trace-376c367f.zip",
+  "frame_chain": "",
+  "raw_confidence": 0.95,
+  "embedding_version": null,
+  "verified_by_selector_exists": true
+}

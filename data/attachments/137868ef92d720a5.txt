@@ -1,0 +1,7 @@
+WARNING  selfheal.engine.popup_guard:popup_guard.py:257 弹窗知识定位器点击失败，转启发式（selector='[data-testid="old-close"]'）
+Traceback (most recent call last):
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/engine/popup_guard.py", line 254, in _try_click_selector
+    loc.first.click(timeout=_CLICK_TIMEOUT_MS)
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/tests/unit/test_audit_coverage_gaps.py", line 413, in click
+    raise RuntimeError("click intercepted")
+RuntimeError: click intercepted

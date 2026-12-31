@@ -1,0 +1,7 @@
+WARNING  selfheal.reporting.code_patcher:code_patcher.py:1774 原子写回目标文件失败（跳过）：tests/a.py
+Traceback (most recent call last):
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/reporting/code_patcher.py", line 1772, in apply_proposals
+    _atomic_write_text(resolved, working_source)
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/tests/unit/test_audit_code_patcher.py", line 424, in _flaky_write
+    raise PermissionError("simulated read-only file")
+PermissionError: simulated read-only file

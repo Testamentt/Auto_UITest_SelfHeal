@@ -1,0 +1,23 @@
+{
+  "original_selector": "#old-submit",
+  "new_selector": null,
+  "strategy": null,
+  "confidence": 0.0,
+  "root_cause": "rounds_exhausted",
+  "success": false,
+  "verified": false,
+  "round": 2,
+  "escalate": true,
+  "defined_at": null,
+  "invoked_at": null,
+  "test_nodeid": null,
+  "locator_kind": "css",
+  "calibration_key": null,
+  "before_image": "/tmp/pytest-of-runner/pytest-0/test_p1_7_final_round_retry_ti0/evidence/ev-b8ef29d3fac6-before.webp",
+  "after_image": null,
+  "trace_path": "/tmp/pytest-of-runner/pytest-0/test_p1_7_final_round_retry_ti0/inline-trace-round2.zip",
+  "frame_chain": "",
+  "raw_confidence": null,
+  "embedding_version": null,
+  "verified_by_selector_exists": false
+}

@@ -1,0 +1,5 @@
+WARNING  selfheal.notify:notify.py:383 摘要文件解析失败（按空摘要告警）
+Traceback (most recent call last):
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/scripts/notify.py", line 378, in main
+    raise ValueError(f"records 应为列表，实得 {type(raw_records).__name__}")
+ValueError: records 应为列表，实得 NoneType

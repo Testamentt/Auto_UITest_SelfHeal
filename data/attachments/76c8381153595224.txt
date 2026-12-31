@@ -1,0 +1,11 @@
+WARNING  selfheal.reporting.code_patcher:code_patcher.py:1753 LibCST 补丁语法校验失败，已回滚不写盘：tests/test_syntax.py
+Traceback (most recent call last):
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/reporting/code_patcher.py", line 1751, in apply_proposals
+    ast.parse(working_source)
+  File "/opt/hostedtoolcache/Python/3.11.18/x64/lib/python3.11/ast.py", line 50, in parse
+    return compile(source, filename, mode, flags,
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<unknown>", line 1
+    def broken(:
+               ^
+SyntaxError: invalid syntax

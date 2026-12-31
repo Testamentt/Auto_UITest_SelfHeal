@@ -1,0 +1,22 @@
+WARNING  selfheal.agent.diagnose_llm:diagnose_llm.py:74 LLM 诊断调用异常，准备重试或降级规则式
+Traceback (most recent call last):
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/agent/diagnose_llm.py", line 69, in diagnose
+    reply = self._client.chat([ChatMessage("user", prompt)])
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/tests/unit/fake_llm.py", line 21, in chat
+    raise self._raise_on_call
+RuntimeError: net down
+WARNING  selfheal.agent.diagnose_llm:diagnose_llm.py:74 LLM 诊断调用异常，准备重试或降级规则式
+Traceback (most recent call last):
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/agent/diagnose_llm.py", line 69, in diagnose
+    reply = self._client.chat([ChatMessage("user", prompt)])
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/tests/unit/fake_llm.py", line 21, in chat
+    raise self._raise_on_call
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/agent/diagnose_llm.py", line 69, in diagnose
+    reply = self._client.chat([ChatMessage("user", prompt)])
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/tests/unit/fake_llm.py", line 21, in chat
+    raise self._raise_on_call
+RuntimeError: net down
+DEBUG    selfheal.agent.diagnose_llm:diagnose_llm.py:71 LLM 诊断跳过：熔断器处于打开状态，直接降级规则式

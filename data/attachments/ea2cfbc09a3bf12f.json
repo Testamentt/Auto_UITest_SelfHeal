@@ -1,0 +1,33 @@
+{
+  "original_selector": "#deep-old",
+  "new_selector": "[data-testid=\"deep-ok\"]",
+  "strategy": "heuristic",
+  "confidence": 0.95,
+  "root_cause": "not_found",
+  "success": true,
+  "verified": true,
+  "round": 1,
+  "escalate": false,
+  "defined_at": {
+    "file": "tests/e2e/test_batch4_deep_e2e.py",
+    "line": 288,
+    "function": "test_three_level_nested_iframe_mid_layer_masking_and_closed_shadow_dom",
+    "class_name": null
+  },
+  "invoked_at": {
+    "file": "tests/e2e/test_batch4_deep_e2e.py",
+    "line": 288,
+    "function": "test_three_level_nested_iframe_mid_layer_masking_and_closed_shadow_dom",
+    "class_name": null
+  },
+  "test_nodeid": "e2e::lvl3",
+  "locator_kind": "css",
+  "calibration_key": "heuristic",
+  "before_image": "/tmp/pytest-of-runner/pytest-0/test_three_level_nested_iframe0/evidence/ev-1d0de5a838af-before.webp",
+  "after_image": "/tmp/pytest-of-runner/pytest-0/test_three_level_nested_iframe0/evidence/ev-1d0de5a838af-after.webp",
+  "trace_path": "reports/traces/inline-trace-8380bb1c.zip",
+  "frame_chain": "frame:#lvl1 >> frame:#lvl2 >> frame:#lvl3",
+  "raw_confidence": 0.95,
+  "embedding_version": null,
+  "verified_by_selector_exists": true
+}

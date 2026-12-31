@@ -1,0 +1,33 @@
+{
+  "original_selector": "#submit-btn-old",
+  "new_selector": null,
+  "strategy": null,
+  "confidence": 0.0,
+  "root_cause": "rounds_exhausted",
+  "success": false,
+  "verified": false,
+  "round": 1,
+  "escalate": true,
+  "defined_at": {
+    "file": "tests/e2e/test_strategy_threshold_e2e.py",
+    "line": 58,
+    "function": "test_threshold_blocks_healing_without_fallback",
+    "class_name": null
+  },
+  "invoked_at": {
+    "file": "tests/e2e/test_strategy_threshold_e2e.py",
+    "line": 58,
+    "function": "test_threshold_blocks_healing_without_fallback",
+    "class_name": null
+  },
+  "test_nodeid": "tests/e2e/test_strategy_threshold_e2e.py::test_threshold_blocks_healing_without_fallback[chromium]",
+  "locator_kind": "css",
+  "calibration_key": null,
+  "before_image": "reports/evidence/ev-5462ca00e276-before.webp",
+  "after_image": null,
+  "trace_path": "reports/traces/inline-trace-7d8bb30a.zip",
+  "frame_chain": "",
+  "raw_confidence": null,
+  "embedding_version": null,
+  "verified_by_selector_exists": false
+}

@@ -1,0 +1,33 @@
+{
+  "original_selector": "role:\"button\"[exact=true,name=\"提交\"]",
+  "new_selector": "#ok",
+  "strategy": "heuristic",
+  "confidence": 0.95,
+  "root_cause": null,
+  "success": true,
+  "verified": false,
+  "round": 1,
+  "escalate": false,
+  "defined_at": {
+    "file": "tests/e2e/pages/demo_page.py",
+    "line": 30,
+    "function": "login",
+    "class_name": "DemoPage"
+  },
+  "invoked_at": {
+    "file": "tests/e2e/pages/demo_page.py",
+    "line": 30,
+    "function": "login",
+    "class_name": "DemoPage"
+  },
+  "test_nodeid": "tests/e2e/test_demo.py::test_login",
+  "locator_kind": "role",
+  "calibration_key": "heuristic",
+  "before_image": "/tmp/pytest-of-runner/pytest-0/test_persistence_stage_vs_disc0/evidence/ev-511deb73bc86-before.webp",
+  "after_image": "/tmp/pytest-of-runner/pytest-0/test_persistence_stage_vs_disc0/evidence/ev-511deb73bc86-after.webp",
+  "trace_path": "/tmp/pytest-of-runner/pytest-0/test_persistence_stage_vs_disc0/inline-trace-secret.zip",
+  "frame_chain": "",
+  "raw_confidence": 0.95,
+  "embedding_version": null,
+  "verified_by_selector_exists": false
+}

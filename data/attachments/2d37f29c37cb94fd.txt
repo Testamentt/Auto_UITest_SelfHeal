@@ -1,0 +1,3 @@
+WARNING  selfheal.propose_pr:propose_pr.py:401 拒绝向受保护或非法分支推送自动补丁：'main'
+WARNING  selfheal.propose_pr:propose_pr.py:429 暂存区存在与本次补丁无关的改动（unrelated.py），拒绝自动提交以防误夹带
+WARNING  selfheal.propose_pr:propose_pr.py:445 当前位于非提案分支 'feat/work'（目标 'selfheal/proposals'），拒绝直接提交自动补丁以防污染当前分支

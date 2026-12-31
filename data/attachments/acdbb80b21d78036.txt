@@ -1,0 +1,26 @@
+WARNING  selfheal.collect.collector:collector.py:283 截图 mask 遮罩失败（selectors=["input[type='password']", '>>>broken']），尝试降级处理
+Traceback (most recent call last):
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/collect/collector.py", line 279, in screenshot_with_safe_mask
+    return page.screenshot(**shot_kwargs, mask=mask)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/tests/unit/test_stage4_evidence_and_dashboard.py", line 123, in screenshot
+    raise RuntimeError("batch failed")
+RuntimeError: batch failed
+WARNING  selfheal.collect.collector:collector.py:303 单个 mask 遮罩选择器失效（已剔除）：>>>broken
+Traceback (most recent call last):
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/collect/collector.py", line 279, in screenshot_with_safe_mask
+    return page.screenshot(**shot_kwargs, mask=mask)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/tests/unit/test_stage4_evidence_and_dashboard.py", line 123, in screenshot
+    raise RuntimeError("batch failed")
+RuntimeError: batch failed
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/collect/collector.py", line 296, in screenshot_with_safe_mask
+    cnt = count_fn()
+          ^^^^^^^^^^
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/tests/unit/test_stage4_evidence_and_dashboard.py", line 109, in count
+    raise RuntimeError("bad selector")
+RuntimeError: bad selector

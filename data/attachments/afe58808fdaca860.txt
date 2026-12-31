@@ -1,0 +1,2 @@
+WARNING  selfheal.agent.persistence:persistence.py:284 复用追踪队列超过上限 64，已淘汰最旧记录（reuse_id=reuse-1, source=l1, selector=#new-0）
+WARNING  selfheal.agent.persistence:persistence.py:284 复用追踪队列超过上限 64，已淘汰最旧记录（reuse_id=reuse-2, source=l1, selector=#new-1）

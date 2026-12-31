@@ -1,0 +1,35 @@
+WARNING  selfheal.llm.factory:factory.py:126 VLM 不可用：环境变量 DASHSCOPE_API_KEY 未设置或为空（只报变量名，不打印值）
+WARNING  selfheal.llm.resilience:resilience.py:328 LLM 瞬态故障（第 1/2 次重试，等待 0.00s 后重试）：429 simulated transient failure
+WARNING  selfheal.llm.resilience:resilience.py:328 LLM 瞬态故障（第 2/2 次重试，等待 0.00s 后重试）：429 simulated transient failure
+WARNING  selfheal.llm.resilience:resilience.py:328 LLM 瞬态故障（第 1/2 次重试，等待 0.00s 后重试）：429 simulated transient failure
+WARNING  selfheal.llm.resilience:resilience.py:328 LLM 瞬态故障（第 2/2 次重试，等待 0.00s 后重试）：429 simulated transient failure
+WARNING  selfheal.llm.resilience:resilience.py:280 LLM 熔断器打开：连续 2 次瞬态故障（冷却 60s 后半开探测）
+WARNING  selfheal.agent.diagnose_llm:diagnose_llm.py:74 LLM 诊断调用异常，准备重试或降级规则式
+Traceback (most recent call last):
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/agent/diagnose_llm.py", line 69, in diagnose
+    reply = self._client.chat([ChatMessage("user", prompt)])
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/agent/fix_generator.py", line 103, in chat
+    return _call(client.chat, messages, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/agent/fix_generator.py", line 93, in _call
+    return fn(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/llm/resilience.py", line 410, in chat
+    return self._resilience.run(lambda: self._inner.chat(messages, **kwargs))
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/llm/resilience.py", line 338, in run
+    result = call_with_retry(
+             ^^^^^^^^^^^^^^^^
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/llm/resilience.py", line 139, in call_with_retry
+    return fn()
+           ^^^^
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/llm/resilience.py", line 325, in _attempt
+    return fn()
+           ^^^^
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/llm/resilience.py", line 410, in <lambda>
+    return self._resilience.run(lambda: self._inner.chat(messages, **kwargs))
+                                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/tests/e2e/test_resilience_e2e.py", line 37, in chat
+    raise TransientUnavailableError("429 simulated transient failure")
+selfheal.llm._exceptions.TransientUnavailableError: 429 simulated transient failure

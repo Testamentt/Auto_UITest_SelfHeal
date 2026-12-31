@@ -1,0 +1,1 @@
+已存在标签 [selfheal-proposal] 的 open PR，跳过重复创建（exit 0）

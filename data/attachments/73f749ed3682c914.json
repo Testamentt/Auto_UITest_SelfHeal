@@ -1,0 +1,23 @@
+{
+  "original_selector": "#old",
+  "new_selector": "#v2",
+  "strategy": "knowledge",
+  "confidence": 0.98,
+  "root_cause": null,
+  "success": true,
+  "verified": false,
+  "round": 1,
+  "escalate": false,
+  "defined_at": null,
+  "invoked_at": null,
+  "test_nodeid": null,
+  "locator_kind": "css",
+  "calibration_key": null,
+  "before_image": "/tmp/pytest-of-runner/pytest-0/test_l1_cached_reuse_captures_0/evidence/ev-d61a0ab1afa9-before.webp",
+  "after_image": "/tmp/pytest-of-runner/pytest-0/test_l1_cached_reuse_captures_0/evidence/ev-d61a0ab1afa9-after.webp",
+  "trace_path": "/tmp/pytest-of-runner/pytest-0/test_l1_cached_reuse_captures_0/l1-trace.zip",
+  "frame_chain": "",
+  "raw_confidence": 0.98,
+  "embedding_version": null,
+  "verified_by_selector_exists": false
+}

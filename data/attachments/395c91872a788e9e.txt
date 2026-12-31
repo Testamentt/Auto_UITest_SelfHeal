@@ -1,0 +1,3 @@
+WARNING  selfheal.collect.collector:collector.py:542 页面不支持 remove_listener，网络监听 request 无法真正摘除
+WARNING  selfheal.collect.collector:collector.py:542 页面不支持 remove_listener，网络监听 requestfailed 无法真正摘除
+WARNING  selfheal.collect.collector:collector.py:542 页面不支持 remove_listener，网络监听 response 无法真正摘除

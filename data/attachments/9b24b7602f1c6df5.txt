@@ -1,0 +1,16 @@
+WARNING  selfheal.collect.collector:collector.py:316 现场截图采集失败
+Traceback (most recent call last):
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/collect/collector.py", line 314, in screenshot_with_safe_mask
+    return page.screenshot(**shot_kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/tests/unit/test_collector.py", line 64, in screenshot
+    raise RuntimeError("closed")
+RuntimeError: closed
+WARNING  selfheal.collect.collector:collector.py:789 DOM 快照采集失败
+Traceback (most recent call last):
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/src/selfheal/collect/collector.py", line 787, in _safe_dom
+    return obj.content()
+           ^^^^^^^^^^^^^
+  File "/home/runner/work/Auto_UITest_SelfHeal/Auto_UITest_SelfHeal/tests/unit/test_collector.py", line 67, in content
+    raise RuntimeError("closed")
+RuntimeError: closed

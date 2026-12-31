@@ -1,0 +1,1 @@
+WARNING  selfheal.notify:notify.py:417 通知组装或发送发生未预期异常（已降级为 exit 0）：RuntimeError: boom

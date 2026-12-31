@@ -1,0 +1,33 @@
+{
+  "original_selector": "#buy-old",
+  "new_selector": "[data-testid=\"buy-now-v2\"]",
+  "strategy": "heuristic",
+  "confidence": 0.95,
+  "root_cause": "not_found",
+  "success": true,
+  "verified": true,
+  "round": 1,
+  "escalate": false,
+  "defined_at": {
+    "file": "/tmp/pytest-of-runner/pytest-0/test_real_libcst_pom_patch_rou0/tests/mini_shop_pom.py",
+    "line": 4,
+    "function": "__init__",
+    "class_name": "MiniShopPage"
+  },
+  "invoked_at": {
+    "file": "/tmp/pytest-of-runner/pytest-0/test_real_libcst_pom_patch_rou0/tests/mini_shop_pom.py",
+    "line": 6,
+    "function": "buy",
+    "class_name": "MiniShopPage"
+  },
+  "test_nodeid": "e2e::patch_rt",
+  "locator_kind": "css",
+  "calibration_key": "heuristic",
+  "before_image": "/tmp/pytest-of-runner/pytest-0/test_real_libcst_pom_patch_rou0/evidence/ev-32528ffd8be7-before.webp",
+  "after_image": "/tmp/pytest-of-runner/pytest-0/test_real_libcst_pom_patch_rou0/evidence/ev-32528ffd8be7-after.webp",
+  "trace_path": "reports/traces/inline-trace-4dd653f9.zip",
+  "frame_chain": "",
+  "raw_confidence": 0.95,
+  "embedding_version": null,
+  "verified_by_selector_exists": true
+}
